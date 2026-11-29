@@ -38,7 +38,9 @@ fn read_store_string(app: &AppHandle, key: &str) -> Option<String> {
 
 fn write_cursor(app: &AppHandle, cursor: u64) {
   if let Ok(store) = app.store(STORE_FILE) {
-    store.set(CURSOR_KEY, serde_json::json!(cursor));
+    // Stored as a string: read_store_string parses with as_str(), and a json number would never
+    // come back — silently dropping replay of everything missed during downtime.
+    store.set(CURSOR_KEY, serde_json::json!(cursor.to_string()));
     let _ = store.save();
   }
 }
