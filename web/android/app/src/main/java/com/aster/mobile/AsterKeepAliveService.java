@@ -77,7 +77,10 @@ public class AsterKeepAliveService extends Service {
     /** Spec 02 backoff ladder in milliseconds; the last rung repeats forever. */
     private static final long[] BACKOFF_LADDER_MS = {2_000L, 4_000L, 8_000L, 15_000L, 30_000L};
 
-    private static volatile boolean appForeground = true;
+    // Default false: a boot- or WorkManager-started service runs without any UI ever having
+    // opened, and treating that as foreground would silently swallow every notification while
+    // still advancing the cursor. MainActivity flips this to true only when it is really visible.
+    private static volatile boolean appForeground = false;
     private static volatile boolean serviceRunning = false;
 
     private final AtomicBoolean active = new AtomicBoolean(false);

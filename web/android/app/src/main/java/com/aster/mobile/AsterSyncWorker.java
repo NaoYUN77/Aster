@@ -90,8 +90,15 @@ public class AsterSyncWorker extends Worker {
         }
 
         // 2. Poll-based fallback so nothing is silently lost even if SSE stays broken.
+        // Paginate: the server caps each response, and advancing straight to latestEventId would
+        // skip everything past the first page.
         try {
-            pollEvents(context, baseUrl, prefs.getLong(AsterKeepAliveService.PREF_LAST_EVENT_ID, 0L));
+            long cursor = prefs.getLong(AsterKeepAliveService.PREF_LAST_EVENT_ID, 0L);
+            for (int page = 0; page < 20; page++) {
+                long next = pollEvents(context, baseUrl, cursor);
+                if (next <= cursor) break;
+                cursor = next;
+            }
         } catch (Exception e) {
             Log.w(TAG, "events poll failed, will retry next tick", e);
             return Result.retry();
@@ -99,7 +106,8 @@ public class AsterSyncWorker extends Worker {
         return Result.success();
     }
 
-    private void pollEvents(Context context, String baseUrl, long cursor) throws Exception {
+    /** @return the cursor after this page, or {@code cursor} unchanged when the page was the last one */
+    private long pollEvents(Context context, String baseUrl, long cursor) throws Exception {
         String urlText = baseUrl + "/api/v1/events/poll?after=" + cursor;
         HttpURLConnection conn = (HttpURLConnection) new URL(urlText).openConnection();
         try {
@@ -146,10 +154,22 @@ public class AsterSyncWorker extends Worker {
                 }
             }
 
-            long advanceTo = Math.max(maxSeen, latest);
+            // Advance only to what we actually processed this page; the outer loop re-polls
+            // until a page comes back empty or short, at which point latestEventId is reached.
+            long advanceTo = maxSeen;
+            int count = events != null ? events.length() : 0;
+            boolean caughtUp = count == 0 || maxSeen >= latest;
+            if (caughtUp) {
+                advanceTo = Math.max(maxSeen, latest);
+            }
             if (advanceTo > cursor) {
                 prefs(context).edit().putLong(AsterKeepAliveService.PREF_LAST_EVENT_ID, advanceTo).apply();
             }
+            if (caughtUp) {
+                // Signal the outer loop to stop: already at the tip.
+                return advanceTo <= cursor ? cursor : advanceTo;
+            }
+            return advanceTo;
         } finally {
             conn.disconnect();
         }
