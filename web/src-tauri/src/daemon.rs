@@ -16,7 +16,12 @@ use tauri_plugin_store::StoreExt;
 
 const STORE_FILE: &str = "settings.json";
 const SERVER_URL_KEY: &str = "serverUrl";
-const CURSOR_KEY: &str = "daemonSseCursor";
+const CURSOR_KEY_PREFIX: &str = "daemonSseCursor";
+
+fn cursor_key(base_url: &str) -> String {
+  // 游标按服务器分命名空间：换服务器后旧游标会让新服务器把其水位以下的事件全部跳过。
+  format!("{CURSOR_KEY_PREFIX}:{base_url}")
+}
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
 
@@ -36,11 +41,11 @@ fn read_store_string(app: &AppHandle, key: &str) -> Option<String> {
   store.get(key).and_then(|v| v.as_str().map(String::from))
 }
 
-fn write_cursor(app: &AppHandle, cursor: u64) {
+fn write_cursor(app: &AppHandle, base_url: &str, cursor: u64) {
   if let Ok(store) = app.store(STORE_FILE) {
     // Stored as a string: read_store_string parses with as_str(), and a json number would never
     // come back — silently dropping replay of everything missed during downtime.
-    store.set(CURSOR_KEY, serde_json::json!(cursor.to_string()));
+    store.set(&cursor_key(base_url), serde_json::json!(cursor.to_string()));
     let _ = store.save();
   }
 }
@@ -151,7 +156,7 @@ fn summarize_payload(event: &str, data: &str) -> (String, String) {
 }
 
 async fn run_stream(app: AppHandle, base_url: &str) -> Result<(), String> {
-  let cursor = read_store_string(&app, CURSOR_KEY).and_then(|v| v.parse::<u64>().ok());
+  let cursor = read_store_string(&app, &cursor_key(base_url)).and_then(|v| v.parse::<u64>().ok());
   let mut url = format!("{}/api/v1/events", base_url.trim_end_matches('/'));
   if let Some(c) = cursor {
     url = format!("{url}?after={c}");
@@ -188,9 +193,9 @@ async fn run_stream(app: AppHandle, base_url: &str) -> Result<(), String> {
     for (event, data, id) in parser.feed(&String::from_utf8_lossy(&chunk)) {
       if let Some(id_str) = id {
         if let Ok(numeric) = id_str.parse::<u64>() {
-          let current = read_store_string(&app, CURSOR_KEY).and_then(|v| v.parse::<u64>().ok());
+          let current = read_store_string(&app, &cursor_key(base_url)).and_then(|v| v.parse::<u64>().ok());
           if current.map_or(true, |c| numeric > c) {
-            write_cursor(&app, numeric);
+            write_cursor(&app, base_url, numeric);
           }
         }
       }
