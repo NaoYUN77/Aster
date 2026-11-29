@@ -169,7 +169,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       callback(null, config.allowedOrigins.includes(origin));
     },
     methods: ["GET", "POST", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Authorization", "Content-Type", "Cache-Control"],
+    allowedHeaders: ["Authorization", "Content-Type", "Cache-Control", "Last-Event-ID"],
     maxAge: 600,
   });
   // The route config enables the limiter; the shared error handler turns its 429 into the API's
@@ -179,6 +179,31 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   // No password, no bearer token (spec 02): the transport boundary is the loopback bind plus
   // Tailscale Serve. When the operator pins ASTER_TAILSCALE_ALLOWED_USER, Tailscale Serve forwards
   // the authenticated node identity in Tailscale-User-Login; anything else is refused.
+  // Cross-site CSRF guard (spec 02 has no credential to steal, but a malicious page open in the
+  // owner's browser can still fire simple bodyless POSTs at the tailnet URL — tailscale serve
+  // authenticates the machine, not the site). Browsers always attach Origin to cross-site POSTs,
+  // so a mutating request carrying an untrusted one is rejected; non-browser clients send none
+  // and are unaffected. Reads stay open: they are CSRF-safe by method.
+  app.addHook("preHandler", async (request, reply) => {
+    if (request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS") return;
+    const origin = request.headers.origin;
+    if (origin === undefined || origin === "") return;
+    // Same-origin browser traffic (the hosted web UI at whatever tailnet name the operator uses)
+    // carries an Origin whose host matches the request's Host; anything else must be explicitly
+    // allowlisted (capacitor/tauri WebView origins) or it is cross-site by definition. "null"
+    // origins come from sandboxed frames — a classic CSRF vector — so they are NOT exempt.
+    let sameOrigin = false;
+    try {
+      const host = request.headers.host ?? "";
+      sameOrigin = host !== "" && new URL(origin).host === host;
+    } catch {
+      sameOrigin = false;
+    }
+    if (!sameOrigin && !config.allowedOrigins.includes(origin)) {
+      return reply.code(403).send(errorBody("FORBIDDEN", "跨站来源被拒绝"));
+    }
+  });
+
   if (config.tailscaleAllowedUser !== undefined) {
     app.addHook("preHandler", async (request, reply) => {
       if (request.method === "OPTIONS") return;

@@ -866,3 +866,33 @@ test("SSE snapshot and queue.changed keep the pending queue in sync across enque
     await server.close();
   }
 });
+
+test("spec02: cross-site mutation origins are rejected, same-origin and origin-less pass", async () => {
+  const server = await startServer();
+  try {
+    const enqueue = (origin?: string) =>
+      server.app.inject({
+        method: "POST",
+        url: "/api/v1/messages",
+        headers: {
+          "content-type": "application/json",
+          ...(origin === undefined ? {} : { origin }),
+        },
+        payload: { clientMessageId: `csrf-${Math.random()}`, text: "hi" },
+      });
+
+    // 跨站来源（CSRF 形状）一律 403
+    assert.equal((await enqueue("https://evil.example")).statusCode, 403);
+    // 明确 allowlist 的 WebView 来源放行
+    assert.equal((await enqueue("tauri://localhost")).statusCode, 202);
+    // 无 Origin 的非浏览器客户端（curl/原生 daemon）不受影响
+    assert.equal((await enqueue()).statusCode, 202);
+    // GET 不受限制（CSRF-safe 方法）
+    assert.equal(
+      (await server.app.inject({ method: "GET", url: "/api/v1/messages", headers: { origin: "https://evil.example" } })).statusCode,
+      200,
+    );
+  } finally {
+    await server.close();
+  }
+});
