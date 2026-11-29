@@ -37,7 +37,6 @@ async function startServer(options: {
     port: 0,
     host: "127.0.0.1",
     allowedOrigins: ["http://localhost:5173", "https://localhost", "tauri://localhost"],
-    sessionTtlDays: 30,
     staticDir: join(directory, "web-dist"),
     trustProxy: false,
   };

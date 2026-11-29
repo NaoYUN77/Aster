@@ -146,13 +146,19 @@ test("a rendered project must match the description in every host-visible resour
   const extraService = JSON.parse(rendered.stdout);
   extraService.services["agent-vault"] = { image: "example.invalid/x:latest" };
   assert.throws(() => check(JSON.stringify(extraService)), renderCode("RENDER_SERVICE_MISSING"));
-  // The app publishes no port; a rendered mapping is host-reachable surface the description
-  // never sanctioned.
+  // Loopback-only publishing is the spec-02 transport boundary (tailscale serve reaches the
+  // container through it), but anything binding a non-loopback or wildcard host ip is
+  // host-reachable surface the description never sanctioned.
   const published = JSON.parse(rendered.stdout);
   published.services["personal-agent"].ports = [
-    { mode: "host", host_ip: "127.0.0.1", target: 8080, published: "8080", protocol: "tcp" },
+    { mode: "host", host_ip: "0.0.0.0", target: 8080, published: "8080", protocol: "tcp" },
   ];
   assert.throws(() => check(JSON.stringify(published)), renderCode("RENDER_PUBLISHED_PORT"));
+  const wildcard = JSON.parse(rendered.stdout);
+  wildcard.services["personal-agent"].ports = [
+    { mode: "host", target: 8080, published: "8080", protocol: "tcp" },
+  ];
+  assert.throws(() => check(JSON.stringify(wildcard)), renderCode("RENDER_PUBLISHED_PORT"));
   // Boundaries pinned by the base file must survive rendering.
   const weakened = JSON.parse(rendered.stdout);
   delete weakened.services["personal-agent"].cap_drop;

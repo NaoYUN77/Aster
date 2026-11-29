@@ -42,7 +42,6 @@ async function startAutomationServer(options: {
     port: 0,
     host: "127.0.0.1",
     allowedOrigins: ["http://localhost:5173"],
-    sessionTtlDays: 30,
     staticDir: join(directory, "web-dist"),
     trustProxy: false,
   };

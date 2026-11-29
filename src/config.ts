@@ -566,7 +566,6 @@ export type WebConfig = {
   readonly host: string;
   /** Origins allowed to call the API from a desktop/mobile WebView. Same-origin needs no entry. */
   readonly allowedOrigins: readonly string[];
-  readonly sessionTtlDays: number;
   /** Directory of the built frontend; relative paths resolve from the process working directory. */
   readonly staticDir: string;
   /** Whether to trust X-Forwarded-For from the local reverse proxy for the login rate limit. */
@@ -634,7 +633,6 @@ export function readWebConfig(env: NodeJS.ProcessEnv = process.env): WebConfig {
     port: boundedInteger(env, "WEB_PORT", 8787, 1, 65_535),
     host,
     allowedOrigins: readOriginList(env, "WEB_ALLOWED_ORIGINS"),
-    sessionTtlDays: boundedInteger(env, "WEB_SESSION_TTL_DAYS", 30, 1, 3_650),
     staticDir: env.WEB_STATIC_DIR?.trim() || "web/dist",
     trustProxy: rawTrustProxy === "1",
     ...(env.ASTER_TAILSCALE_ALLOWED_USER?.trim() ? { tailscaleAllowedUser: env.ASTER_TAILSCALE_ALLOWED_USER.trim() } : {}),

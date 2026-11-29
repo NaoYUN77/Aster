@@ -356,7 +356,6 @@ test("HTTP /api/v1/usage and /api/v1/usage/budget enforce auth, validate inputs,
     port: 0,
     host: "127.0.0.1",
     allowedOrigins: ["http://localhost:5173"],
-    sessionTtlDays: 30,
     staticDir: join(dir, "web-dist"),
     trustProxy: false,
   };
