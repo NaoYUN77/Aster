@@ -110,7 +110,15 @@ volumes:
     assert.equal(app.stop_grace_period, "45s");
     assert.deepEqual(app.cap_drop, ["ALL"]);
     assert.ok(app.security_opt?.includes("no-new-privileges:true"));
-    assert.ok(!app.ports?.length, "the app must not publish ports");
+    // Spec 02: publishing is sanctioned only when every mapping binds a loopback host ip —
+    // that is exactly how tailscale serve on the host reaches the container.
+    for (const port of app.ports ?? []) {
+      const hostIp = port.host_ip ?? "";
+      assert.ok(
+        hostIp.startsWith("127.") || hostIp === "::1" || hostIp === "localhost",
+        `published port must bind loopback, got host_ip=${hostIp || "(wildcard)"}`,
+      );
+    }
     assert.ok(!app.network_mode, "the app uses direct networking");
     assert.equal(app.environment.DATA_DIR, "/data");
     // The synthetic env file is the one being read: its values are inlined by rendering.
