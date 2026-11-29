@@ -123,10 +123,12 @@ jobs:
           cache-dependency-path: web/package-lock.json
       # capacitor.settings.gradle 引用 web/node_modules/@capacitor/android，
       # 所以 gradle 之前必须先装 web 的 npm 依赖；cap sync 生成
-      # capacitor-cordova-android-plugins 等 gradle 工程引用但不在 git 里的文件。
-      - name: Install web dependencies and sync Capacitor
+      # capacitor-cordova-android-plugins 等工程引用文件，且 capacitor.config.ts 的
+      # webDir 是 dist——不先构建前端，sync 在干净 checkout 上直接失败。
+      - name: Install web dependencies, build, and sync Capacitor
         run: |
           npm ci
+          npm run build
           npx cap sync android
         working-directory: web
       - name: Cache Gradle
