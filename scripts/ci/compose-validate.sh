@@ -34,7 +34,10 @@ check "app base" "$tmp" -f docker-compose.yml
 check "app + browser" "$tmp" -f docker-compose.yml -f docker-compose.browser.yml
 check "app + mitm" "$tmp" -f docker-compose.yml -f docker-compose.mitm.yml
 check "app + mitm + browser" "$tmp" -f docker-compose.yml -f docker-compose.mitm.yml -f docker-compose.browser.yml
-check "app build" "$root" -f docker-compose.build.yml
+# docker-compose.build.yml 是叠加在 base 上的本地构建覆盖（文档用法是合并后 build），
+# 单独渲染它验证不到运维真正执行的组合。
+cp "$root/docker-compose.build.yml" "$tmp/"
+check "app + build override" "$tmp" -f docker-compose.yml -f docker-compose.build.yml
 
 # Dev web stack (deploy/web).
 tmp_web=$(mktemp -d)
