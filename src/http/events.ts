@@ -103,11 +103,23 @@ export class EventHub {
   /** Replay persisted events after a cursor onto a freshly connected response, marked replayed. */
   replayAfter(res: ServerResponse, after: number): number {
     if (this.store === undefined) return 0;
-    const events = this.store.after(after);
-    for (const stored of events) {
-      this.sendTo(res, stored.eventType as SseEventName, stored.payload, stored.id, true);
+    // Paginate until the client is fully caught up: after() caps each batch, and stopping at the
+    // first one would silently drop every notification beyond it (the live stream only covers
+    // events that happen after this connection opened).
+    let total = 0;
+    let cursor = after;
+    for (;;) {
+      const events = this.store.after(cursor);
+      if (events.length === 0) break;
+      for (const stored of events) {
+        this.sendTo(res, stored.eventType as SseEventName, stored.payload, stored.id, true);
+      }
+      total += events.length;
+      const lastId = events[events.length - 1]!.id;
+      if (lastId <= cursor) break; // 防御：游标不动时避免死循环
+      cursor = lastId;
     }
-    return events.length;
+    return total;
   }
 
   private sendComment(comment: string): void {
