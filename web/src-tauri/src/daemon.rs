@@ -24,9 +24,11 @@ const MAX_BACKOFF: Duration = Duration::from_secs(15);
 const NOTIFY_EVENTS: [&str; 3] = ["host.message", "approval.requested", "credential.request"];
 
 fn backoff_for(attempt: u32) -> Duration {
-  // 1s, 2s, 4s, 8s, then pinned at 15s — spec 02 §4.2.
-  let secs = 1u64.checked_shl(attempt.min(3)).unwrap_or(8);
-  Duration::from_secs(secs).min(MAX_BACKOFF)
+  // 1s, 2s, 4s, 8s, then pinned at 15s — spec 02 §4.2. A plain bitshift can never land on 15,
+  // so the ladder is explicit rather than derived.
+  const LADDER_SECS: [u64; 5] = [1, 2, 4, 8, 15];
+  let idx = (attempt as usize).min(LADDER_SECS.len() - 1);
+  Duration::from_secs(LADDER_SECS[idx]).min(MAX_BACKOFF)
 }
 
 fn read_store_string(app: &AppHandle, key: &str) -> Option<String> {
@@ -234,4 +236,51 @@ pub fn start_daemon(app: &AppHandle) {
   tauri::async_runtime::spawn(async move {
     daemon_loop(handle).await;
   });
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn backoff_ladder_matches_spec() {
+    assert_eq!(backoff_for(0), Duration::from_secs(1));
+    assert_eq!(backoff_for(1), Duration::from_secs(2));
+    assert_eq!(backoff_for(2), Duration::from_secs(4));
+    assert_eq!(backoff_for(3), Duration::from_secs(8));
+    assert_eq!(backoff_for(4), MAX_BACKOFF);
+    assert_eq!(backoff_for(99), MAX_BACKOFF);
+  }
+
+  #[test]
+  fn parser_splits_frames_and_keeps_ids() {
+    let mut parser = SseParser::new();
+    let frames = parser.feed("id: 7\nevent: host.message\ndata: {\"text\":\"hi\"}\n\n: heartbeat\n\n");
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].0, "host.message");
+    assert_eq!(frames[0].2.as_deref(), Some("7"));
+    // Heartbeat comments never produce frames.
+    let frames = parser.feed("event: queue.changed\ndata: {}\n\n");
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].2, None);
+  }
+
+  #[test]
+  fn parser_handles_split_chunks() {
+    let mut parser = SseParser::new();
+    assert!(parser.feed("event: host.message\nda").is_empty());
+    let frames = parser.feed("ta: {}\n\n");
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].0, "host.message");
+  }
+
+  #[test]
+  fn summarize_payload_picks_text_and_truncates() {
+    let (title, body) = summarize_payload("host.message", "{\"text\":\"hello world\"}");
+    assert_eq!(title, "Aster 发来消息");
+    assert_eq!(body, "hello world");
+    let long = format!("{{\"text\":\"{}\"}}", "x".repeat(200));
+    let (_, body) = summarize_payload("host.message", &long);
+    assert_eq!(body.chars().count(), 120);
+  }
 }
