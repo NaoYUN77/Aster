@@ -1,0 +1,237 @@
+//! Background SSE daemon (spec 02 §4).
+//!
+//! The webview drops its own SSE connection when hidden on some platforms, so this Rust task
+//! holds a permanent second subscription purely for native notifications. It reconnects with
+//! capped exponential backoff, treats 40s of total silence as a dead connection (any inbound
+//! byte, heartbeat comments included, counts as liveness), persists a durable event cursor in
+//! the tauri store so restarts resume exactly where the stream left off, and only pops a toast
+//! while the main window is unfocused — a focused user is already looking at the webview.
+
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use tauri::{AppHandle, Manager};
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_store::StoreExt;
+
+const STORE_FILE: &str = "settings.json";
+const SERVER_URL_KEY: &str = "serverUrl";
+const CURSOR_KEY: &str = "daemonSseCursor";
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(40);
+const MAX_BACKOFF: Duration = Duration::from_secs(15);
+
+/// Event types worth a native toast. Mirrors PERSISTED_SSE_EVENTS on the server.
+const NOTIFY_EVENTS: [&str; 3] = ["host.message", "approval.requested", "credential.request"];
+
+fn backoff_for(attempt: u32) -> Duration {
+  // 1s, 2s, 4s, 8s, then pinned at 15s — spec 02 §4.2.
+  let secs = 1u64.checked_shl(attempt.min(3)).unwrap_or(8);
+  Duration::from_secs(secs).min(MAX_BACKOFF)
+}
+
+fn read_store_string(app: &AppHandle, key: &str) -> Option<String> {
+  let store = app.store(STORE_FILE).ok()?;
+  store.get(key).and_then(|v| v.as_str().map(String::from))
+}
+
+fn write_cursor(app: &AppHandle, cursor: u64) {
+  if let Ok(store) = app.store(STORE_FILE) {
+    store.set(CURSOR_KEY, serde_json::json!(cursor));
+    let _ = store.save();
+  }
+}
+
+fn window_is_focused(app: &AppHandle) -> bool {
+  app
+    .get_webview_window("main")
+    .map(|w| w.is_focused().unwrap_or(false) && w.is_visible().unwrap_or(false))
+    .unwrap_or(false)
+}
+
+fn notify(app: &AppHandle, title: &str, body: &str) {
+  if window_is_focused(app) {
+    return;
+  }
+  if let Err(err) = app
+    .notification()
+    .builder()
+    .title(title)
+    .body(body)
+    .show()
+  {
+    log::warn!("[daemon] notification failed: {err}");
+  }
+}
+
+fn set_tray_status(app: &AppHandle, status: &str) {
+  if let Some(tray) = app.tray_by_id("main-tray") {
+    let _ = tray.set_tooltip(Some(&format!("Aster — {status}")));
+  }
+}
+
+struct SseParser {
+  buffer: String,
+  event: String,
+  data_lines: Vec<String>,
+  id: Option<String>,
+}
+
+impl SseParser {
+  fn new() -> Self {
+    Self { buffer: String::new(), event: String::new(), data_lines: Vec::new(), id: None }
+  }
+
+  /// Feed raw bytes; returns completed frames as (event, data, id).
+  fn feed(&mut self, chunk: &str) -> Vec<(String, String, Option<String>)> {
+    self.buffer.push_str(&chunk.replace("\r\n", "\n"));
+    let mut frames = Vec::new();
+    while let Some(boundary) = self.buffer.find("\n\n") {
+      let block = self.buffer[..boundary].to_string();
+      self.buffer = self.buffer[boundary + 2..].to_string();
+      for line in block.lines() {
+        if line.is_empty() || line.starts_with(':') {
+          continue;
+        }
+        let (field, value) = match line.find(':') {
+          Some(idx) => {
+            let mut v = &line[idx + 1..];
+            if v.starts_with(' ') {
+              v = &v[1..];
+            }
+            (&line[..idx], v)
+          }
+          None => (line, ""),
+        };
+        match field {
+          "event" => self.event = value.to_string(),
+          "data" => self.data_lines.push(value.to_string()),
+          "id" => self.id = Some(value.to_string()),
+          _ => {}
+        }
+      }
+      if !self.data_lines.is_empty() || !self.event.is_empty() {
+        frames.push((
+          std::mem::take(&mut self.event),
+          self.data_lines.join("\n"),
+          self.id.take(),
+        ));
+        self.data_lines.clear();
+      } else {
+        self.event.clear();
+        self.data_lines.clear();
+        self.id = None;
+      }
+    }
+    frames
+  }
+}
+
+fn summarize_payload(event: &str, data: &str) -> (String, String) {
+  let parsed: serde_json::Value = serde_json::from_str(data).unwrap_or(serde_json::Value::Null);
+  let text = parsed
+    .get("text")
+    .or_else(|| parsed.get("summary"))
+    .or_else(|| parsed.get("toolName"))
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .chars()
+    .take(120)
+    .collect::<String>();
+  let title = match event {
+    "host.message" => "Aster 发来消息".to_string(),
+    "approval.requested" => "操作需要你的批准".to_string(),
+    "credential.request" => "需要填写凭证".to_string(),
+    other => other.to_string(),
+  };
+  (title, if text.is_empty() { "打开 Aster 查看详情".to_string() } else { text })
+}
+
+async fn run_stream(app: AppHandle, base_url: &str) -> Result<(), String> {
+  let cursor = read_store_string(&app, CURSOR_KEY).and_then(|v| v.parse::<u64>().ok());
+  let mut url = format!("{}/api/v1/events", base_url.trim_end_matches('/'));
+  if let Some(c) = cursor {
+    url = format!("{url}?after={c}");
+  }
+
+  let client = reqwest::Client::new();
+  let mut request = client
+    .get(&url)
+    .header("Accept", "text/event-stream")
+    .header("Cache-Control", "no-cache");
+  if let Some(c) = cursor {
+    request = request.header("Last-Event-ID", c.to_string());
+  }
+
+  let response = request.send().await.map_err(|e| format!("connect: {e}"))?;
+  if !response.status().is_success() {
+    return Err(format!("status {}", response.status()));
+  }
+
+  set_tray_status(&app, "已连接");
+  let mut parser = SseParser::new();
+  let mut stream = response.bytes_stream();
+
+  loop {
+    // Any inbound byte proves liveness; 40s of silence means a half-open socket.
+    let next = tokio::time::timeout(HEARTBEAT_TIMEOUT, stream.next()).await;
+    let chunk = match next {
+      Err(_) => return Err("heartbeat timeout".to_string()),
+      Ok(None) => return Err("stream ended".to_string()),
+      Ok(Some(Err(e))) => return Err(format!("read: {e}")),
+      Ok(Some(Ok(bytes))) => bytes,
+    };
+
+    for (event, data, id) in parser.feed(&String::from_utf8_lossy(&chunk)) {
+      if let Some(id_str) = id {
+        if let Ok(numeric) = id_str.parse::<u64>() {
+          let current = read_store_string(&app, CURSOR_KEY).and_then(|v| v.parse::<u64>().ok());
+          if current.map_or(true, |c| numeric > c) {
+            write_cursor(&app, numeric);
+          }
+        }
+      }
+      if NOTIFY_EVENTS.contains(&event.as_str()) {
+        let (title, body) = summarize_payload(&event, &data);
+        notify(&app, &title, &body);
+      }
+    }
+  }
+}
+
+async fn daemon_loop(app: AppHandle) {
+  let mut attempt: u32 = 0;
+  loop {
+    let base_url = read_store_string(&app, SERVER_URL_KEY);
+    let Some(base_url) = base_url.filter(|u| !u.is_empty()) else {
+      set_tray_status(&app, "未配置服务器");
+      tokio::time::sleep(Duration::from_secs(5)).await;
+      continue;
+    };
+
+    let started = std::time::Instant::now();
+    match run_stream(app.clone(), &base_url).await {
+      Ok(()) => {}
+      Err(err) => {
+        log::info!("[daemon] sse disconnected: {err}");
+      }
+    }
+    if started.elapsed() > Duration::from_secs(10) {
+      // 连接曾稳定存活过——这次断开是新的故障，退避重新从 1s 爬坡。
+      attempt = 0;
+    }
+    if app.get_webview_window("main").is_none() {
+      return; // 应用正在退出
+    }
+    set_tray_status(&app, "重连中");
+    let delay = backoff_for(attempt);
+    attempt = attempt.saturating_add(1);
+    tokio::time::sleep(delay).await;
+  }
+}
+
+pub fn start_daemon(app: &AppHandle) {
+  let handle = app.clone();
+  tauri::async_runtime::spawn(async move {
+    daemon_loop(handle).await;
+  });
+}

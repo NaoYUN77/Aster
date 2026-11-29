@@ -4,7 +4,7 @@
 
 > **Self-hosted, single-owner personal AI agent that dreams.** Every night, Aster consolidates your conversation history into layered long-term memory — inside an isolated staging copy, applied file-by-file with compare-and-swap, and reversible with a single command.
 
-个人 AI agent，单所有者，**web 端**使用（Fastify REST/SSE，密码登录）。消息在可恢复的 durable 执行环境里运行 agent 与工具，回复先落盘再经 SSE 送回。基于 [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)（1.5.0）构建，面向一台小规格云服务器长期运行。web/http 是唯一入口；Telegram 与 Slack 适配层已删除（决策见 [ADR 0002](docs/adr/0002-web-is-the-only-entry.md)）。
+个人 AI agent，单所有者，**web 端**使用（Fastify REST/SSE，回环绑定 + tailscale serve 私有网络直达，无密码）。消息在可恢复的 durable 执行环境里运行 agent 与工具，回复先落盘再经 SSE 送回。基于 [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)（1.5.0）构建，面向一台小规格云服务器长期运行。web/http 是唯一入口；Telegram 与 Slack 适配层已删除（决策见 [ADR 0002](docs/adr/0002-web-is-the-only-entry.md)）。
 
 ## 亮点
 
@@ -29,11 +29,11 @@
 2. **持久先于投递**：任何回复先写进 SQLite 再经 SSE 送出；进程随时可以被杀，已完成轮次的历史不丢，重启后从 checkpoint replay。
 3. **观测走旁路**：Langfuse trace 只记标识、长度、耗时与结果码，不碰正文与凭据——观测能力不以扩大敏感面为代价。
 
-一条消息的路径：web 客户端请求（`/api/v1/messages`）→ 密码会话校验 → `web.sqlite` 落盘 → 唯一所有者会话（常驻任务各有自己的会话）→ 记忆层组装上下文（core memory 来自 `$MEMORY_FS_DIR` 的记忆目录，只注入 `MEMORY.md`）→ 模型层调用提供商 → 工具层执行 → 回复落盘并经 SSE 送回；提醒、事件与定时任务作为 host message 写入同一份历史。
+一条消息的路径：web 客户端请求（`/api/v1/messages`）→ `web.sqlite` 落盘 → 唯一所有者会话（常驻任务各有自己的会话）→ 记忆层组装上下文（core memory 来自 `$MEMORY_FS_DIR` 的记忆目录，只注入 `MEMORY.md`）→ 模型层调用提供商 → 工具层执行 → 回复落盘并经 SSE 送回；提醒、事件与定时任务作为 host message 写入同一份历史。
 
 ```mermaid
 flowchart TB
-  client["Web 客户端 / WebView"] --> http["Fastify HTTP + SSE<br/>密码会话 / CORS / 速率限制"]
+  client["Web 客户端 / WebView"] --> http["Fastify HTTP + SSE<br/>回环绑定 / CORS / 速率限制"]
   http --> store["web.sqlite<br/>请求队列 · 会话 · 历史"]
   store --> runtime["pi-durable Session（agent.sqlite）<br/>唯一所有者会话 + 每个常驻任务自己的会话"]
   runtime --> memory["记忆：working state + core memory<br/>MEMORY_FS_DIR 的 MEMORY.md"]
@@ -51,7 +51,7 @@ flowchart TB
 | 层 | 职责 | 主要文件 |
 | --- | --- | --- |
 | 入口与部署 | 组合接线、部署渲染、环境预检、发布清单 | `src/main.ts`、`src/deployment-*.ts`、`src/release-*.ts` |
-| 入口 | web/http 是唯一入口：Fastify REST/SSE、密码登录、请求队列与历史；主动投递（提醒、事件、定时任务）走共享的 `DeliveryChannel` | `src/http/`、`src/channel.ts`、`src/main.ts` |
+| 入口 | web/http 是唯一入口：Fastify REST/SSE、无鉴权（回环 + tailnet 边界）、请求队列与历史；主动投递（提醒、事件、定时任务）走共享的 `DeliveryChannel` | `src/http/`、`src/channel.ts`、`src/main.ts` |
 | 运行时 | 基于 pi-durable 的 Session：durable 执行、checkpoint、replay 恢复；唯一的所有者会话，常驻任务各有自己的会话 | `src/agent.ts` |
 | 记忆 | 归档、工作状态、压缩、上下文规划与快照、生命周期接入与记忆工具；core memory 是 `MEMORY_FS_DIR` 的普通目录，只注入 `MEMORY.md`；后台 dreaming 在私有 staging 副本里整理它，宿主目录快照是回滚路径 | `src/memory/`、`src/memory/fs/` |
 | 工具 | 工具注册表（常驻 + deferred）、MCP 接入与 OAuth 凭据保管、connector 运行时 | `src/tools.ts`、`src/mcp*.ts`、`src/connectors/` |
@@ -64,7 +64,7 @@ flowchart TB
 | 路径 | 内容 |
 | --- | --- |
 | `agent.sqlite`（及 WAL） | 底座会话与执行恢复状态；记忆系统的 working 状态、周期快照投影与轮数计数 |
-| `web.sqlite`（及 WAL） | web 请求队列、登录会话与历史（web 入口的唯一请求存储） |
+| `web.sqlite`（及 WAL） | web 请求队列、SSE 事件游标与历史（web 入口的唯一请求存储） |
 | `memory-fs/` | core memory 目录：根目录 `MEMORY.md` 注入提示词，其它文件按需读取；`.aster/versions/` 保存宿主快照（回滚单元，保留最新 50 份） |
 | `workspace/` | agent 的任务文件 |
 | `mcp.json`（可选） | MCP server 配置 |
@@ -107,7 +107,7 @@ flowchart TB
 
 ## 快速开始
 
-需要 Node.js 24.19.0+，以及可访问所选模型服务与 Web 工具的网络。web 启动前需要先设置所有者密码。
+需要 Node.js 24.19.0+，以及可访问所选模型服务与 Web 工具的网络。服务强制绑定 `127.0.0.1`，无密码登录——访问边界由 tailscale serve 提供（见下文「三步开箱」）。
 
 ```sh
 npm ci
@@ -172,7 +172,13 @@ npm start
 - `EXA_API_KEY`：可选；设置后启用内置 `exa_search`（Exa Search API），与模型 key 和其他 Web 凭据分开配置。免费账户每月 $10 credits，另有一次 $10 开户奖励；具体单价与边界见下方「内置 Web 工具」。
 - `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY`：可选；两个都设置时启用 Langfuse Cloud Trace，可用 `LANGFUSE_TRACING_ENABLED=0` 临时关闭。默认只上报 id、长度、计数、工具名和错误码，不上传消息、脚本、参数或文件内容。MITM 模式下 secret key 使用 `__vault_LANGFUSE_SECRET_KEY__`。
 
-启动前用 `npm run web:set-password` 设置所有者密码（写入 `DATA_DIR/web-auth.json`，只存 scrypt 摘要）。之后在浏览器或 WebView 里登录并发送文字即可。
+### 三步开箱（Tailscale 私有网络）
+
+1. 服务器安装 [Tailscale](https://tailscale.com/download) 并 `tailscale up` 登录你的 tailnet；手机/电脑同样装上并登录同一账号。
+2. `docker compose up -d`（或 `npm start`）启动 Aster——它只监听 `127.0.0.1:8787`，公网与局域网都摸不到。
+3. 服务器上执行 `tailscale serve --bg 127.0.0.1:8787`，然后在任意设备的浏览器打开 `https://<主机名>.<你的tailnet>.ts.net`——无密码直接进入，桌面端/安卓端在设置页填同一地址即可。
+
+可选加固：设置 `ASTER_TAILSCALE_ALLOWED_USER=<你的tailscale登录名>` 后，服务端会校验 `Tailscale-User-Login` 请求头，非本人身份一律 403。`web-auth.json` 时代已结束：残留的密码文件会被忽略并打印一行提示。
 
 ## 记忆系统
 

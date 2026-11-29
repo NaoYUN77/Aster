@@ -5,13 +5,21 @@ import org.json.JSONObject;
 /**
  * Stateful line-by-line SSE parser + alert payload extractor for the Android keep-alive service.
  * Pure Java (no Android runtime dependencies) so it can be unit-tested directly with JUnit.
+ *
+ * Spec 02: frames may carry an `id:` cursor line; the listener receives it so the service can
+ * persist lastEventId for replay after reconnects, reboots and process death.
  */
 public final class SseEventParser {
 
     public static final int MAX_SUMMARY_CHARS = 80;
 
     public interface EventListener {
-        void onEvent(String eventType, String data);
+        /**
+         * @param eventType SSE event field (default "message")
+         * @param data      joined data lines
+         * @param id        parsed numeric cursor id, or -1 when the frame carries none
+         */
+        void onEvent(String eventType, String data, long id);
     }
 
     public static final class AlertPayload {
@@ -28,6 +36,7 @@ public final class SseEventParser {
 
     private String currentEvent = "message";
     private final StringBuilder dataBuffer = new StringBuilder();
+    private long currentId = -1;
 
     public void feedLine(String line, EventListener listener) {
         if (line == null) return;
@@ -50,6 +59,13 @@ public final class SseEventParser {
                 dataBuffer.append('\n');
             }
             dataBuffer.append(value);
+        } else if (line.startsWith("id:")) {
+            String value = line.substring(3).trim();
+            try {
+                currentId = Long.parseLong(value);
+            } catch (NumberFormatException ignored) {
+                // 非数字 id 不是持久化游标，忽略
+            }
         }
     }
 
@@ -57,11 +73,14 @@ public final class SseEventParser {
         if (dataBuffer.length() > 0) {
             String event = currentEvent.isEmpty() ? "message" : currentEvent;
             String data = dataBuffer.toString();
+            long id = currentId;
             dataBuffer.setLength(0);
             currentEvent = "message";
-            listener.onEvent(event, data);
+            currentId = -1;
+            listener.onEvent(event, data, id);
         } else {
             currentEvent = "message";
+            currentId = -1;
         }
     }
 

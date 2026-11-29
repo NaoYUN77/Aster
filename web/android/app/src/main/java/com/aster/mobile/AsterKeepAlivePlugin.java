@@ -25,12 +25,11 @@ public class AsterKeepAlivePlugin extends Plugin {
     @PluginMethod
     public void start(PluginCall call) {
         String baseUrl = call.getString("baseUrl", "");
-        String token = call.getString("token", "");
         boolean muted = Boolean.TRUE.equals(call.getBoolean("muted", false));
         boolean notifyEnabled = Boolean.TRUE.equals(call.getBoolean("notifyEnabled", true));
 
-        if (baseUrl == null || baseUrl.trim().isEmpty() || token == null || token.trim().isEmpty()) {
-            call.reject("baseUrl and token are required");
+        if (baseUrl == null || baseUrl.trim().isEmpty()) {
+            call.reject("baseUrl is required");
             return;
         }
 
@@ -38,7 +37,6 @@ public class AsterKeepAlivePlugin extends Plugin {
         Intent intent = new Intent(context, AsterKeepAliveService.class);
         intent.setAction(AsterKeepAliveService.ACTION_START);
         intent.putExtra(AsterKeepAliveService.EXTRA_BASE_URL, baseUrl.trim());
-        intent.putExtra(AsterKeepAliveService.EXTRA_TOKEN, token.trim());
         intent.putExtra(AsterKeepAliveService.EXTRA_MUTED, muted);
         intent.putExtra(AsterKeepAliveService.EXTRA_NOTIFY_ENABLED, notifyEnabled);
 

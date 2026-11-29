@@ -76,7 +76,7 @@ docker compose logs --tail 50 personal-agent
 docker compose exec personal-agent ls -la /data /data/workspace
 ```
 
-预期日志出现 `Web adapter listening on <host>:<port>; owner <ownerId>; data <dir>`，且无持续报错；**`docker compose ps` 显示 `running` 只表示进程存在，不代表已通过入口验收**。web 入口的验收还需要浏览器/客户端登录、TLS 与端口暴露方式，这些尚未定稿（见 ADR 0002）；本分支不得按本节上线。`web.sqlite`、`agent.sqlite`、`workspace/` 应出现在卷中。
+预期日志出现 `Web adapter listening on <host>:<port>; owner <ownerId>; data <dir>`，且无持续报错；**`docker compose ps` 显示 `running` 只表示进程存在，不代表已通过入口验收**。web 入口的验收方式：tailscale serve 落地后，用浏览器直接打开 tailnet HTTPS 地址（无密码），确认会话连续、工具调用与 SSE 通知正常。`web.sqlite`、`agent.sqlite`、`workspace/` 应出现在卷中。
 
 ### 生产更新与回滚
 
@@ -221,7 +221,7 @@ npm run release:preflight -- \
 
 - 找不到镜像 / `pull access denied`：镜像未构建、未 `load` 或引用写错 —— 核对 `ASTER_IMAGE`，重新分发或拉取。
 - 启动即退出，`Missing configuration`：`.env` 缺项 —— 补齐对应键。
-- 启动即退出，`Web password is not configured`：数据卷里还没有所有者密码 —— 用同一 `DATA_DIR` 运行 `npm run web:set-password`。
+- 启动即退出并提示非回环绑定：`WEB_HOST` 默认且强制为 `127.0.0.1`；容器内保持默认即可，端口映射已固定 `127.0.0.1:8787:8787`，外部经 tailscale serve 访问。
 - 日志出现 `REMOVED_CONFIG: ...`：`.env` 里还留着旧渠道变量 —— 它们已被忽略，从文件里删掉即可，不影响启动。
 - 启动即退出，`flock` 无法加锁：同一数据卷已有实例 —— 停掉旧容器，不要并行运行。
 - `EACCES` / `Unable to open the database file`：卷内文件属主不是 uid 1000 —— `chown -R 1000:1000 /data`。
@@ -231,6 +231,6 @@ npm run release:preflight -- \
 
 ## 12. 上线判定与验证边界
 
-全部满足才算部署验收完成：配置检查输出 `Configuration OK`；所有者登录后的 web 会话、会话连续、工具调用、记忆跨重启均通过；正常重启、执行中断、强杀三种场景通过；`deliveries.js list` 可用且输出可读；未触发 OOM、重启次数稳定；备份归档包含 SQLite、WAL、`workspace/` 和 `mcp-oauth/`、整卷还原演练成功；日志中没有凭据或完整消息内容。
+全部满足才算部署验收完成：配置检查输出 `Configuration OK`；所有者经 tailnet 访问的 web 会话、会话连续、工具调用、记忆跨重启均通过；正常重启、执行中断、强杀三种场景通过；`deliveries.js list` 可用且输出可读；未触发 OOM、重启次数稳定；备份归档包含 SQLite、WAL、`workspace/` 和 `mcp-oauth/`、整卷还原演练成功；日志中没有凭据或完整消息内容。
 
 仓库里能核对的范围：应用镜像可构建、基础 Compose 与 build 覆盖可渲染、主机测试和 GitHub Actions 的单服务拓扑通过。**拓扑不覆盖真实渠道／模型链路，离线预检退出 0 不构成上线授权。** 上面的清单是可选核对项，未勾选不否定已部署；生产事实以所有者确认为准。

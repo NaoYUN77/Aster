@@ -9,6 +9,8 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(AsterKeepAlivePlugin.class);
         super.onCreate(savedInstanceState);
+        // Arm the WorkManager safety net on every cold start; registration is idempotent.
+        AsterSyncWorker.schedule(this);
     }
 
     @Override

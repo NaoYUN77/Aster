@@ -1,5 +1,11 @@
 # Aster 三端联通 v1 架构方案
 
+> **Status (2026-11-30): spec 02 landed.** 认证模型已换：服务强制回环绑定、无密码登录，
+> 访问边界由 tailscale serve 提供；SSE 事件带持久化游标（`sse_events`，7 天/2000 条滚动），
+> 断线经 Last-Event-ID 补推，`/events/poll` 提供安卓兜底拉取。三步开箱：装 Tailscale →
+> `docker compose up -d` → `tailscale serve --bg 127.0.0.1:8787`。下文涉及密码登录、
+> Bearer Token、EXTRA_TOKEN 的内容均为历史描述。
+
 > **Status (2026-11-21): superseded where it describes the channel model.** The Telegram and Slack
 > transports and the `CHANNEL` selector were deleted; web/http is the only entry. Anything below that
 > says "add `CHANNEL=web`", "keep the old channels running" or "`CHANNEL=telegram|slack` behavior is

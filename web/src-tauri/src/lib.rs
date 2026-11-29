@@ -1,3 +1,5 @@
+mod daemon;
+
 #[cfg(desktop)]
 use tauri::{
   menu::{Menu, MenuItem},
@@ -64,6 +66,8 @@ pub fn run() {
 
         tray.build(app)?;
       }
+
+      daemon::start_daemon(app.handle());
 
       Ok(())
     });

@@ -20,6 +20,11 @@ services:
       DATA_DIR: /data
     volumes:
       - personal-agent-data:/data
+    ports:
+      # Spec 02: the transport boundary is loopback plus tailscale serve — the container must
+      # never be reachable from the LAN/公网 directly. tailscale serve on the host proxies
+      # tailnet traffic to 127.0.0.1:8787.
+      - "127.0.0.1:${ASTER_WEB_PORT:-8787}:8787"
     mem_limit: 1g
     pids_limit: 128
     init: true
