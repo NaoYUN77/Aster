@@ -58,7 +58,22 @@ export function useChatEvents(): void {
     let openedOnce = false;
     // Spec 02: durable notification cursor. Persisted per-server so a browser restart resumes
     // exactly where the last event left off; replayed duplicates are filtered by id comparison.
-    const cursorKey = `aster:sseCursor:${baseUrl}`;
+    // 与 daemon 同一类问题：等价写法（:443、大小写、尾斜杠）必须命中同一份游标。
+    const normalizeBaseUrl = (raw: string): string => {
+      try {
+        const url = new URL(raw);
+        const defaultPort = (url.protocol === "https:" && url.port === "443")
+          || (url.protocol === "http:" && url.port === "80");
+        if (defaultPort) url.port = "";
+        url.pathname = url.pathname.replace(/\/+$/, "");
+        url.hash = "";
+        url.search = "";
+        return url.toString().replace(/\/+$/, "");
+      } catch {
+        return raw.replace(/\/+$/, "");
+      }
+    };
+    const cursorKey = `aster:sseCursor:${normalizeBaseUrl(baseUrl)}`;
     let cursor: number | null = null;
     try {
       const stored = window.localStorage.getItem(cursorKey);

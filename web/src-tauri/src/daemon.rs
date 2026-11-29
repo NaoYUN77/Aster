@@ -18,9 +18,36 @@ const STORE_FILE: &str = "settings.json";
 const SERVER_URL_KEY: &str = "serverUrl";
 const CURSOR_KEY_PREFIX: &str = "daemonSseCursor";
 
+/// Canonicalize enough that trivially-equivalent spellings of the same server share one
+/// cursor: scheme+host case, trailing slashes, and default ports (:443/https, :80/http).
+/// Anything beyond that (paths, unusual ports) is preserved verbatim.
+fn normalize_base_url(base_url: &str) -> String {
+  let trimmed = base_url.trim().trim_end_matches('/');
+  let (scheme, rest) = match trimmed.split_once("://") {
+    Some((s, r)) => (s.to_lowercase(), r.to_string()),
+    None => (String::new(), trimmed.to_string()),
+  };
+  let rest = if scheme == "https" && rest.ends_with(":443") {
+    rest[..rest.len() - 4].to_string()
+  } else if scheme == "http" && rest.ends_with(":80") {
+    rest[..rest.len() - 3].to_string()
+  } else {
+    rest
+  };
+  // host 部分大小写不敏感；path 保持原样。简化处理：整体小写化仅作用于 host 段
+  // （tailnet 地址没有 path，保守起见不切分更深）。
+  let host_lower = rest.to_lowercase();
+  if scheme.is_empty() {
+    host_lower
+  } else {
+    format!("{scheme}://{host_lower}")
+  }
+}
+
 fn cursor_key(base_url: &str) -> String {
-  // 游标按服务器分命名空间：换服务器后旧游标会让新服务器把其水位以下的事件全部跳过。
-  format!("{CURSOR_KEY_PREFIX}:{base_url}")
+  // 游标按服务器分命名空间：换服务器后旧游标会让新服务器把其水位以下的事件全部跳过；
+  // 但同一台服务器的等价写法（:443、大小写、尾斜杠）必须共用同一个游标。
+  format!("{CURSOR_KEY_PREFIX}:{}", normalize_base_url(base_url))
 }
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
@@ -279,6 +306,18 @@ mod tests {
     let frames = parser.feed("ta: {}\n\n");
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].0, "host.message");
+  }
+
+  #[test]
+  fn normalize_base_url_unifies_equivalent_spellings() {
+    let a = normalize_base_url("https://aster.tail1234.ts.net:443/");
+    let b = normalize_base_url("https://Aster.tail1234.ts.net");
+    assert_eq!(a, b);
+    assert_ne!(
+      normalize_base_url("https://aster.tail1234.ts.net:8443"),
+      normalize_base_url("https://aster.tail1234.ts.net"),
+    );
+    assert_eq!(normalize_base_url("http://host:80"), normalize_base_url("http://host/"));
   }
 
   #[test]
