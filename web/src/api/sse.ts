@@ -11,15 +11,22 @@ export type ServerEvent = {
 
 export type SubscribeOptions = {
   baseUrl: string;
-  token: string;
   signal: AbortSignal;
   onEvent: (event: ServerEvent) => void;
   onOpen?: () => void;
   onClose?: () => void;
   onState?: (state: SseState) => void;
-  onUnauthorized?: () => void;
+  /**
+   * Durable cursor of the last persisted notification event the client has seen (spec 02).
+   * Sent as Last-Event-ID / ?after= on every connect so the server replays what was missed.
+   * The caller initializes it from snapshot.latestEventId on first contact and advances it on
+   * every id-carrying event; persisting it is the caller's job.
+   */
+  getCursor?: () => number | null;
   /** 测试注入；默认使用全局 fetch。 */
   fetchImpl?: typeof fetch;
+  /** 测试注入：覆盖心跳超时毫秒数（默认 40s）。 */
+  heartbeatTimeoutMs?: number;
 };
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -100,12 +107,13 @@ export async function subscribeEvents(options: SubscribeOptions): Promise<void> 
     setState(attempt === 0 ? "connecting" : "reconnecting");
     let response: Response;
     try {
-      response = await fetchImpl(url, {
+      const cursor = options.getCursor?.() ?? null;
+      response = await fetchImpl(cursor === null ? url : `${url}?after=${cursor}`, {
         method: "GET",
         headers: {
           Accept: "text/event-stream",
-          Authorization: `Bearer ${options.token}`,
           "Cache-Control": "no-cache",
+          ...(cursor === null ? {} : { "Last-Event-ID": String(cursor) }),
         },
         cache: "no-store",
         signal: options.signal,
@@ -125,12 +133,6 @@ export async function subscribeEvents(options: SubscribeOptions): Promise<void> 
       throw apiError;
     }
 
-    if (response.status === 401) {
-      options.onUnauthorized?.();
-      setState("closed");
-      throw new ApiError("UNAUTHORIZED", "登录已失效，请重新登录", 401);
-    }
-
     if (!response.ok || !response.body) {
       attempt += 1;
       setState("reconnecting");
@@ -145,11 +147,26 @@ export async function subscribeEvents(options: SubscribeOptions): Promise<void> 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    // Watchdog (spec 02 §3.3): any byte — heartbeat comment included — proves the connection is
+    // alive; 40s of silence means a half-open socket the OS will never report, so cut it and
+    // reconnect instead of waiting for the user to reopen the window.
+    const heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? 40_000;
+    let watchdog: number | undefined;
+    let watchdogFired = false;
+    const armWatchdog = () => {
+      if (watchdog !== undefined) window.clearTimeout(watchdog);
+      watchdog = window.setTimeout(() => {
+        watchdogFired = true;
+        void reader.cancel().catch(() => undefined);
+      }, heartbeatTimeoutMs);
+    };
+    armWatchdog();
 
     try {
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
+        armWatchdog();
         buffer += decoder.decode(value, { stream: true });
         buffer = buffer.replace(/\r\n/g, "\n");
 
@@ -170,11 +187,14 @@ export async function subscribeEvents(options: SubscribeOptions): Promise<void> 
       }
       void error;
     } finally {
+      if (watchdog !== undefined) window.clearTimeout(watchdog);
+      watchdog = undefined;
       try {
         await reader.cancel();
       } catch {
         /* ignore */
       }
+      void watchdogFired;
     }
 
     if (options.signal.aborted) {

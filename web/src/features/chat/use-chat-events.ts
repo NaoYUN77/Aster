@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
@@ -28,14 +28,27 @@ import { reduceQueue } from "./queue-state";
  */
 export function useChatEvents(): void {
   const status = useAuthStore((state) => state.status);
-  const token = useAuthStore((state) => state.token);
+  const [wakeTick, setWakeTick] = useState(0);
+
+  useEffect(() => {
+    const poke = () => setWakeTick((tick) => tick + 1);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") poke();
+    };
+    window.addEventListener("online", poke);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("online", poke);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, []);
   const baseUrl = useConnectionStore((state) => state.baseUrl);
   const setSseState = useChatStore((state) => state.setSseState);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
   useEffect(() => {
-    if (status !== "authenticated" || !token || baseUrl === "") {
+    if (status !== "authenticated" || baseUrl === "") {
       setSseState("closed");
       return;
     }
@@ -43,7 +56,26 @@ export function useChatEvents(): void {
     const controller = new AbortController();
     const timers = new Set<number>();
     let openedOnce = false;
-    let unauthorizedNotified = false;
+    // Spec 02: durable notification cursor. Persisted per-server so a browser restart resumes
+    // exactly where the last event left off; replayed duplicates are filtered by id comparison.
+    const cursorKey = `aster:sseCursor:${baseUrl}`;
+    let cursor: number | null = null;
+    try {
+      const stored = window.localStorage.getItem(cursorKey);
+      cursor = stored !== null && /^\d+$/.test(stored) ? Number(stored) : null;
+    } catch {
+      cursor = null;
+    }
+    const advanceCursor = (id: number) => {
+      if (cursor !== null && id <= cursor) return;
+      cursor = id;
+      try {
+        window.localStorage.setItem(cursorKey, String(id));
+      } catch {
+        /* 隐私模式写不进去也照常工作，只是下次全量重放 */
+      }
+    };
+    const getCursor = () => cursor;
     // snapshot.queue / queue.changed 比兜底 GET 新；兜底结果不能反过来覆盖它们。
     let snapshotQueueSeen = false;
     let queueEventSeen = false;
@@ -72,6 +104,14 @@ export function useChatEvents(): void {
     };
 
     const handle = (raw: ServerEvent) => {
+      if (raw.id !== undefined && /^\d+$/.test(raw.id)) {
+        const numericId = Number(raw.id);
+        if (cursor !== null && numericId <= cursor) {
+          // Already processed before a restart/replay — drop the duplicate entirely.
+          return;
+        }
+        advanceCursor(numericId);
+      }
       const event = parseServerEvent(raw.event, raw.data);
       const chat = useChatStore.getState();
 
@@ -106,6 +146,11 @@ export function useChatEvents(): void {
           }
           if (event.activeSubagents !== undefined) {
             useSubagentStore.getState().setAll(event.activeSubagents);
+          }
+          if (event.latestEventId !== undefined && cursor === null) {
+            // First contact: everything up to the snapshot is already reflected in the
+            // snapshot payload itself, so the cursor starts at the snapshot tip.
+            advanceCursor(event.latestEventId);
           }
           break;
         }
@@ -372,7 +417,7 @@ export function useChatEvents(): void {
 
     void subscribeEvents({
       baseUrl,
-      token,
+      getCursor,
       signal: controller.signal,
       onState: setSseState,
       onEvent: handle,
@@ -390,12 +435,6 @@ export function useChatEvents(): void {
         }
         openedOnce = true;
       },
-      onUnauthorized: () => {
-        if (unauthorizedNotified) return;
-        unauthorizedNotified = true;
-        toast.error("登录已失效，请重新登录");
-        void useAuthStore.getState().invalidate();
-      },
     }).catch((error: unknown) => {
       if (controller.signal.aborted) return;
       const apiError = toApiError(error);
@@ -408,5 +447,5 @@ export function useChatEvents(): void {
       for (const timer of timers) window.clearTimeout(timer);
       timers.clear();
     };
-  }, [status, token, baseUrl, queryClient, setSseState]);
+  }, [status, baseUrl, queryClient, setSseState, wakeTick]);
 }

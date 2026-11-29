@@ -13,12 +13,12 @@ export function SetupPage() {
   const navigate = useNavigate();
 
   const goBack = () => {
-    navigate(status === "authenticated" ? "/" : "/login", { replace: true });
+    navigate("/", { replace: true });
   };
 
   // Web 同源，不提供服务器地址输入（架构文档 5.4）。
   if (platform() === "web") {
-    return <Navigate to={status === "authenticated" ? "/" : "/login"} replace />;
+    return <Navigate to="/" replace />;
   }
 
   return (
