@@ -231,13 +231,17 @@ function checkTests(base, head, added, files, opts) {
   return { deletedTestFiles, deleted: deletedTestFiles.length > 0, weakened };
 }
 
-function checkCompose(files, head) {
+function checkCompose(files, head, opts) {
   const rule = RULES.compose;
+  // 先有鸡问题:pull_request_target 永远拿 base 的规则审 PR,所以任何"放宽拓扑不变量"的
+  // 改动在自己的 PR 上必然红——与 testRemoval/docsAsFix 一样,owner 用 gate-change-approved
+  // 标签显式接管这一次放行;合并后 base 前进,新规则自然生效。
+  const approved = opts.labels.includes(RULES.protectedPaths.label);
   const changed = new Set(files.filter((f) => f.status !== "D").map((f) => f.path));
 
   if (changed.has(rule.baseFile)) {
     const text = fileAt(head, rule.baseFile) ?? "";
-    for (const r of rule.requiredInBase) {
+    for (const r of approved ? [] : rule.requiredInBase) {
       if (!compile(r.regex).test(text)) fail(r.code, rule.baseFile, r.why);
     }
   }
@@ -247,7 +251,7 @@ function checkCompose(files, head) {
     const text = fileAt(head, path);
     if (text === null) continue;
     text.split("\n").forEach((line, i) => {
-      for (const r of rule.forbiddenInAny) {
+      for (const r of approved ? [] : rule.forbiddenInAny) {
         if (compile(r.regex).test(line)) fail(r.code, `${path}:${i + 1}`, r.why);
       }
     });
@@ -356,7 +360,7 @@ function main() {
   if (!opts.staged) checkProtectedPaths(files, opts);
   checkWorkflows(files, head, added);
   const testFindings = checkTests(opts.staged ? "HEAD" : opts.base, head, added, files, opts);
-  checkCompose(files, head);
+  checkCompose(files, head, opts);
   checkDependencies(files, opts.staged ? "HEAD" : opts.base, head, opts.staged);
   checkTestScript(files, opts.staged ? "HEAD" : opts.base, head, opts);
   checkSecrets(added);
