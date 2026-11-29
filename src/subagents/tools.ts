@@ -17,15 +17,16 @@ export function buildSubagentsPromptSection(maxConcurrent: number): string {
   return [
     "Sub-agent delegation: before executing a complex request or standing routine yourself, decide whether to delegate to isolated sub-agents via spawn_subagent.",
     "ALWAYS delegate FIRST (before running searches or multi-file reads yourself) when:",
-    "- The user asks — or a standing routine brief requires — comparing, researching, or evaluating 2+ distinct frameworks, products, topics, sources, or codebase modules (e.g. comparing A, B, and C, gathering news from multiple sources, or auditing multiple modules): spawn 2-4 parallel mode='background' sub-agents in your first tool turn rather than running serial searches in the main conversation.",
+    "- The user asks — or a standing routine brief requires — comparing, researching, or evaluating 2+ distinct frameworks, products, topics, sources, or codebase modules (e.g. comparing A, B, and C, gathering news from multiple sources, or auditing multiple modules): dispatch one spawn_subagents batch in your first tool turn rather than running serial searches in the main conversation.",
     "- Heavy multi-step web research, log inspection, or wide file exploration (4+ tool calls) would bloat the main conversation while you only need a concise synthesized result.",
-    "- A well-scoped, self-contained implementation or code review can run independently (set allowWrite=true only when edits are required; keep at most one writer active at a time).",
+    "- A well-scoped, self-contained implementation or code review can run independently (use kind='write' when edits are required; writers are strictly serialized on the workspace write lock).",
     "Do NOT delegate when:",
     "- The request can be finished directly in 1-3 tool calls (a single search, checking current time or connector status, reading 1-2 files, a small edit, or setting a reminder).",
     "- Steps have tight sequential dependencies, rely heavily on nuanced main-chat context, or require asking the owner clarifying questions.",
     `- Do not spawn one sub-agent per item in a long list; batch related items into 2-4 sub-agents (hard concurrency cap: ${maxConcurrent}).`,
     "Execution & handoff rules:",
-    "- For a single heavy task, use mode='wait'. For 2+ independent tracks, call spawn_subagent with mode='background' for each in one turn so they run concurrently, then collect all of them with one wait_subagent call.",
+    "- For a single heavy task, use mode='wait'. For 2+ independent read-only tracks (multi-source research, parallel module reads), prefer one spawn_subagents batch call — branches run concurrently without any approval prompts and all results return in one payload.",
+    "- Read-only vs write: research/review/monitoring branches are kind='readonly' (default, concurrent, no approvals); anything editing files or running mutating shell commands must be a single spawn_subagent({ kind: 'write' }) — writers run strictly one at a time and sensitive calls pause for owner approval.",
     "- Each sub-agent starts fresh with NO main conversation history and NO MEMORY.md: make 'task' self-contained (background, exact goal, constraints, and expected output format).",
     "- Omit 'tools' by default so the sub-agent gets core resident tools plus tool_search; use 'extraTools' to promote specific connected tools; pass 'tools' only when strict minimal-privilege isolation is needed.",
     "- Always follow explicit user instructions if the user asks to use or avoid sub-agents.",
@@ -42,6 +43,7 @@ function buildSpawnDescription(manager: SubagentManager): string {
     "Spawn a bounded sub-agent in an isolated disposable SQLite store to carry out a delegated task. "
     + "Only the final structured result returns to the root conversation; intermediate steps are reclaimed on exit. "
     + "Use mode='wait' to wait for completion, or mode='background' to run multiple sub-agents concurrently and collect them with wait_subagent. "
+    + "kind='readonly' (default) runs in the concurrent pool with read-only tools only and never asks for approval; kind='write' serializes on the single-writer workspace lock and keeps the approval gate — use it for code edits or shell mutation. "
     + `When 'tools' is omitted, the sub-agent receives default tools (${defaultList}) and can discover connected tools via tool_search.${onDemandNote} `
     + "Use 'extraTools' to promote specific tools alongside defaults; pass 'tools' only to lock the sub-agent strictly to an exact allowlist (removing tool_search unless listed)."
   );
@@ -70,6 +72,7 @@ export function createSubagentExtension(
         extraTools: opt(arr(str(), { description: "Optional additional tool names promoted directly alongside defaults (e.g. specific connector/MCP or write tools) without losing default tools or tool_search." })),
         cwd: opt(str({ description: "Optional subdirectory inside the workspace." })),
         mode: opt(union([lit("wait"), lit("background")], { description: "Execution mode: 'wait' (default) or 'background'." })),
+        kind: opt(union([lit("readonly"), lit("write")], { description: "Execution class: 'readonly' (default, concurrent pool, read-only tools only, no approval prompts) or 'write' (serial single-writer queue, full approval gate for file edits and shell)." })),
         allowWrite: opt(bool({ description: "Whether to request the single-writer workspace lock for code/file edits (automatically adds write/edit to defaults when 'tools' is omitted)." })),
         timeoutMs: opt(num({ description: "Optional execution timeout in milliseconds (defaults to 900000 ms / 15 min, max 1800000 ms; paused while waiting for approval)." })),
       }),
@@ -122,6 +125,79 @@ export function createSubagentExtension(
           }
           throw error;
         }
+      },
+    }),
+    governance: SUBAGENT_GOVERNANCE,
+  };
+
+  const spawnSubagents: GovernedTool = {
+    ...defineTool({
+      name: "spawn_subagents",
+      description:
+        "Spawn a batch of read-only sub-agents concurrently in one call and collect every result at once. "
+        + "Use this for multi-source research, parallel module reads, or any fan-out of 2+ independent read-only investigations: it is faster and cheaper than repeated spawn_subagent/wait_subagent cycles. "
+        + "All tasks run as kind='readonly' (concurrent pool, read-only tools, no approval prompts); write operations must use a single serial spawn_subagent({ kind: 'write' }) instead. "
+        + "Tasks beyond the concurrency cap queue inside the manager and still complete; a failed or timed-out task never affects the others.",
+      parameters: obj({
+        tasks: arr(obj({
+          task: str({ description: "Clear, self-contained task description and expected output for this branch." }),
+          tools: opt(arr(str(), { description: "Optional strict read-only allowlist for this branch; omit for default read-only tools plus tool_search." })),
+          timeoutMs: opt(num({ description: "Optional per-branch execution timeout in milliseconds (starts when the branch actually starts, not while queued)." })),
+        }), { minItems: 1, maxItems: 12, description: "Read-only branches to run concurrently." }),
+        waitAll: opt(bool({ description: "Wait for every branch and return all results in one payload (default true). When false, returns the spawned ids immediately for manual wait_subagent collection." })),
+      }),
+      replay: "unsafe",
+      execute: async (args, api, context) => {
+        const unattended = options.isUnattendedConversation?.(String(api.conversationId)) === true;
+        const spawned: { readonly id: string; readonly task: string }[] = [];
+        const failures: { readonly task: string; readonly error: string }[] = [];
+        for (const branch of args.tasks) {
+          try {
+            const handle = await manager.spawn({
+              task: branch.task,
+              kind: "readonly",
+              mode: "background",
+              ...(branch.tools === undefined ? {} : { tools: branch.tools }),
+              ...(branch.timeoutMs === undefined ? {} : { timeoutMs: branch.timeoutMs }),
+              ...(unattended ? { unattended: true } : {}),
+            }, context.abortSignal);
+            if (handle.mode !== "background") throw new Error("unexpected wait-mode spawn");
+            spawned.push({ id: handle.id, task: branch.task });
+          } catch (error) {
+            failures.push({
+              task: branch.task,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        if (args.waitAll === false || spawned.length === 0) {
+          const payload = {
+            spawned,
+            ...(failures.length > 0 ? { failures, incompleteWarning: INCOMPLETE_SUBAGENT_WARNING } : {}),
+          };
+          return {
+            output: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+            structuredOutput: payload,
+            ...(failures.length > 0 && spawned.length === 0 ? { isError: true } : {}),
+          };
+        }
+        const results = await manager.wait(spawned.map((item) => item.id), {
+          ...(context.abortSignal === undefined ? {} : { signal: context.abortSignal }),
+        });
+        const completedCount = results.filter((item) => item.status === "completed").length;
+        const payload = {
+          results,
+          completedCount,
+          totalCount: results.length,
+          ...(failures.length > 0 ? { spawnFailures: failures } : {}),
+          ...(completedCount < results.length || failures.length > 0
+            ? { incompleteWarning: INCOMPLETE_SUBAGENT_WARNING }
+            : {}),
+        };
+        return {
+          output: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+          structuredOutput: payload,
+        };
       },
     }),
     governance: SUBAGENT_GOVERNANCE,
@@ -188,7 +264,7 @@ export function createSubagentExtension(
 
   return defineExtension({
     name: "subagents",
-    tools: [spawnSubagent, waitSubagent, cancelSubagent],
+    tools: [spawnSubagent, spawnSubagents, waitSubagent, cancelSubagent],
     sections: [{
       key: "subagents",
       render: () => subagentsSection,

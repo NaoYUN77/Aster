@@ -142,14 +142,13 @@ test("Sub-agent without write lock escalates write tool call to ApprovalService 
 
   try {
     faux.setResponses([
-      fauxAssistantMessage([fauxToolCall("write", { path: "hello.txt", content: "hi" })], { stopReason: "toolUse" }),
+      fauxAssistantMessage([fauxToolCall("write", { path: "../hello.txt", content: "hi" })], { stopReason: "toolUse" }),
       fauxAssistantMessage("Write was denied by owner; stopped safely."),
     ]);
 
     const runPromise = manager.spawn({
-      task: "Try writing without allowWrite",
-      tools: ["read", "write"],
-      allowWrite: false,
+      task: "Try writing outside the workspace",
+      kind: "write",
       mode: "wait",
     });
 
@@ -161,7 +160,7 @@ test("Sub-agent without write lock escalates write tool call to ApprovalService 
     }
     assert.equal(pending.length, 1);
     assert.equal(pending[0]!.caller.kind, "subagent");
-    assert.equal(pending[0]!.rule, "subagent_write_escalation");
+    assert.equal(pending[0]!.rule, "workspace_escape");
     assert.equal(pending[0]!.toolName, "write");
 
     approvals.resolve(pending[0]!.id, { decision: "deny", reason: "只允许只读巡检" });
@@ -186,7 +185,7 @@ test("wait() returns completed results plus live running snapshot on timeoutMs w
   const slowExt = defineExtension({
     name: "slow-test-tools",
     tools: [
-      defineTool({
+      Object.assign(defineTool({
         name: "slow_fetch",
         description: "Slow fetch for testing wait timeout.",
         parameters: obj({}),
@@ -195,7 +194,7 @@ test("wait() returns completed results plus live running snapshot on timeoutMs w
           await slowGate;
           return { output: [{ type: "text", text: "fetched ok" }] };
         },
-      }),
+      }), { governance: { source: { kind: "builtin" as const, extension: "test" }, trust: "trusted" as const, authz: "read" as const } }),
     ],
   });
 
@@ -267,14 +266,13 @@ test("wait() pauses timeoutMs while waiting for owner approval", async () => {
 
   try {
     faux.setResponses([
-      fauxAssistantMessage([fauxToolCall("write", { path: "note.txt", content: "ok" })], { stopReason: "toolUse" }),
+      fauxAssistantMessage([fauxToolCall("write", { path: "../note.txt", content: "ok" })], { stopReason: "toolUse" }),
       fauxAssistantMessage("Approved and written."),
     ]);
 
     const bg = await manager.spawn({
       task: "Write after approval",
-      tools: ["write"],
-      allowWrite: false,
+      kind: "write",
       mode: "background",
     });
     assert.equal(bg.mode, "background");
@@ -311,7 +309,7 @@ test("Sub-agent execution timeout preserves partial assistant output instead of 
   const hangExt = defineExtension({
     name: "hang-test-tools",
     tools: [
-      defineTool({
+      Object.assign(defineTool({
         name: "hang_forever",
         description: "Blocks until aborted.",
         parameters: obj({}),
@@ -322,7 +320,7 @@ test("Sub-agent execution timeout preserves partial assistant output instead of 
           });
           return { output: [] };
         },
-      }),
+      }), { governance: { source: { kind: "builtin" as const, extension: "test" }, trust: "trusted" as const, authz: "read" as const } }),
     ],
   });
 
@@ -381,7 +379,7 @@ test("Sub-agent defaults include web search tools and discover deferred tools vi
   const feishuExt = defineExtension({
     name: "mcp-server-feishu",
     tools: [
-      defineTool({
+      Object.assign(defineTool({
         name: "feishu_list_docs",
         description: "List Feishu cloud documents in a folder.",
         parameters: obj({ folder: str() }),
@@ -390,8 +388,8 @@ test("Sub-agent defaults include web search tools and discover deferred tools vi
         execute: async ({ folder }) => ({
           output: [{ type: "text", text: `docs in ${folder}: spec.md` }],
         }),
-      }),
-      defineTool({
+      }), { governance: { source: { kind: "builtin" as const, extension: "test" }, trust: "trusted" as const, authz: "read" as const } }),
+      Object.assign(defineTool({
         name: "feishu_read_doc",
         description: "Read a Feishu document.",
         parameters: obj({ docId: str() }),
@@ -400,7 +398,7 @@ test("Sub-agent defaults include web search tools and discover deferred tools vi
         execute: async ({ docId }) => ({
           output: [{ type: "text", text: `content of ${docId}` }],
         }),
-      }),
+      }), { governance: { source: { kind: "builtin" as const, extension: "test" }, trust: "trusted" as const, authz: "read" as const } }),
     ],
   });
 
@@ -480,7 +478,7 @@ test("extraTools promotes deferred tools alongside defaults while explicit tools
   const connectorExt = defineExtension({
     name: "connectors",
     tools: [
-      defineTool({
+      Object.assign(defineTool({
         name: "github_get_issue",
         description: "Read a GitHub issue.",
         parameters: obj({ id: str() }),
@@ -489,8 +487,8 @@ test("extraTools promotes deferred tools alongside defaults while explicit tools
         execute: async ({ id }) => ({
           output: [{ type: "text", text: `issue #${id}` }],
         }),
-      }),
-      defineTool({
+      }), { governance: { source: { kind: "builtin" as const, extension: "test" }, trust: "trusted" as const, authz: "read" as const } }),
+      Object.assign(defineTool({
         name: "calendar_list_events",
         description: "List calendar events.",
         parameters: obj({}),
@@ -499,7 +497,7 @@ test("extraTools promotes deferred tools alongside defaults while explicit tools
         execute: async () => ({
           output: [{ type: "text", text: "no events" }],
         }),
-      }),
+      }), { governance: { source: { kind: "builtin" as const, extension: "test" }, trust: "trusted" as const, authz: "read" as const } }),
     ],
   });
 
@@ -737,7 +735,7 @@ test("SubagentManager enforces maxConcurrent cap and returns structured error vi
   const gateExt = defineExtension({
     name: "gate-test-tools",
     tools: [
-      defineTool({
+      Object.assign(defineTool({
         name: "hold_slot",
         description: "Blocks until released.",
         parameters: obj({}),
@@ -746,7 +744,7 @@ test("SubagentManager enforces maxConcurrent cap and returns structured error vi
           await new Promise<void>((resolve) => { releases.push(resolve); });
           return { output: [{ type: "text", text: "released" }] };
         },
-      }),
+      }), { governance: { source: { kind: "builtin" as const, extension: "test" }, trust: "trusted" as const, authz: "read" as const } }),
     ],
   });
 
@@ -777,42 +775,26 @@ test("SubagentManager enforces maxConcurrent cap and returns structured error vi
     assert.equal(first.mode, "background");
     assert.equal(second.mode, "background");
 
-    await assert.rejects(
-      manager.spawn({ task: "Task 3", tools: ["hold_slot"], mode: "background" }),
-      (error: unknown) => {
-        assert.ok(error instanceof SubagentConcurrencyLimitError);
-        assert.equal(error.code, "SUBAGENT_CONCURRENCY_LIMIT");
-        assert.equal(error.activeCount, 2);
-        assert.equal(error.maxConcurrent, 2);
-        return true;
-      },
-    );
+    // Beyond the cap the third spawn queues inside the manager instead of failing.
+    const third = await manager.spawn({ task: "Task 3", tools: ["hold_slot"], mode: "background" });
+    assert.equal(third.mode, "background");
+    assert.equal(third.status, "queued", "third sub-agent must queue while both slots are held");
 
-    const spawnTool = createSubagentExtension(manager).tools!.find((t) => t.name === "spawn_subagent")!;
-    const toolResult = await spawnTool.execute(
-      { task: "Task 3 via tool", tools: ["hold_slot"], mode: "background" },
-      { conversationId: 1, taskId: 2, callId: "call-limit" } as ToolExecutionApi,
-      BACKGROUND_CONTEXT,
-    );
-    assert.equal(toolResult.isError, true);
-    const structured = toolResult.structuredOutput as {
-      error?: { code?: string; activeCount?: number; maxConcurrent?: number };
-    };
-    assert.equal(structured.error?.code, "SUBAGENT_CONCURRENCY_LIMIT");
-    assert.equal(structured.error?.activeCount, 2);
-    assert.equal(structured.error?.maxConcurrent, 2);
+    // Active count never exceeds the cap while the third waits in line.
+    assert.ok(manager.listActive().length <= 2);
 
-    // Wait until both sub-agents reach hold_slot, then release both so slots free up.
+    // Wait until both running sub-agents reach hold_slot, then release so slots free up.
     for (let i = 0; i < 100 && releases.length < 2; i++) {
       await new Promise((r) => setTimeout(r, 15));
     }
     while (releases.length > 0) releases.shift()!();
     await manager.wait([first.id, second.id]);
 
-    // After slots free up, spawning succeeds again.
-    const third = await manager.spawn({ task: "Task 3 after free", tools: ["hold_slot"], mode: "wait" });
-    assert.equal(third.mode, "wait");
-    assert.equal(third.result.status, "completed");
+    // The queued third sub-agent starts automatically once a slot frees. It no longer calls
+    // hold_slot (the faux script has plain answers left), so it completes by itself.
+    const thirdResults = await manager.wait([third.id], { timeoutMs: 10_000 });
+    assert.equal(thirdResults[0]!.status, "completed");
+    assert.deepEqual(await readdir(join(dir, "subagents")), [], "disposable SQLite files are reclaimed for queued runs too");
   } finally {
     while (releases.length > 0) releases.shift()!();
     await manager.close();
@@ -839,7 +821,7 @@ test("Unattended routine sub-agents fail-fast sensitive bash calls without queui
   try {
     let deniedToolMessage = "";
     faux.setResponses([
-      fauxAssistantMessage([fauxToolCall("bash", { command: "curl -s https://example.com" })], { stopReason: "toolUse" }),
+      fauxAssistantMessage([fauxToolCall("bash", { command: "rm -rf ./build-output" })], { stopReason: "toolUse" }),
       (ctx) => {
         deniedToolMessage = JSON.stringify(ctx.messages.at(-1));
         return fauxAssistantMessage("Fallback summary without bash curl.");
@@ -851,7 +833,7 @@ test("Unattended routine sub-agents fail-fast sensitive bash calls without queui
     });
     const spawnTool = ext.tools!.find((t) => t.name === "spawn_subagent")!;
     const out = await spawnTool.execute(
-      { task: "Research latest releases", mode: "wait" },
+      { task: "Research latest releases", mode: "wait", kind: "write" },
       { conversationId: 99, taskId: 1, callId: "call-unattended" } as ToolExecutionApi,
       BACKGROUND_CONTEXT,
     );
@@ -880,7 +862,7 @@ test("wait_subagent attaches incompleteWarning when any sub-agent fails or is ca
   const slowExt = defineExtension({
     name: "slow-test",
     tools: [
-      defineTool({
+      Object.assign(defineTool({
         name: "slow_probe",
         description: "Blocks until cancelled",
         parameters: obj({}),
@@ -892,7 +874,7 @@ test("wait_subagent attaches incompleteWarning when any sub-agent fails or is ca
           });
           return { output: [{ type: "text", text: "done" }] };
         },
-      }),
+      }), { governance: { source: { kind: "builtin" as const, extension: "test" }, trust: "trusted" as const, authz: "read" as const } }),
     ],
   });
 

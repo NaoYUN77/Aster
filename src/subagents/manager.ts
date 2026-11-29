@@ -16,7 +16,7 @@ import {
 } from "../approvals/index.js";
 import type { EventHub } from "../http/events.js";
 import type { UsageLedger } from "../usage/index.js";
-import { createToolRegistry, personalTools, type ToolAuthority } from "../tools.js";
+import { createToolRegistry, personalTools, toolIsReadOnly, type ToolAuthority } from "../tools.js";
 
 const context = BACKGROUND_CONTEXT;
 /** Core Tier-1 resident tools granted by default whenever installed in the sub-agent pool. */
@@ -38,7 +38,9 @@ const MAX_PARTIAL_SUMMARY_CHARS = 8_000;
 const MAX_SUBAGENT_TURNS = 30;
 const MAX_FINISHED_RESULTS = 64;
 const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6;
-const BLOCKED_SUBAGENT_TOOLS = new Set(["spawn_subagent", "wait_subagent", "cancel_subagent"]);
+/** Hard cap on active + queued sub-agents; beyond this spawn fails with SUBAGENT_CONCURRENCY_LIMIT. */
+const MAX_TOTAL_SUBAGENT_QUEUE = 20;
+const BLOCKED_SUBAGENT_TOOLS = new Set(["spawn_subagent", "spawn_subagents", "wait_subagent", "cancel_subagent"]);
 /** Host-stateful or recursive extensions never exposed to isolated sub-agents. */
 const EXCLUDED_SUBAGENT_EXTENSIONS = new Set([
   "subagents",
@@ -118,8 +120,16 @@ export class SubagentConcurrencyLimitError extends Error {
   }
 }
 
+export type SubagentKind = "readonly" | "write";
+
 export type SubagentSpawnInput = {
   readonly task: string;
+  /**
+   * Execution class. `readonly` (default) runs in the concurrent pool with a statically filtered
+   * read-only toolset and no approval hook; `write` serializes on the single-writer workspace lock
+   * and keeps the full approval gate. `allowWrite: true` implies `write` for older callers.
+   */
+  readonly kind?: SubagentKind;
   readonly systemPrompt?: string;
   /** Strict allowlist (lock-cage mode): removes all unlisted tools including tool_search unless listed. */
   readonly tools?: readonly string[];
@@ -159,6 +169,21 @@ export type SubagentManagerOptions = {
   /** Optional custom storage factory for unit tests (defaults to disposable SQLite file). */
   readonly storageFactory?: (id: string, dbPath: string) => Promise<Storage>;
   readonly log?: (line: string) => void;
+};
+
+type PendingTicket = {
+  readonly id: string;
+  readonly task: string;
+  readonly kind: SubagentKind;
+  readonly systemPrompt: string;
+  readonly extensions: readonly Extension[];
+  readonly runCwd: string;
+  readonly timeoutMs: number;
+  readonly unattended: boolean;
+  readonly controller: AbortController;
+  readonly model?: { readonly provider: string; readonly modelId: string };
+  readonly resolve: (result: SubagentResult) => void;
+  readonly promise: Promise<SubagentResult>;
 };
 
 type ActiveSubagent = {
@@ -285,6 +310,7 @@ export class SubagentManager {
   private readonly storageFactory: ((id: string, dbPath: string) => Promise<Storage>) | undefined;
   private readonly log: (line: string) => void;
   private readonly active = new Map<string, ActiveSubagent>();
+  private readonly pending: PendingTicket[] = [];
   private readonly finished = new Map<string, SubagentResult>();
   private readonly waitListeners = new Set<(waiting: boolean) => void>();
   private activeWaits = 0;
@@ -362,15 +388,23 @@ export class SubagentManager {
     };
   }
 
-  private planRunTools(input: SubagentSpawnInput): {
+  private planRunTools(input: SubagentSpawnInput, kind: SubagentKind): {
     readonly extensions: Extension[];
     readonly residentSet: ReadonlySet<string>;
     readonly hasToolSearch: boolean;
   } {
+    const readonlyOnly = kind === "readonly";
     const pool = this.resolvePoolExtensions();
     const poolToolNames = new Set<string>();
+    // Read-only sub-agents get a statically filtered pool: write/shell tools are not merely
+    // unlisted, they are absent from the registration entirely, so neither an explicit request
+    // nor tool_search discovery can ever reach them.
+    const poolToolReadonly = new Map<string, boolean>();
     for (const ext of pool) {
-      for (const tool of ext.tools ?? []) poolToolNames.add(tool.name);
+      for (const tool of ext.tools ?? []) {
+        poolToolReadonly.set(tool.name, toolIsReadOnly(tool));
+        if (!readonlyOnly || poolToolReadonly.get(tool.name) === true) poolToolNames.add(tool.name);
+      }
     }
     const hasPoolDeferred = [...poolToolNames].some((name) => !DEFAULT_RESIDENT_TOOLS.has(name));
     const validToolNames = new Set<string>(poolToolNames);
@@ -403,7 +437,7 @@ export class SubagentManager {
       for (const name of poolToolNames) {
         if (DEFAULT_RESIDENT_TOOLS.has(name)) residentSet.add(name);
       }
-      if (input.allowWrite === true) {
+      if (kind === "write" || input.allowWrite === true) {
         if (poolToolNames.has("write")) residentSet.add("write");
         if (poolToolNames.has("edit")) residentSet.add("edit");
       }
@@ -426,6 +460,7 @@ export class SubagentManager {
       }
       const nextTools: ToolRegistration[] = [];
       for (const tool of sourceTools) {
+        if (readonlyOnly && poolToolReadonly.get(tool.name) !== true) continue;
         if (residentSet.has(tool.name)) {
           // Promote explicitly granted or default-resident tools to Tier 1 (strip `deferred`).
           const { deferred: _deferred, ...resident } = tool;
@@ -538,7 +573,7 @@ export class SubagentManager {
     callerSignal?: AbortSignal,
   ): Promise<
     | { readonly mode: "wait"; readonly result: SubagentResult }
-    | { readonly mode: "background"; readonly id: string; readonly status: "running" }
+    | { readonly mode: "background"; readonly id: string; readonly status: "running" | "queued" }
   > {
     if (this.closed) {
       throw Object.assign(new Error("Subagent manager is closed"), { code: "SUBAGENT_CLOSED" });
@@ -558,25 +593,18 @@ export class SubagentManager {
       );
     }
 
-    if (this.active.size >= this.maxConcurrent) {
+    // Past the concurrency cap, spawns queue internally instead of failing; the hard ceiling on
+    // active + queued keeps an unbounded batch from exhausting the host.
+    if (this.active.size + this.pending.length >= MAX_TOTAL_SUBAGENT_QUEUE) {
       throw new SubagentConcurrencyLimitError(this.active.size, this.maxConcurrent);
     }
 
+    const kind: SubagentKind = input.kind ?? (input.allowWrite === true ? "write" : "readonly");
     const id = `sub_${randomBytes(6).toString("hex")}`;
     const mode = input.mode ?? "wait";
-    const toolPlan = this.planRunTools(input);
-    const wantsWrite = input.allowWrite ?? (toolPlan.residentSet.has("write") || toolPlan.residentSet.has("edit"));
-
-    // Single-writer workspace mutex: if another sub-agent holds the lock, this sub-agent runs
-    // without write authority so any mutating tool call escalates to the owner's approval dialog.
-    let holdsWriteLock = false;
-    if (wantsWrite && this.workspaceWriterId === undefined) {
-      this.workspaceWriterId = id;
-      holdsWriteLock = true;
-    }
+    const toolPlan = this.planRunTools(input, kind);
 
     const controller = new AbortController();
-    const startedAt = Date.now();
     const unattended = input.unattended === true;
     const requestedTimeout = input.timeoutMs;
     const defaultTimeout = unattended ? UNATTENDED_SUBAGENT_TIMEOUT_MS : DEFAULT_SUBAGENT_TIMEOUT_MS;
@@ -586,17 +614,86 @@ export class SubagentManager {
         ? Math.min(Math.trunc(requestedTimeout), timeoutCap)
         : defaultTimeout;
 
-    const promise = this.runIsolated({
+    let resolveTicket: (result: SubagentResult) => void = () => undefined;
+    const promise = new Promise<SubagentResult>((res) => {
+      resolveTicket = res;
+    });
+
+    const ticket: PendingTicket = {
       id,
       task,
+      kind,
       systemPrompt: input.systemPrompt?.trim() || buildDefaultSubagentPrompt(runCwd, toolPlan.hasToolSearch, unattended),
       extensions: toolPlan.extensions,
       runCwd,
-      holdsWriteLock,
       timeoutMs,
       unattended,
       controller,
       ...(input.model === undefined ? {} : { model: input.model }),
+      resolve: resolveTicket,
+      promise,
+    };
+    // Write sub-agents serialize on the workspace lock inside the queue, so a second writer never
+    // starts before the first releases it; read-only sub-agents start as soon as a slot is free.
+    this.pending.push(ticket);
+    this.pump();
+
+    if (mode === "background") {
+      const started = this.active.has(id);
+      return { mode: "background", id, status: started ? "running" : "queued" };
+    }
+
+    const releaseWait = this.enterWait();
+    try {
+      const result = await this.awaitWithCallerSignal(promise, controller, callerSignal);
+      return { mode: "wait", result };
+    } finally {
+      releaseWait();
+    }
+  }
+
+  /** Start every queued ticket the current constraints allow: slots for all, the write lock for writers. */
+  private pump(): void {
+    if (this.closed) return;
+    for (;;) {
+      if (this.active.size >= this.maxConcurrent) return;
+      const idx = this.pending.findIndex((t) => t.kind === "readonly" || this.workspaceWriterId === undefined);
+      if (idx === -1) return;
+      const ticket = this.pending.splice(idx, 1)[0]!;
+      if (ticket.controller.signal.aborted) {
+        this.recordFinished({
+          id: ticket.id,
+          status: "cancelled",
+          task: ticket.task,
+          summary: "",
+          durationMs: 0,
+          error: "Sub-agent cancelled while queued",
+        });
+        ticket.resolve(this.finished.get(ticket.id)!);
+        continue;
+      }
+      this.start(ticket);
+    }
+  }
+
+  private start(ticket: PendingTicket): void {
+    const { id, task } = ticket;
+    const startedAt = Date.now();
+    if (ticket.kind === "write") {
+      this.workspaceWriterId = id;
+    }
+    const promise = this.runIsolated({
+      id,
+      task,
+      systemPrompt: ticket.systemPrompt,
+      extensions: ticket.extensions,
+      runCwd: ticket.runCwd,
+      holdsWriteLock: ticket.kind === "write",
+      timeoutMs: ticket.timeoutMs,
+      unattended: ticket.unattended,
+      controller: ticket.controller,
+      kind: ticket.kind,
+      ...(ticket.model === undefined ? {} : { model: ticket.model }),
     });
 
     const record: ActiveSubagent = {
@@ -605,7 +702,7 @@ export class SubagentManager {
       startedAt,
       status: "running",
       currentTool: null,
-      controller,
+      controller: ticket.controller,
       promise,
     };
     this.active.set(id, record);
@@ -617,21 +714,12 @@ export class SubagentManager {
       startedAt,
       finishedAt: null,
     });
+    void promise.then((result) => ticket.resolve(result));
     void promise.finally(() => {
       this.active.delete(id);
+      if (this.workspaceWriterId === id) this.workspaceWriterId = undefined;
+      this.pump();
     });
-
-    if (mode === "background") {
-      return { mode: "background", id, status: "running" };
-    }
-
-    const releaseWait = this.enterWait();
-    try {
-      const result = await this.awaitWithCallerSignal(promise, controller, callerSignal);
-      return { mode: "wait", result };
-    } finally {
-      releaseWait();
-    }
   }
 
   async wait(
@@ -644,7 +732,12 @@ export class SubagentManager {
     for (const id of uniqueIds) {
       if (this.finished.has(id)) continue;
       const running = this.active.get(id);
-      if (running !== undefined) pendingPromises.push(running.promise);
+      if (running !== undefined) {
+        pendingPromises.push(running.promise);
+        continue;
+      }
+      const queued = this.pending.find((t) => t.id === id);
+      if (queued !== undefined) pendingPromises.push(queued.promise);
     }
 
     const collectSnapshot = (timedOut: boolean): SubagentWaitResult[] => {
@@ -652,6 +745,20 @@ export class SubagentManager {
       return uniqueIds.map((id) => {
         const done = this.finished.get(id);
         if (done !== undefined) return done;
+        const queued = this.pending.find((t) => t.id === id);
+        if (queued !== undefined) {
+          return {
+            id: queued.id,
+            status: "running" as const,
+            task: queued.task,
+            summary: timedOut
+              ? "Sub-agent is queued behind running sub-agents. It was NOT cancelled; call wait_subagent again to keep waiting."
+              : "",
+            currentTool: null,
+            durationMs: 0,
+            timedOut: true as const,
+          };
+        }
         const running = this.active.get(id);
         if (running !== undefined) {
           const elapsedMs = Math.max(0, now - running.startedAt);
@@ -740,6 +847,21 @@ export class SubagentManager {
   }
 
   async cancel(id: string): Promise<{ readonly ok: boolean; readonly status: string }> {
+    const queuedIdx = this.pending.findIndex((t) => t.id === id);
+    if (queuedIdx !== -1) {
+      const ticket = this.pending.splice(queuedIdx, 1)[0]!;
+      ticket.controller.abort(Object.assign(new Error("Sub-agent cancelled by main agent"), { name: "AbortError" }));
+      this.recordFinished({
+        id: ticket.id,
+        status: "cancelled",
+        task: ticket.task,
+        summary: "",
+        durationMs: 0,
+        error: "Sub-agent cancelled while queued",
+      });
+      ticket.resolve(this.finished.get(ticket.id)!);
+      return { ok: true, status: "cancelled" };
+    }
     const running = this.active.get(id);
     if (running === undefined) {
       const done = this.finished.get(id);
@@ -755,6 +877,19 @@ export class SubagentManager {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    const queued = this.pending.splice(0);
+    for (const ticket of queued) {
+      ticket.controller.abort(Object.assign(new Error("Sub-agent manager shutting down"), { name: "AbortError" }));
+      this.recordFinished({
+        id: ticket.id,
+        status: "cancelled",
+        task: ticket.task,
+        summary: "",
+        durationMs: 0,
+        error: "Sub-agent manager shutting down",
+      });
+      ticket.resolve(this.finished.get(ticket.id)!);
+    }
     const running = [...this.active.values()];
     for (const item of running) {
       item.controller.abort(Object.assign(new Error("Sub-agent manager shutting down"), { name: "AbortError" }));
@@ -813,9 +948,10 @@ export class SubagentManager {
     readonly timeoutMs: number;
     readonly unattended: boolean;
     readonly controller: AbortController;
+    readonly kind: SubagentKind;
     readonly model?: { readonly provider: string; readonly modelId: string };
   }): Promise<SubagentResult> {
-    const { id, task, systemPrompt, extensions, runCwd, holdsWriteLock, timeoutMs, unattended, controller, model } = params;
+    const { id, task, systemPrompt, extensions, runCwd, holdsWriteLock, timeoutMs, unattended, controller, kind, model } = params;
     const effectiveModel = model ?? this.defaultModel;
     const startedAt = Date.now();
     const dbPath = join(this.subagentsDir, `${id}.sqlite`);
@@ -863,7 +999,9 @@ export class SubagentManager {
         onToolLifecycle: ({ phase, tool }) => {
           this.updateActiveState(id, { currentTool: phase === "start" ? tool : null });
         },
-        ...(approvals === undefined && !unattended ? {} : {
+        // Read-only sub-agents skip the approval hook entirely: their pool cannot contain a
+        // write/shell tool, so there is nothing the gate could ever act on (spec 01 §3.1).
+        ...(kind === "readonly" || (approvals === undefined && !unattended) ? {} : {
           approvals: async ({ tool, args, record, signal }) => {
             const evaluation = evaluateSensitiveOperation(tool, args, record, {
               workspace: this.workspace,

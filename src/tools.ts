@@ -83,6 +83,16 @@ export interface ToolRegistry extends Registry {
 
 const READ_TOOLS = new Set(["read", "current_time", "working_read", "tool_search", "reminder_list"]);
 
+/**
+ * Whether a tool is read-only for sub-agent pool filtering: explicit governance metadata wins,
+ * host tools without governance fall back to the same name table registration() uses, so the
+ * filtered pool and the enforced registry can never disagree.
+ */
+export function toolIsReadOnly(tool: ToolRegistration & { readonly governance?: ToolGovernance }): boolean {
+  if (tool.governance !== undefined) return tool.governance.authz === "read";
+  return READ_TOOLS.has(tool.name);
+}
+
 /** Where a tool's implementation came from, as one trace label. */
 function sourceLabel(source: ToolSource): string {
   switch (source.kind) {
