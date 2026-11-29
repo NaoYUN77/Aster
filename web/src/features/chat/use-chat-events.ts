@@ -152,6 +152,18 @@ export function useChatEvents(): void {
             // snapshot payload itself, so the cursor starts at the snapshot tip.
             advanceCursor(event.latestEventId);
           }
+          if (event.latestEventId !== undefined && cursor !== null && event.latestEventId < cursor) {
+            // The server went BACKWARDS relative to us — a backup restore or a wiped web.sqlite.
+            // Every future event would compare below our stale cursor and drop as a duplicate,
+            // so the only correct move is to trust the server's tip and start over from it.
+            cursor = null;
+            try {
+              window.localStorage.removeItem(cursorKey);
+            } catch {
+              /* ignore */
+            }
+            advanceCursor(event.latestEventId);
+          }
           break;
         }
 
