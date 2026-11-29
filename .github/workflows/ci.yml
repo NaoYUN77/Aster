@@ -26,6 +26,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Each job owns exactly one ecosystem so a failure names the subsystem that
+  # broke. Jobs run in parallel; none of them share state or artifacts.
   node:
     name: Node.js
     runs-on: ubuntu-24.04
@@ -43,6 +45,116 @@ jobs:
       - run: npm test
       - run: npm run build
 
+  web:
+    name: Web frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      # vitest 全量（msw 拦截，离线）
+      - run: npm test
+      # tsc --noEmit + vite build
+      - run: npm run build
+
+  broker:
+    name: Connector broker (Cloudflare Worker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: deploy/cloudflare/broker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: deploy/cloudflare/broker/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      # wrangler dev --local（workerd + 内存态 Durable Object）驱动真实 HTTP API；
+      # 测试内的凭据全部是生成的假值，不触达任何外部 provider。
+      - run: npm run test:integration
+
+  mitm-addon:
+    name: OpenBao MITM addon (Python)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # ubuntu-24.04 runner 自带的 python3 受 PEP 668 保护，所以用 venv 而不是
+      # pip install --user；pytest 与全部传递依赖钉在 requirements-pytest.txt，
+      # 与仓库「lockfile 固定传递依赖」同一原则。
+      - name: Install pytest in a venv
+        run: |
+          python3 -m venv /tmp/ci-venv
+          /tmp/ci-venv/bin/pip install --quiet --requirement scripts/ci/requirements-pytest.txt
+      - name: Run addon unit tests
+        run: /tmp/ci-venv/bin/python -m pytest -q
+        working-directory: deploy/openbao-mitm/addon
+
+  android:
+    name: Android unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      # capacitor.settings.gradle 引用 web/node_modules/@capacitor/android，
+      # 所以 gradle 之前必须先装 web 的 npm 依赖；cap sync 生成
+      # capacitor-cordova-android-plugins 等工程引用文件，且 capacitor.config.ts 的
+      # webDir 是 dist——不先构建前端，sync 在干净 checkout 上直接失败。
+      - name: Install web dependencies, build, and sync Capacitor
+        run: |
+          npm ci
+          npm run build
+          npx cap sync android
+        working-directory: web
+      - name: Cache Gradle
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('web/android/**/*.gradle*', 'web/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+      # ubuntu-24.04 runner 预装 ANDROID_HOME 与 cmdline-tools；显式安装工程要求的
+      # platform/build-tools（variables.gradle 的 compileSdkVersion 决定），保证 runner
+      # 镜像换版本时这个 job 不跟着漂移。
+      - name: Install Android SDK components
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+      # capacitor-local-notifications 的 Kotlin 插件要求 Java 21 toolchain；runner 默认
+      # JAVA_HOME 是 17，但镜像预装了 21（JAVA_HOME_21_X64），直接切过去即可。
+      - name: Run unit tests
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          ./gradlew test --console=plain
+        working-directory: web/android
+
   containers:
     name: Final image and deployment checks
     runs-on: ubuntu-24.04
@@ -58,11 +170,13 @@ jobs:
         with:
           node-version-file: .node-version
           cache: npm
+      - name: Validate every documented Compose combination
+        run: bash scripts/ci/compose-validate.sh
       - name: Build application image
         run: docker build --tag "$ASTER_IMAGE" .
       - name: Verify offline volume preflight on Linux
         run: |
-          bash -n scripts/deploy/*.sh scripts/ci/deployment-rehearsal.sh scripts/ci/topology-on-docker-host.sh
+          bash -n scripts/deploy/*.sh scripts/ci/deployment-rehearsal.sh scripts/ci/topology-on-docker-host.sh scripts/ci/compose-validate.sh
           npm ci
           npm run build
           docker run --rm --pull never --network none --read-only --user 0:0 \

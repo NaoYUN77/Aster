@@ -2,6 +2,27 @@
 
 镜像与拓扑验收的正文见 [部署与运维手册](../deploy/README.md) 第 10 节（CI）。
 
+## 流水线覆盖
+
+`ci.yml` 按生态系统分 job，全部并行、互不共享状态——哪个 job 红就是哪个子系统坏：
+
+| job | 覆盖 |
+| --- | --- |
+| `node` | 后端类型检查、离线测试全量（`test/*.test.ts`）、构建 |
+| `web` | 前端 vitest 全量（msw 拦截、离线）、`tsc --noEmit` + vite 构建 |
+| `broker` | connector broker（Cloudflare Worker）双 tsconfig 类型检查、单测，以及 `wrangler dev --local` 起真实 workerd + Durable Object 的集成测试（凭据全部伪造成生，不触达外部 provider） |
+| `mitm-addon` | `deploy/openbao-mitm/addon` 的 pytest 单测（venv 隔离，pytest 钉版本） |
+| `android` | `web/android` 的 Gradle 单元测试：`npm ci` + `cap sync android` 生成工程引用文件后跑 `./gradlew test`；SDK 组件显式安装，不依赖 runner 镜像版本漂移 |
+| `containers` | Compose 组合渲染校验（`compose-validate.sh`，见下）、镜像构建、离线卷预检、只读 WAL、备份演练、单服务拓扑 |
+
+`compose-validate.sh` 用 `docker compose config` 渲染文档里要求运维执行的每一种组合（base、+browser、+mitm、+mitm+browser、build、deploy/web 开发栈、openbao-mitm 栈）。校验在临时目录里进行，env 来自仓库内的 `.env.example` 占位符，不读真实凭据，输出只有固定标签。本地跑：
+
+```sh
+bash scripts/ci/compose-validate.sh
+```
+
+不覆盖：真实模型／渠道链路、Tauri 桌面端编译（Rust 全量构建超出 CI 成本预算）、Android 仪器测试（需要模拟器）。这些缺口与主 README「尚未覆盖」一节一致。
+
 ## 合并门禁
 
 `gate-policy.mjs` 是"改动进 main 之前"的策略检查器,规则表是同目录的 `policy-rules.json`
