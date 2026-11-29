@@ -48,10 +48,13 @@ grep -E '^[[:space:]]*(#|$)|^[A-Za-z_][A-Za-z0-9_]*=' "$root/deploy/web/.env.exa
 check "deploy/web dev stack" "$tmp_web" -f docker-compose.yml
 
 # OpenBao + MITM stack: required variables are set to dummy shape-valid values.
+# 同样在临时目录渲染：compose 会读取运行目录下的 .env，在校验机真实 checkout 里跑会让
+# 本地遗留的 .env 影响结果，违背「只用占位符」的约定。
 export OPENBAO_IMAGE=openbao:ci-validation
 export MITMPROXY_IMAGE=mitmproxy:ci-validation
 export ASTER_OPENBAO_SECRETS=/ci-validation
-check "openbao-mitm stack" "$root/deploy/openbao-mitm" -f compose.yml
+cp "$root/deploy/openbao-mitm/compose.yml" "$tmp_web/"
+check "openbao-mitm stack" "$tmp_web" -f compose.yml
 
 if (( failures > 0 )); then
   printf 'compose-validate: %d combination(s) failed\n' "$failures" >&2
