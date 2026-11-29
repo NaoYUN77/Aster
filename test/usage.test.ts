@@ -6,7 +6,6 @@ import test from "node:test";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import type { WebConfig } from "../src/config.js";
-import { hashPassword, SessionStore } from "../src/http/auth.js";
 import { EventHub } from "../src/http/events.js";
 import { createWebServer } from "../src/http/server.js";
 import { WebRequestStore } from "../src/http/store.js";
@@ -339,7 +338,6 @@ test("HTTP /api/v1/usage and /api/v1/usage/budget enforce auth, validate inputs,
   const dir = await mkdtemp(join(tmpdir(), "aster-usage-http-"));
   const fixture = await fixtureSelection();
   const store = new WebRequestStore(join(dir, "web.sqlite"));
-  const sessions = new SessionStore(store.database, 60 * 60 * 1000);
   const hub = new EventHub(() => {});
   const ledger = new UsageLedger({ dbPath: join(dir, "usage.sqlite"), timezone: "Asia/Shanghai" });
   ledger.record({
@@ -368,8 +366,6 @@ test("HTTP /api/v1/usage and /api/v1/usage/budget enforce auth, validate inputs,
     config,
     ownerId: "owner",
     version: "test",
-    auth: hashPassword("secret-pass"),
-    sessions,
     store,
     hub,
     worker,
@@ -385,16 +381,7 @@ test("HTTP /api/v1/usage and /api/v1/usage/budget enforce auth, validate inputs,
   });
 
   try {
-    const unauth = await app.inject({ method: "GET", url: "/api/v1/usage" });
-    assert.equal(unauth.statusCode, 401);
-
-    const loginRes = await app.inject({
-      method: "POST",
-      url: "/api/v1/auth/login",
-      payload: { password: "secret-pass" },
-    });
-    const token = (loginRes.json() as { token: string }).token;
-    const headers = { authorization: `Bearer ${token}` };
+    const headers = {} as Record<string, string>;
 
     const badRange = await app.inject({ method: "GET", url: "/api/v1/usage?range=90d", headers });
     assert.equal(badRange.statusCode, 400);

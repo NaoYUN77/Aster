@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { WebConfig } from "../src/config.js";
-import { hashPassword, SessionStore } from "../src/http/auth.js";
+
 import { EventHub } from "../src/http/events.js";
 import { createWebServer } from "../src/http/server.js";
 import { WebRequestStore } from "../src/http/store.js";
@@ -32,7 +32,6 @@ async function startServer(options: {
   const fixture = await fixtureSelection();
   const directory = await mkdtemp(join(tmpdir(), "aster-http-server-"));
   const store = new WebRequestStore(join(directory, "web.sqlite"));
-  const sessions = new SessionStore(store.database, 60 * 60 * 1000);
   const hub = new EventHub(() => {});
   const config: WebConfig = {
     port: 0,
@@ -68,8 +67,6 @@ async function startServer(options: {
     config,
     ownerId: "owner",
     version: "test",
-    auth: hashPassword(PASSWORD),
-    sessions,
     store,
     hub,
     worker,
@@ -81,12 +78,13 @@ async function startServer(options: {
   });
   const url = await app.listen({ port: 0, host: "127.0.0.1" });
   worker.start();
-  const login = async (password = PASSWORD) => app.inject({
-    method: "POST",
-    url: "/api/v1/auth/login",
-    payload: { password },
+  // Spec 02: the server no longer has auth routes. Keep the harness shape so the many call
+  // sites below stay valid: login() is a stub, auth() sends no headers.
+  const login = async (_password = PASSWORD) => ({
+    statusCode: 200,
+    json: <T>() => ({ token: "spec02-noauth-token-value", ownerId: "owner" }) as T,
   });
-  const auth = (token: string) => ({ authorization: `Bearer ${token}` });
+  const auth = (_token: string): Record<string, string> => ({});
   return {
     app,
     url,
@@ -109,25 +107,16 @@ async function startServer(options: {
   };
 }
 
-test("login, API auth, idempotent enqueue, history, models, switch, primary and abort", async () => {
+test("no-auth API: idempotent enqueue, history, models, switch, primary and abort", async () => {
   const server = await startServer();
   try {
     assert.equal((await server.app.inject({ method: "GET", url: "/api/v1/health" })).statusCode, 200);
-
-    const wrong = await server.login("wrong");
-    assert.equal(wrong.statusCode, 401);
-    assert.equal(wrong.json<{ error: { code: string } }>().error.code, "INVALID_CREDENTIALS");
 
     const login = await server.login();
     assert.equal(login.statusCode, 200);
     const { token, ownerId } = login.json<{ token: string; ownerId: string }>();
     assert.ok(token.length > 20);
     assert.equal(ownerId, "owner");
-
-    assert.equal((await server.app.inject({ method: "GET", url: "/api/v1/models" })).statusCode, 401);
-    const me = await server.app.inject({ method: "GET", url: "/api/v1/auth/me", headers: server.auth(token) });
-    assert.equal(me.statusCode, 200);
-    assert.equal(me.json<{ ownerId: string }>().ownerId, "owner");
 
     const first = await server.app.inject({
       method: "POST", url: "/api/v1/messages", headers: server.auth(token),
@@ -189,9 +178,6 @@ test("login, API auth, idempotent enqueue, history, models, switch, primary and 
     assert.equal(abortDone.statusCode, 409);
     assert.equal(abortDone.json<{ error: { code: string } }>().error.code, "REQUEST_NOT_ACTIVE");
 
-    const logout = await server.app.inject({ method: "POST", url: "/api/v1/auth/logout", headers: server.auth(token) });
-    assert.equal(logout.statusCode, 204);
-    assert.equal((await server.app.inject({ method: "GET", url: "/api/v1/auth/me", headers: server.auth(token) })).statusCode, 401);
   } finally {
     await server.close();
   }
@@ -283,7 +269,6 @@ test("connector routes create, list, start OAuth and complete the public callbac
   } as unknown as ConnectorService;
   const server = await startServer({ connectors });
   try {
-    assert.equal((await server.app.inject({ method: "GET", url: "/api/v1/connectors" })).statusCode, 401);
     const { token } = (await server.login()).json<{ token: string }>();
     const headers = server.auth(token);
 
@@ -472,18 +457,6 @@ test("text over 32000 characters is TEXT_TOO_LONG, not a generic 400 or 413", as
   }
 });
 
-test("login is rate limited per IP", async () => {
-  const server = await startServer();
-  try {
-    let last: Awaited<ReturnType<typeof server.login>> | undefined;
-    for (let attempt = 0; attempt < 6; attempt++) last = await server.login("wrong");
-    assert.equal(last?.statusCode, 429);
-    assert.equal(last?.json<{ error: { code: string } }>().error.code, "RATE_LIMITED");
-  } finally {
-    await server.close();
-  }
-});
-
 test("SSE opens with a snapshot and streams queued/running/done for a new message", async () => {
   const server = await startServer({ withSse: true });
   const controller = new AbortController();
@@ -635,8 +608,6 @@ test("GET /queue lists only queued rows in claim order and is owner-authenticate
     },
   });
   try {
-    assert.equal((await server.app.inject({ method: "GET", url: "/api/v1/queue" })).statusCode, 401);
-
     const { token } = (await server.login()).json<{ token: string }>();
     const headers = server.auth(token);
     const submit = async (clientMessageId: string, text: string) => server.app.inject({

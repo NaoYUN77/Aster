@@ -18,7 +18,7 @@ import { DEFAULT_WATCH_DIGEST_TIME, DEFAULT_WATCH_QUIET_HOURS, DEFAULT_WATCH_TIM
 import { ModelSelectionError, type ModelSelectionService } from "../model-control.js";
 import { ConnectorError, connectorCode, safeConnectorMessage } from "../connectors/errors.js";
 import type { ConnectorService } from "../connectors/service.js";
-import { verifyPassword, type PasswordRecord, type SessionStore } from "./auth.js";
+
 import type { EventHub } from "./events.js";
 import type { WebRequestStore } from "./store.js";
 import type { RequestWorker, WebAgent } from "./worker.js";
@@ -35,8 +35,6 @@ export type WebServerOptions = {
   readonly config: WebConfig;
   readonly ownerId: string;
   readonly version: string;
-  readonly auth: PasswordRecord;
-  readonly sessions: SessionStore;
   readonly store: WebRequestStore;
   readonly hub: EventHub;
   readonly worker: RequestWorker;
@@ -84,12 +82,6 @@ function hijackCorsHeaders(
     headers["Access-Control-Allow-Origin"] = origin;
   }
   return headers;
-}
-
-function bearerToken(request: FastifyRequest): string {
-  const header = request.headers.authorization;
-  if (typeof header !== "string" || !header.startsWith("Bearer ")) return "";
-  return header.slice("Bearer ".length).trim();
 }
 
 function connectorStatus(code: string): number {
@@ -157,7 +149,7 @@ function readLimit(raw: unknown): number | undefined {
 
 export async function createWebServer(options: WebServerOptions): Promise<FastifyInstance> {
   const log = options.log ?? ((line: string) => console.error(line));
-  const { config, agent, sessions, store, hub, worker, modelService } = options;
+  const { config, agent, store, hub, worker, modelService } = options;
   const app = Fastify({
     logger: false,
     // Large enough that an over-limit text still reaches the route and gets TEXT_TOO_LONG
@@ -184,20 +176,21 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   // own `{ error: { code, message } }` envelope.
   await app.register(rateLimit, { global: false });
 
-  app.addHook("preHandler", async (request, reply) => {
-    if (request.method === "OPTIONS") return;
-    const path = request.url.split("?", 1)[0] ?? "";
-    if (!path.startsWith("/api/v1/")) return;
-    if (path === "/api/v1/health" || path === "/api/v1/auth/login") return;
-    // The OAuth provider redirects the browser here without our Bearer token; the one-time state
-    // row is the capability that protects the exchange.
-    if (path === "/api/v1/connectors/oauth/callback") return;
-    const token = bearerToken(request);
-    const session = token === "" ? undefined : sessions.verify(token);
-    if (session === undefined) {
-      await reply.code(401).send(errorBody("UNAUTHORIZED", "未登录或登录已过期"));
-    }
-  });
+  // No password, no bearer token (spec 02): the transport boundary is the loopback bind plus
+  // Tailscale Serve. When the operator pins ASTER_TAILSCALE_ALLOWED_USER, Tailscale Serve forwards
+  // the authenticated node identity in Tailscale-User-Login; anything else is refused.
+  if (config.tailscaleAllowedUser !== undefined) {
+    app.addHook("preHandler", async (request, reply) => {
+      if (request.method === "OPTIONS") return;
+      const path = request.url.split("?", 1)[0] ?? "";
+      if (!path.startsWith("/api/v1/")) return;
+      if (path === "/api/v1/health") return;
+      const login = request.headers["tailscale-user-login"];
+      if (login !== config.tailscaleAllowedUser) {
+        await reply.code(403).send(errorBody("FORBIDDEN", "Tailscale 身份不匹配"));
+      }
+    });
+  }
 
   app.setErrorHandler((error, _request, reply) => {
     const typed = error as { statusCode?: number; code?: unknown; validation?: unknown };
@@ -215,39 +208,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   });
 
   // ---------------------------------------------------------------- health
-  app.get("/api/v1/health", async () => ({ ok: true, version: options.version }));
-
-  // ------------------------------------------------------------------ auth
-  app.post("/api/v1/auth/login", {
-    config: { rateLimit: { max: 5, timeWindow: "1 minute" } },
-  }, async (request, reply) => {
-    const body = request.body as { password?: unknown } | undefined;
-    const password = body?.password;
-    if (typeof password !== "string" || password === "" || password.length > 1_024) {
-      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
-    }
-    if (!verifyPassword(password, options.auth)) {
-      return reply.code(401).send(errorBody("INVALID_CREDENTIALS", "密码错误"));
-    }
-    const issued = sessions.issue(typeof request.headers["user-agent"] === "string" ? request.headers["user-agent"] : undefined);
-    return {
-      token: issued.token,
-      expiresAt: new Date(issued.expiresAt).toISOString(),
-      ownerId: options.ownerId,
-    };
-  });
-
-  app.post("/api/v1/auth/logout", async (request, reply) => {
-    const token = bearerToken(request);
-    if (token !== "") sessions.revoke(token);
-    return reply.code(204).send();
-  });
-
-  app.get("/api/v1/auth/me", async (request, reply) => {
-    const session = sessions.verify(bearerToken(request));
-    if (session === undefined) return reply.code(401).send(errorBody("UNAUTHORIZED", "未登录或登录已过期"));
-    return { ownerId: options.ownerId, expiresAt: new Date(session.expiresAt).toISOString() };
-  });
+  app.get("/api/v1/health", async () => ({ ok: true, version: options.version, serverTime: new Date().toISOString(), latestEventId: hub.latestEventId() }));
 
   // -------------------------------------------------------------- messages
   app.post("/api/v1/messages", async (request, reply) => {
@@ -760,6 +721,15 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     });
     res.flushHeaders?.();
     const active = store.active();
+    // Cursor resume (spec 02 §3.2): Last-Event-ID header or ?after= picks up where the client
+    // dropped. First-time clients carry no cursor and initialize from snapshot.latestEventId,
+    // so they never get a backlog of stale notifications.
+    const query = request.query as { after?: unknown };
+    const headerCursor = request.headers["last-event-id"];
+    const rawCursor = typeof query.after === "string" && /^\d+$/.test(query.after)
+      ? query.after
+      : (typeof headerCursor === "string" && /^\d+$/.test(headerCursor) ? headerCursor : undefined);
+    const cursor = rawCursor === undefined ? undefined : Number(rawCursor);
     hub.add(res, [{
       event: "snapshot",
       data: {
@@ -773,8 +743,23 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
         queue: store.listQueued(),
         pendingApprovals: options.approvals?.listPending() ?? [],
         activeSubagents: options.subagents?.listSnapshots() ?? [],
+        latestEventId: hub.latestEventId(),
       },
     }]);
+    if (cursor !== undefined && cursor < hub.latestEventId()) {
+      hub.replayAfter(res, cursor);
+    }
+  });
+
+  // Zero-connection incremental poll (spec 02 §3.2): Android WorkManager fallback and desktop
+  // recovery probes pull missed notification events without holding a long connection.
+  app.get("/api/v1/events/poll", async (request, reply) => {
+    const query = request.query as { after?: unknown };
+    if (typeof query.after !== "string" || !/^\d+$/.test(query.after)) {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
+    }
+    const events = hub.storeEventsAfter(Number(query.after));
+    return { latestEventId: hub.latestEventId(), events };
   });
 
   // --------------------------------------------------------------- static

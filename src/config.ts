@@ -571,6 +571,8 @@ export type WebConfig = {
   readonly staticDir: string;
   /** Whether to trust X-Forwarded-For from the local reverse proxy for the login rate limit. */
   readonly trustProxy: boolean;
+  /** When set, only requests whose Tailscale-User-Login header matches are served (spec 02). */
+  readonly tailscaleAllowedUser?: string;
 };
 
 const WEB_OWNER_ID_SHAPE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -611,9 +613,19 @@ function readOriginList(env: NodeJS.ProcessEnv, key: string): readonly string[] 
   return [...new Set(origins)];
 }
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+
 export function readWebConfig(env: NodeJS.ProcessEnv = process.env): WebConfig {
-  const host = env.WEB_HOST?.trim() || "0.0.0.0";
+  // Spec 02: the adapter carries no authentication, so the transport boundary is the loopback
+  // bind plus Tailscale Serve. Binding anything else needs an explicit unsafe opt-in.
+  const host = env.WEB_HOST?.trim() || "127.0.0.1";
   if (/\s/.test(host)) throw new ConfigurationError("WEB_HOST must not contain whitespace");
+  if (!LOOPBACK_HOSTS.has(host) && env.ASTER_ALLOW_UNSAFE_BIND?.trim() !== "1") {
+    throw new ConfigurationError(
+      `WEB_HOST=${host} would expose the unauthenticated API beyond loopback; `
+      + "use tailscale serve instead, or set ASTER_ALLOW_UNSAFE_BIND=1 if you really mean it",
+    );
+  }
   const rawTrustProxy = env.WEB_TRUST_PROXY?.trim();
   if (rawTrustProxy !== undefined && rawTrustProxy !== "" && rawTrustProxy !== "0" && rawTrustProxy !== "1") {
     throw new ConfigurationError("WEB_TRUST_PROXY must be 0 or 1");
@@ -625,6 +637,7 @@ export function readWebConfig(env: NodeJS.ProcessEnv = process.env): WebConfig {
     sessionTtlDays: boundedInteger(env, "WEB_SESSION_TTL_DAYS", 30, 1, 3_650),
     staticDir: env.WEB_STATIC_DIR?.trim() || "web/dist",
     trustProxy: rawTrustProxy === "1",
+    ...(env.ASTER_TAILSCALE_ALLOWED_USER?.trim() ? { tailscaleAllowedUser: env.ASTER_TAILSCALE_ALLOWED_USER.trim() } : {}),
   };
 }
 

@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { WebConfig } from "../src/config.js";
-import { hashPassword, SessionStore } from "../src/http/auth.js";
 import { EventHub } from "../src/http/events.js";
 import { createWebServer } from "../src/http/server.js";
 import { WebRequestStore } from "../src/http/store.js";
@@ -38,7 +37,6 @@ async function startAutomationServer(options: {
   const fixture = await fixtureSelection();
   const directory = await mkdtemp(join(tmpdir(), "aster-http-automations-"));
   const store = new WebRequestStore(join(directory, "web.sqlite"));
-  const sessions = new SessionStore(store.database, 60 * 60 * 1000);
   const hub = new EventHub(() => {});
   const config: WebConfig = {
     port: 0,
@@ -75,8 +73,6 @@ async function startAutomationServer(options: {
     config,
     ownerId: "owner",
     version: "test",
-    auth: hashPassword(PASSWORD),
-    sessions,
     store,
     hub,
     worker,
@@ -99,14 +95,7 @@ async function startAutomationServer(options: {
     log: () => {},
   });
 
-  const login = await app.inject({
-    method: "POST",
-    url: "/api/v1/auth/login",
-    payload: { password: PASSWORD },
-  });
-  assert.equal(login.statusCode, 200);
-  const { token } = login.json() as { token: string };
-  const headers = { authorization: `Bearer ${token}` };
+  const headers = {} as Record<string, string>;
 
   return {
     app,
@@ -128,11 +117,9 @@ async function startAutomationServer(options: {
   };
 }
 
-test("automations API requires auth and returns routines, watchers, digest, and reminders", async () => {
+test("automations API returns routines, watchers, digest, and reminders", async () => {
   const ctx = await startAutomationServer();
   try {
-    const unauth = await ctx.app.inject({ method: "GET", url: "/api/v1/automations" });
-    assert.equal(unauth.statusCode, 401);
 
     const now = new Date("2026-11-23T12:00:00.000Z");
     const routine = ctx.routinesStore!.create({
