@@ -404,6 +404,12 @@ export async function openAgent(
   const usageLedger = options.usageLedger;
   const dreamingConversationIds = new Set<string>();
   const routineConversationIds = new Set<string>();
+  // Per-conversation write boundary for approval evaluation: the conversation's own cwd.
+  // The main conversation falls back to the shared workspace; scoped conversations (dreaming
+  // staging copy, routine working directory) are contained inside their own directory, so a
+  // legitimate write there is not a workspace escape and a relative-path write cannot resolve
+  // somewhere the evaluator did not expect.
+  const conversationWriteBoundaries = new Map<string, string>();
   const registry = createToolRegistry([CodingTools, personalTools], {
     authority: options.toolAuthority,
     log: options.toolReviewLog,
@@ -436,17 +442,24 @@ export async function openAgent(
     }),
     ...(approvals === undefined ? {} : {
       approvals: async ({ tool, args, record, conversationId, signal }) => {
+        const boundary = conversationWriteBoundaries.get(conversationId) ?? workingDirectory;
         const evaluation = evaluateSensitiveOperation(tool, args, record, {
-          workspace: workingDirectory,
-          cwd: workingDirectory,
+          workspace: boundary,
+          cwd: boundary,
           caller: { kind: "main", conversationId },
           workspaceWriteAllowed: true,
         });
         if (!evaluation.sensitive) return { allowed: true };
-        if (routineConversationIds.has(conversationId) || dreamingConversationIds.has(conversationId)) {
+        if (dreamingConversationIds.has(conversationId)) {
           return {
             allowed: false,
-            reason: `Unattended background routine cannot wait for interactive owner approval (${evaluation.reason}). Use non-interactive read-only tools such as exa_search, web_search, web_fetch, or read instead.`,
+            reason: `Unattended dreaming pass cannot wait for interactive owner approval (${evaluation.reason}). Keep every write inside the staging copy and never run destructive shell commands; do not read or write anything outside it.`,
+          };
+        }
+        if (routineConversationIds.has(conversationId)) {
+          return {
+            allowed: false,
+            reason: `Unattended background routine cannot wait for interactive owner approval (${evaluation.reason}). Keep writes inside the routine working directory and use non-interactive read-only tools such as exa_search, web_search, web_fetch, or read instead.`,
           };
         }
         return approvals.requestApproval({
@@ -518,6 +531,7 @@ export async function openAgent(
       },
     }, context);
     dreamingConversationIds.add(String(conversation.id));
+    conversationWriteBoundaries.set(String(conversation.id), input.cwd);
     harness.resume();
     const submission = await conversation.submit({
       type: "input",
@@ -748,6 +762,7 @@ export async function openAgent(
         },
       }, context);
       routineConversationIds.add(String(conversation.id));
+      conversationWriteBoundaries.set(String(conversation.id), cwd);
       console.info(`Routine #${input.routineId} opened conversation ${conversation.id}`);
       return conversation;
     }
@@ -1204,6 +1219,7 @@ export async function openAgent(
           }, context);
         }
         routineConversationIds.add(String(target.id));
+        conversationWriteBoundaries.set(String(target.id), join(config.dataDir, "workspace", "routines", String(input.routineId)));
         // A scheduled run is its own bounded run; earlier repeats or errors must not halt it.
         loopGuard.reset();
         const requestTrace = beginRequest({
