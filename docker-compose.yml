@@ -18,6 +18,12 @@ services:
       - .env
     environment:
       DATA_DIR: /data
+      # In-container loopback is unreachable through the docker port forward, so the sanctioned
+      # spec-02 shape is: bind all container interfaces (explicit unsafe-bind opt-in), publish
+      # loopback-only on the host. The container's own network namespace is the inner boundary;
+      # the host loopback publish is the outer one.
+      WEB_HOST: 0.0.0.0
+      ASTER_ALLOW_UNSAFE_BIND: "1"
     volumes:
       - personal-agent-data:/data
     ports:
