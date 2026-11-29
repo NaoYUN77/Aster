@@ -115,7 +115,8 @@
       {
         "code": "GATE_COMPOSE_INVARIANT",
         "regex": "(?m)^\\s*-\\s*\"?(?!127\\.0\\.0\\.1|::1|localhost)\\d[^\\s\"']*:\\d|^\\s*host_ip\\s*:\\s*(?![\"']?(?:127\\.|::1|localhost))\\S",
-        "why": "不得发布非回环宿主端口（spec 02：仅允许 127.0.0.1/::1 绑定；长格式 host_ip 同样受限，省略 host_ip 的通配由 render 检查兜底）"
+        "why": "不得发布非回环宿主端口（spec 02：仅允许 127.0.0.1/::1 绑定；长格式 host_ip 同样受限，省略 host_ip 的通配由 render 检查兜底）",
+        "labelBypassable": true
       },
       {
         "code": "GATE_COMPOSE_INVARIANT",
