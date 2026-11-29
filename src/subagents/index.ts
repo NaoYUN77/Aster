@@ -5,6 +5,7 @@ export {
   type SubagentManagerOptions,
   type SubagentResult,
   type SubagentSnapshot,
+  type SubagentKind,
   type SubagentSpawnInput,
   type SubagentStatus,
   type SubagentToolCapabilities,
