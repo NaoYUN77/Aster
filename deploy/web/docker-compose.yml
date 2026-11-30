@@ -17,6 +17,7 @@ services:
     env_file:
       - .env
     environment:
+      ASTER_ALLOW_UNSAFE_BIND: "1"
       DATA_DIR: /data
       WEB_PORT: "8787"
       WEB_HOST: 0.0.0.0
@@ -57,7 +58,10 @@ services:
       - app
     ports:
       # Non-standard host ports so a production 80/443 listener is never touched.
-      - "${ASTER_WEB_HTTP_PORT:-8788}:80"
+      # Loopback-only: the API behind Caddy is unauthenticated (spec 02), so a wildcard publish
+      # would expose chat history and owner actions to the whole LAN. Operators who deliberately
+      # expose the dev stack override the bind address at their own risk.
+      - "${ASTER_WEB_BIND:-127.0.0.1}:${ASTER_WEB_HTTP_PORT:-8788}:80"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - aster-web-caddy-data:/data

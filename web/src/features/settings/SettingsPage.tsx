@@ -145,20 +145,6 @@ export function SettingsPage() {
     }
   };
 
-  const handleLogout = async () => {
-    if (loggingOut) return;
-    setLoggingOut(true);
-    try {
-      void stopAndroidKeepAlive();
-      await logout();
-      resetChat();
-      queryClient.clear();
-      navigate("/login", { replace: true });
-    } finally {
-      setLoggingOut(false);
-    }
-  };
-
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
       <header className="shrink-0 border-b border-border bg-background/90 backdrop-blur safe-top">
@@ -516,10 +502,6 @@ export function SettingsPage() {
                   <dd className="truncate font-mono">{ownerId || "owner"}</dd>
                 </div>
                 <div className="flex items-center justify-between gap-3">
-                  <dt className="text-muted-foreground">登录有效期至</dt>
-                  <dd className="font-mono">{expiresAt ? formatExpiry(expiresAt) : "—"}</dd>
-                </div>
-                <div className="flex items-center justify-between gap-3">
                   <dt className="text-muted-foreground">运行平台</dt>
                   <dd className="inline-flex items-center gap-1">
                     <Smartphone className="size-3 text-muted-foreground" />
@@ -527,16 +509,6 @@ export function SettingsPage() {
                   </dd>
                 </div>
               </dl>
-              <Button
-                variant="destructive"
-                size="sm"
-                className="mt-4 h-10 w-full rounded-full text-xs sm:h-9"
-                onClick={() => void handleLogout()}
-                disabled={loggingOut}
-              >
-                {loggingOut ? <Spinner /> : <LogOut className="size-3.5" />}
-                退出登录
-              </Button>
             </Section>
           </div>
         </div>

@@ -29,8 +29,9 @@ public class AsterKeepAlivePlugin extends Plugin {
         boolean muted = Boolean.TRUE.equals(call.getBoolean("muted", false));
         boolean notifyEnabled = Boolean.TRUE.equals(call.getBoolean("notifyEnabled", true));
 
-        if (baseUrl == null || baseUrl.trim().isEmpty() || token == null || token.trim().isEmpty()) {
-            call.reject("baseUrl and token are required");
+        // Spec 02: no bearer token anymore — the transport boundary is the private network.
+        if (baseUrl == null || baseUrl.trim().isEmpty()) {
+            call.reject("baseUrl is required");
             return;
         }
 
@@ -38,7 +39,7 @@ public class AsterKeepAlivePlugin extends Plugin {
         Intent intent = new Intent(context, AsterKeepAliveService.class);
         intent.setAction(AsterKeepAliveService.ACTION_START);
         intent.putExtra(AsterKeepAliveService.EXTRA_BASE_URL, baseUrl.trim());
-        intent.putExtra(AsterKeepAliveService.EXTRA_TOKEN, token.trim());
+        intent.putExtra(AsterKeepAliveService.EXTRA_TOKEN, token == null ? "" : token.trim());
         intent.putExtra(AsterKeepAliveService.EXTRA_MUTED, muted);
         intent.putExtra(AsterKeepAliveService.EXTRA_NOTIFY_ENABLED, notifyEnabled);
 

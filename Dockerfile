@@ -17,7 +17,7 @@ ENV NODE_ENV=production \
 # Agent tools and operator commands use Bash; core memory is a git repository under /data.
 RUN apt-get update && apt-get install -y --no-install-recommends bash ca-certificates git openssh-client util-linux \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /data && chown node:node /data
+    && mkdir -p /data /net-config && chown node:node /data /net-config
 COPY --from=build --chown=node:node /app/package.json /app/package-lock.json ./
 COPY --from=build --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist

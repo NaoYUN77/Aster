@@ -61,7 +61,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 beforeEach(() => {
-  configureApi({ baseUrl: "https://aster.test", token: "token" });
+  configureApi({ baseUrl: "https://aster.test" });
 });
 
 afterEach(() => {

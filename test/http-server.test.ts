@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { WebConfig } from "../src/config.js";
-import { hashPassword, SessionStore } from "../src/http/auth.js";
+
 import { EventHub } from "../src/http/events.js";
 import { createWebServer } from "../src/http/server.js";
 import { WebRequestStore } from "../src/http/store.js";
@@ -32,13 +32,11 @@ async function startServer(options: {
   const fixture = await fixtureSelection();
   const directory = await mkdtemp(join(tmpdir(), "aster-http-server-"));
   const store = new WebRequestStore(join(directory, "web.sqlite"));
-  const sessions = new SessionStore(store.database, 60 * 60 * 1000);
   const hub = new EventHub(() => {});
   const config: WebConfig = {
     port: 0,
     host: "127.0.0.1",
     allowedOrigins: ["http://localhost:5173", "https://localhost", "tauri://localhost"],
-    sessionTtlDays: 30,
     staticDir: join(directory, "web-dist"),
     trustProxy: false,
   };
@@ -68,8 +66,6 @@ async function startServer(options: {
     config,
     ownerId: "owner",
     version: "test",
-    auth: hashPassword(PASSWORD),
-    sessions,
     store,
     hub,
     worker,
@@ -81,12 +77,13 @@ async function startServer(options: {
   });
   const url = await app.listen({ port: 0, host: "127.0.0.1" });
   worker.start();
-  const login = async (password = PASSWORD) => app.inject({
-    method: "POST",
-    url: "/api/v1/auth/login",
-    payload: { password },
+  // Spec 02: the server no longer has auth routes. Keep the harness shape so the many call
+  // sites below stay valid: login() is a stub, auth() now carries the required client marker header.
+  const login = async (_password = PASSWORD) => ({
+    statusCode: 200,
+    json: <T>() => ({ token: "spec02-noauth-token-value", ownerId: "owner" }) as T,
   });
-  const auth = (token: string) => ({ authorization: `Bearer ${token}` });
+  const auth = (_token: string): Record<string, string> => ({ "x-aster-client": "test" });
   return {
     app,
     url,
@@ -109,25 +106,16 @@ async function startServer(options: {
   };
 }
 
-test("login, API auth, idempotent enqueue, history, models, switch, primary and abort", async () => {
+test("no-auth API: idempotent enqueue, history, models, switch, primary and abort", async () => {
   const server = await startServer();
   try {
     assert.equal((await server.app.inject({ method: "GET", url: "/api/v1/health" })).statusCode, 200);
-
-    const wrong = await server.login("wrong");
-    assert.equal(wrong.statusCode, 401);
-    assert.equal(wrong.json<{ error: { code: string } }>().error.code, "INVALID_CREDENTIALS");
 
     const login = await server.login();
     assert.equal(login.statusCode, 200);
     const { token, ownerId } = login.json<{ token: string; ownerId: string }>();
     assert.ok(token.length > 20);
     assert.equal(ownerId, "owner");
-
-    assert.equal((await server.app.inject({ method: "GET", url: "/api/v1/models" })).statusCode, 401);
-    const me = await server.app.inject({ method: "GET", url: "/api/v1/auth/me", headers: server.auth(token) });
-    assert.equal(me.statusCode, 200);
-    assert.equal(me.json<{ ownerId: string }>().ownerId, "owner");
 
     const first = await server.app.inject({
       method: "POST", url: "/api/v1/messages", headers: server.auth(token),
@@ -189,9 +177,6 @@ test("login, API auth, idempotent enqueue, history, models, switch, primary and 
     assert.equal(abortDone.statusCode, 409);
     assert.equal(abortDone.json<{ error: { code: string } }>().error.code, "REQUEST_NOT_ACTIVE");
 
-    const logout = await server.app.inject({ method: "POST", url: "/api/v1/auth/logout", headers: server.auth(token) });
-    assert.equal(logout.statusCode, 204);
-    assert.equal((await server.app.inject({ method: "GET", url: "/api/v1/auth/me", headers: server.auth(token) })).statusCode, 401);
   } finally {
     await server.close();
   }
@@ -283,7 +268,6 @@ test("connector routes create, list, start OAuth and complete the public callbac
   } as unknown as ConnectorService;
   const server = await startServer({ connectors });
   try {
-    assert.equal((await server.app.inject({ method: "GET", url: "/api/v1/connectors" })).statusCode, 401);
     const { token } = (await server.login()).json<{ token: string }>();
     const headers = server.auth(token);
 
@@ -472,18 +456,6 @@ test("text over 32000 characters is TEXT_TOO_LONG, not a generic 400 or 413", as
   }
 });
 
-test("login is rate limited per IP", async () => {
-  const server = await startServer();
-  try {
-    let last: Awaited<ReturnType<typeof server.login>> | undefined;
-    for (let attempt = 0; attempt < 6; attempt++) last = await server.login("wrong");
-    assert.equal(last?.statusCode, 429);
-    assert.equal(last?.json<{ error: { code: string } }>().error.code, "RATE_LIMITED");
-  } finally {
-    await server.close();
-  }
-});
-
 test("SSE opens with a snapshot and streams queued/running/done for a new message", async () => {
   const server = await startServer({ withSse: true });
   const controller = new AbortController();
@@ -635,8 +607,6 @@ test("GET /queue lists only queued rows in claim order and is owner-authenticate
     },
   });
   try {
-    assert.equal((await server.app.inject({ method: "GET", url: "/api/v1/queue" })).statusCode, 401);
-
     const { token } = (await server.login()).json<{ token: string }>();
     const headers = server.auth(token);
     const submit = async (clientMessageId: string, text: string) => server.app.inject({
@@ -893,6 +863,42 @@ test("SSE snapshot and queue.changed keep the pending queue in sync across enque
     await readUntil(() => frames.some((frame) => frame.event === "request.done"));
   } finally {
     controller.abort();
+    await server.close();
+  }
+});
+
+test("spec02: cross-site mutation origins are rejected, same-origin and origin-less pass", async () => {
+  const server = await startServer();
+  try {
+    const enqueue = (origin: string | undefined, marker: boolean) =>
+      server.app.inject({
+        method: "POST",
+        url: "/api/v1/messages",
+        headers: {
+          "content-type": "application/json",
+          ...(marker ? { "x-aster-client": "test" } : {}),
+          ...(origin === undefined ? {} : { origin }),
+        },
+        payload: { clientMessageId: `csrf-${Math.random()}`, text: "hi" },
+      });
+
+    // 跨站来源（CSRF 形状）一律 403，带不带客户端标记都一样
+    assert.equal((await enqueue("https://evil.example", true)).statusCode, 403);
+    assert.equal((await enqueue("https://evil.example", false)).statusCode, 403);
+    // 明确 allowlist 的 WebView 来源 + 客户端标记放行
+    assert.equal((await enqueue("tauri://localhost", true)).statusCode, 202);
+    // 无 Origin 的非浏览器客户端（curl/原生 daemon）带标记放行
+    assert.equal((await enqueue(undefined, true)).statusCode, 202);
+    // 缺客户端标记的写请求一律 403——这是 DNS rebinding 防护：就算 hostile origin 与 Host 相同
+    // （同源检查放行），浏览器也无法在跨站简单请求里加自定义头。
+    assert.equal((await enqueue(undefined, false)).statusCode, 403);
+    assert.equal((await enqueue("tauri://localhost", false)).statusCode, 403);
+    // GET 不受限制（CSRF-safe 方法）
+    assert.equal(
+      (await server.app.inject({ method: "GET", url: "/api/v1/messages", headers: { origin: "https://evil.example" } })).statusCode,
+      200,
+    );
+  } finally {
     await server.close();
   }
 });

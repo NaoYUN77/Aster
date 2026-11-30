@@ -119,6 +119,7 @@ const snapshotSchema = z.object({
   modelVersion: z.number().optional(),
   pendingApprovals: z.array(approvalRequestSchema).optional(),
   activeSubagents: z.array(subagentSnapshotSchema).optional(),
+  latestEventId: z.number().optional(),
 });
 
 const queueChangedSchema = z.object({
@@ -209,6 +210,7 @@ export type ParsedServerEvent =
       queue?: QueuedRequest[];
       pendingApprovals?: ApprovalRequestView[];
       activeSubagents?: SubagentSnapshot[];
+      latestEventId?: number;
     }
   | { type: "queue.changed"; items: QueuedRequest[] }
   | { type: "request.queued"; requestId: string; clientMessageId: string }
@@ -265,6 +267,9 @@ export function parseServerEvent(event: string, data: unknown): ParsedServerEven
           : {}),
         ...(parsed.data.activeSubagents !== undefined
           ? { activeSubagents: parsed.data.activeSubagents as SubagentSnapshot[] }
+          : {}),
+        ...(parsed.data.latestEventId !== undefined
+          ? { latestEventId: parsed.data.latestEventId }
           : {}),
       };
     }

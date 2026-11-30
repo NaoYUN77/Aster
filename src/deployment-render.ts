@@ -81,18 +81,36 @@ export function checkRenderedProject(bytes: Uint8Array, options: RenderCheckOpti
   const environment = options.environment;
   if (config.name !== options.projectName || config.name !== environment.composeProject) fail("RENDER_PROJECT_MISMATCH");
 
-  // The topology is exactly one service; anything else is a different stack than the description
-  // sanctions (the service key set is compared, not just the app's presence).
+  // Spec 02 topology: exactly the easytier sidecar plus the app; anything else is a different
+  // stack than the description sanctions (the service key set is compared, not just presence).
   const app = config.services["personal-agent"];
-  if (!app || Object.keys(config.services).join() !== "personal-agent") fail("RENDER_SERVICE_MISSING");
+  const serviceKeys = Object.keys(config.services).sort().join();
+  if (!app || serviceKeys !== "easytier,personal-agent") fail("RENDER_SERVICE_MISSING");
 
   // An extra volume is a deployment resource the description does not name, so it is rejected.
-  if (Object.keys(config.volumes).join() !== "personal-agent-data") fail("RENDER_VOLUME_MISMATCH");
+  if (Object.keys(config.volumes).join() !== "personal-agent-data,personal-agent-easytier") fail("RENDER_VOLUME_MISMATCH");
   const volume = config.volumes["personal-agent-data"];
   // Compose derives "<project>_<key>" when a name is not set; only the explicit name is acceptable.
   if (!volume || volume.name !== environment.volumes.app) fail("RENDER_VOLUME_MISMATCH");
+  // The config volume must NOT carry an explicit fixed name: it holds only the regenerable
+  // server.toml copy, and a fixed name would make parallel deployments on one host overwrite
+  // each other's network credentials. The compose project prefix isolates them instead.
+  if (config.volumes["personal-agent-easytier"]?.name !== undefined
+    && !config.volumes["personal-agent-easytier"]!.name!.startsWith(`${options.projectName}_`)) fail("RENDER_VOLUME_MISMATCH");
+  // Anti-aliasing: if ASTER_APP_VOLUME is ever set to the config volume's derived name, both
+  // services mount one physical volume and every backup is refused as in-use again.
+  if (volume!.name === config.volumes["personal-agent-easytier"]?.name) fail("RENDER_VOLUME_MISMATCH");
   const dataMounts = (app.volumes ?? []).filter((mount) => mount.target === "/data");
   if (dataMounts.length !== 1 || dataMounts[0]!.source !== "personal-agent-data") fail("RENDER_VOLUME_MISMATCH");
+  // The sidecar reads its generated server.toml from the dedicated config volume at /shared.
+  // It must never mount the data volume: a mounted volume is in-use and every backup would be
+  // refused, and the sidecar has no business seeing owner data.
+  const sidecar = config.services.easytier;
+  const sharedMounts = (sidecar?.volumes ?? []).filter((mount) => mount.target === "/shared");
+  if (sharedMounts.length !== 1 || sharedMounts[0]!.source !== "personal-agent-easytier") fail("RENDER_VOLUME_MISMATCH");
+  if ((sidecar?.volumes ?? []).some((mount) => mount.source === "personal-agent-data")) fail("RENDER_VOLUME_MISMATCH");
+  const netConfigMounts = (app.volumes ?? []).filter((mount) => mount.target === "/net-config");
+  if (netConfigMounts.length !== 1 || netConfigMounts[0]!.source !== "personal-agent-easytier") fail("RENDER_VOLUME_MISMATCH");
 
   // Compose adds only its implicit default network; a named network means the file set drifted
   // from the single-service base stack.
@@ -101,17 +119,24 @@ export function checkRenderedProject(bytes: Uint8Array, options: RenderCheckOpti
     if (network.name !== undefined && network.name !== `${options.projectName}_default`) fail("RENDER_NETWORK_MISMATCH");
   }
 
-  // The app publishes no port: the base stack reaches the web adapter through Compose networking,
-  // so any published port is unsanctioned.
-  for (const service of Object.values(config.services)) {
-    if ((service.ports ?? []).length > 0) fail("RENDER_PUBLISHED_PORT");
+  // The app must never be reachable from the LAN/公网 directly (spec 02): publishing is only
+  // sanctioned when every mapping binds a loopback host ip — EXCEPT the easytier encrypted-transport
+  // listener (target 11010 tcp/udp), which is the network's public onboarding port by design and
+  // carries no Aster API traffic. Any other non-loopback or wildcard binding is unsanctioned.
+  for (const [serviceKey, service] of Object.entries(config.services)) {
+    for (const port of service.ports ?? []) {
+      const hostIp = port.host_ip ?? "";
+      const loopback = hostIp.startsWith("127.") || hostIp === "::1" || hostIp === "localhost";
+      const easytierListener = serviceKey === "easytier" && Number(port.target) === 11010;
+      if (!loopback && !easytierListener) fail("RENDER_PUBLISHED_PORT");
+    }
   }
 
   // Boundaries the base Compose file pins and a per-environment override must not weaken.
   if (!app.cap_drop?.includes("ALL")) fail("RENDER_BOUNDARY_MISMATCH");
   if (!app.security_opt?.includes("no-new-privileges:true")) fail("RENDER_BOUNDARY_MISMATCH");
-  // A shared network namespace is not part of this topology; the app networks directly.
-  if (app.network_mode !== undefined) fail("RENDER_BOUNDARY_MISMATCH");
+  // The app joins the sidecar's namespace; its in-namespace bind exposes nothing on the host.
+  if (app.network_mode !== "service:easytier") fail("RENDER_BOUNDARY_MISMATCH");
 
   return {
     status: "render-matches-environment",

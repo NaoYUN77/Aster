@@ -566,7 +566,6 @@ export type WebConfig = {
   readonly host: string;
   /** Origins allowed to call the API from a desktop/mobile WebView. Same-origin needs no entry. */
   readonly allowedOrigins: readonly string[];
-  readonly sessionTtlDays: number;
   /** Directory of the built frontend; relative paths resolve from the process working directory. */
   readonly staticDir: string;
   /** Whether to trust X-Forwarded-For from the local reverse proxy for the login rate limit. */
@@ -611,9 +610,19 @@ function readOriginList(env: NodeJS.ProcessEnv, key: string): readonly string[] 
   return [...new Set(origins)];
 }
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+
 export function readWebConfig(env: NodeJS.ProcessEnv = process.env): WebConfig {
-  const host = env.WEB_HOST?.trim() || "0.0.0.0";
+  // Spec 02: the adapter carries no authentication, so the transport boundary is the loopback
+  // bind plus EasyTier network membership. Binding anything else needs an explicit unsafe opt-in.
+  const host = env.WEB_HOST?.trim() || "127.0.0.1";
   if (/\s/.test(host)) throw new ConfigurationError("WEB_HOST must not contain whitespace");
+  if (!LOOPBACK_HOSTS.has(host) && env.ASTER_ALLOW_UNSAFE_BIND?.trim() !== "1") {
+    throw new ConfigurationError(
+      `WEB_HOST=${host} would expose the unauthenticated API beyond loopback; `
+      + "use the EasyTier network instead, or set ASTER_ALLOW_UNSAFE_BIND=1 if you really mean it",
+    );
+  }
   const rawTrustProxy = env.WEB_TRUST_PROXY?.trim();
   if (rawTrustProxy !== undefined && rawTrustProxy !== "" && rawTrustProxy !== "0" && rawTrustProxy !== "1") {
     throw new ConfigurationError("WEB_TRUST_PROXY must be 0 or 1");
@@ -622,7 +631,6 @@ export function readWebConfig(env: NodeJS.ProcessEnv = process.env): WebConfig {
     port: boundedInteger(env, "WEB_PORT", 8787, 1, 65_535),
     host,
     allowedOrigins: readOriginList(env, "WEB_ALLOWED_ORIGINS"),
-    sessionTtlDays: boundedInteger(env, "WEB_SESSION_TTL_DAYS", 30, 1, 3_650),
     staticDir: env.WEB_STATIC_DIR?.trim() || "web/dist",
     trustProxy: rawTrustProxy === "1",
   };

@@ -4,7 +4,7 @@
 
 > **Self-hosted, single-owner personal AI agent that dreams.** Every night, Aster consolidates your conversation history into layered long-term memory — inside an isolated staging copy, applied file-by-file with compare-and-swap, and reversible with a single command.
 
-个人 AI agent，单所有者，**web 端**使用（Fastify REST/SSE，密码登录）。消息在可恢复的 durable 执行环境里运行 agent 与工具，回复先落盘再经 SSE 送回。基于 [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)（1.5.0）构建，面向一台小规格云服务器长期运行。web/http 是唯一入口；Telegram 与 Slack 适配层已删除（决策见 [ADR 0002](docs/adr/0002-web-is-the-only-entry.md)）。
+个人 AI agent，单所有者，**web 端**使用（Fastify REST/SSE，EasyTier 私网直连、无密码）。消息在可恢复的 durable 执行环境里运行 agent 与工具，回复先落盘再经 SSE 送回。基于 [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)（1.5.0）构建，面向一台小规格云服务器长期运行。web/http 是唯一入口；Telegram 与 Slack 适配层已删除（决策见 [ADR 0002](docs/adr/0002-web-is-the-only-entry.md)）。
 
 ## 亮点
 
@@ -29,11 +29,11 @@
 2. **持久先于投递**：任何回复先写进 SQLite 再经 SSE 送出；进程随时可以被杀，已完成轮次的历史不丢，重启后从 checkpoint replay。
 3. **观测走旁路**：Langfuse trace 只记标识、长度、耗时与结果码，不碰正文与凭据——观测能力不以扩大敏感面为代价。
 
-一条消息的路径：web 客户端请求（`/api/v1/messages`）→ 密码会话校验 → `web.sqlite` 落盘 → 唯一所有者会话（常驻任务各有自己的会话）→ 记忆层组装上下文（core memory 来自 `$MEMORY_FS_DIR` 的记忆目录，只注入 `MEMORY.md`）→ 模型层调用提供商 → 工具层执行 → 回复落盘并经 SSE 送回；提醒、事件与定时任务作为 host message 写入同一份历史。
+一条消息的路径：web 客户端请求（`/api/v1/messages`）→ `web.sqlite` 落盘 → 唯一所有者会话（常驻任务各有自己的会话）→ 记忆层组装上下文（core memory 来自 `$MEMORY_FS_DIR` 的记忆目录，只注入 `MEMORY.md`）→ 模型层调用提供商 → 工具层执行 → 回复落盘并经 SSE 送回；提醒、事件与定时任务作为 host message 写入同一份历史。
 
 ```mermaid
 flowchart TB
-  client["Web 客户端 / WebView"] --> http["Fastify HTTP + SSE<br/>密码会话 / CORS / 速率限制"]
+  client["Web 客户端 / WebView"] --> http["Fastify HTTP + SSE<br/>EasyTier 私网 / CSRF Origin 防护 / 速率限制"]
   http --> store["web.sqlite<br/>请求队列 · 会话 · 历史"]
   store --> runtime["pi-durable Session（agent.sqlite）<br/>唯一所有者会话 + 每个常驻任务自己的会话"]
   runtime --> memory["记忆：working state + core memory<br/>MEMORY_FS_DIR 的 MEMORY.md"]
@@ -51,7 +51,7 @@ flowchart TB
 | 层 | 职责 | 主要文件 |
 | --- | --- | --- |
 | 入口与部署 | 组合接线、部署渲染、环境预检、发布清单 | `src/main.ts`、`src/deployment-*.ts`、`src/release-*.ts` |
-| 入口 | web/http 是唯一入口：Fastify REST/SSE、密码登录、请求队列与历史；主动投递（提醒、事件、定时任务）走共享的 `DeliveryChannel` | `src/http/`、`src/channel.ts`、`src/main.ts` |
+| 入口 | web/http 是唯一入口：Fastify REST/SSE、EasyTier 私网直连无密码、请求队列与历史；主动投递（提醒、事件、定时任务）走共享的 `DeliveryChannel` | `src/http/`、`src/channel.ts`、`src/main.ts` |
 | 运行时 | 基于 pi-durable 的 Session：durable 执行、checkpoint、replay 恢复；唯一的所有者会话，常驻任务各有自己的会话 | `src/agent.ts` |
 | 记忆 | 归档、工作状态、压缩、上下文规划与快照、生命周期接入与记忆工具；core memory 是 `MEMORY_FS_DIR` 的普通目录，只注入 `MEMORY.md`；后台 dreaming 在私有 staging 副本里整理它，宿主目录快照是回滚路径 | `src/memory/`、`src/memory/fs/` |
 | 工具 | 工具注册表（常驻 + deferred）、MCP 接入与 OAuth 凭据保管、connector 运行时 | `src/tools.ts`、`src/mcp*.ts`、`src/connectors/` |
@@ -83,7 +83,7 @@ flowchart TB
 - 最终镜像与单服务拓扑 6 项：Compose 边界、缺 provider key 时不回显凭据、同卷 `flock`、离线卷预检与整卷备份还原、容器日志不含合成凭据。脚本写明不覆盖真实渠道／模型链路，见 [CI 门禁](scripts/ci/README.md)。
 - 记忆机制的离线验收，以及一次 DeepSeek 真实模型补测（28 次调用里 27 次前缀缓存命中，约 87%）。腾讯云 4 核、7680 MB 的机器在同一份记录里跑过验收测试和资源测量（峰值 RSS 约 136 MiB）。那是测试补测，不是部署验收。
 - 启动配置在联网前拒绝未知提供商和未知模型 id；进程日志只打印本应用的配置／状态错误或错误码（`src/config.ts`、`src/main.ts`）。这是代码和测试里的行为，不是一份生产日志审计。
-- 生产环境已部署在腾讯云服务器上并持续运行：早期为 Slack DM 入口，2026-11 起切换为 web-only 入口（单容器、密码登录），包括真实往返、记忆落盘和容器重启恢复。生产日期与镜像 digest 的脱敏记录待补进仓库。
+- 生产环境已部署在腾讯云服务器上并持续运行：早期为 Slack DM 入口，2026-11 起切换为 web-only 入口（EasyTier sidecar 双容器、无密码私网直连），包括真实往返、记忆落盘和容器重启恢复。生产日期与镜像 digest 的脱敏记录待补进仓库。
 
 **仓库记录尚未覆盖**
 
@@ -107,7 +107,7 @@ flowchart TB
 
 ## 快速开始
 
-需要 Node.js 24.19.0+，以及可访问所选模型服务与 Web 工具的网络。web 启动前需要先设置所有者密码。
+需要 Node.js 24.19.0+，以及可访问所选模型服务与 Web 工具的网络。传输边界是 EasyTier 私网（`network_name` + `network_secret`），首次启动自动生成并在日志输出配对链接与二维码。
 
 ```sh
 npm ci
@@ -170,9 +170,14 @@ npm start
 - `PROVIDERS_CONFIG`：自定义提供商声明文件路径，默认 `DATA_DIR/providers.json`；默认文件缺失表示没有自定义提供商。
 - `DEEPSEEK_WEB_API_KEY`：可选；设置后启用内置 `web_search` 与 `web_fetch`，与模型 key 分开配置。
 - `EXA_API_KEY`：可选；设置后启用内置 `exa_search`（Exa Search API），与模型 key 和其他 Web 凭据分开配置。免费账户每月 $10 credits，另有一次 $10 开户奖励；具体单价与边界见下方「内置 Web 工具」。
-- `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY`：可选；两个都设置时启用 Langfuse Cloud Trace，可用 `LANGFUSE_TRACING_ENABLED=0` 临时关闭。默认只上报 id、长度、计数、工具名和错误码，不上传消息、脚本、参数或文件内容。MITM 模式下 secret key 使用 `__vault_LANGFUSE_SECRET_KEY__`。
 
-启动前用 `npm run web:set-password` 设置所有者密码（写入 `DATA_DIR/web-auth.json`，只存 scrypt 摘要）。之后在浏览器或 WebView 里登录并发送文字即可。
+**三步开箱**（spec 02 EasyTier 组网）：
+
+1. `docker compose up -d`——`easytier` sidecar 拥有网络命名空间兼作自建中继（11010 tcp/udp 是唯一公网端口，走加密组网协议，不承载业务 API），`personal-agent` 加入其命名空间、对宿主零暴露。首次启动自动生成高熵 network name/secret 持久化到数据卷，并把 `aster://pair` 配对链接与终端二维码打进日志（`docker compose logs personal-agent`）。部署在 NAT 后或多线主机时设 `ASTER_NET_PEER_URL=tcp://<公网IP>:11010` 让链接携带中继地址。
+2. 客户端粘贴配对链接或扫码：桌面端/安卓端内嵌 EasyTier 无 TUN 节点（不占用系统 VPN 槽位），本地回环端口转发到服务端虚拟 IP。
+3. 浏览器打开客户端提示的 `http://127.0.0.1:<本地端口>` 直接使用——无密码，私网成员资格即边界。泄露时删除数据卷里的 `pairing.json` 重启即可轮换（所有客户端需重新配对）。
+
+旧版 `web-auth.json` 与 `npm run web:set-password` 已废弃：存在时启动打印一行提示后忽略。无鉴权不等于无防护——跨站 Origin 的写请求一律 403，非回环绑定必须显式 `ASTER_ALLOW_UNSAFE_BIND=1`。
 
 ## 记忆系统
 
@@ -240,7 +245,6 @@ flowchart LR
 
 凭据只经部署环境提供。应用只做存在性与形状校验，不把秘密写入工具参数或 durable 状态。
 
-可选的 MITM 占位符模式（密钥留在 OpenBao，应用只见 `__vault_<NAME>__`）见 [OpenBao + MITM 部署](deploy/openbao-mitm/README.md)，应用侧 overlay 为 `docker-compose.mitm.yml`。代理只在客户端显式发送占位符、且目标 Host 精确命中 [`allowlist.json`](deploy/openbao-mitm/addon/allowlist.json) 时才填充；不按目标自动补 `Authorization`，不替换请求体，无映射返回 `403`。
 
 ### 内置 Web 工具
 

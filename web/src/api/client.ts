@@ -9,8 +9,6 @@ import {
 } from "./errors";
 import type {
   HealthResponse,
-  LoginResponse,
-  MeResponse,
   MessagePage,
   ModelsResponse,
   ModelSelectResponse,
@@ -23,10 +21,9 @@ export type ApiClient = ReturnType<typeof createClient<paths>>;
 
 type ApiConfig = {
   baseUrl: string;
-  token: string | null;
 };
 
-let config: ApiConfig = { baseUrl: "", token: null };
+let config: ApiConfig = { baseUrl: "" };
 let unauthorizedHandler: (() => void) | null = null;
 
 export function configureApi(next: Partial<ApiConfig>): void {
@@ -51,7 +48,13 @@ export function createApiClient(options: ApiConfig): ApiClient {
   return createClient<paths>({
     // 契约路径自带 /api/v1 前缀。
     baseUrl,
-    headers: options.token ? { Authorization: `Bearer ${options.token}` } : {},
+    // 服务端要求写请求携带自定义头作为非浏览器简单请求的证明（CSRF/DNS-rebinding 防护）；
+    // 读请求不受影响。EventSource 不走这里，但事件流本来就是 GET。
+    fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      if (!headers.has("X-Aster-Client")) headers.set("X-Aster-Client", "web");
+      return fetch(input, { ...init, headers });
+    },
   });
 }
 
@@ -111,7 +114,7 @@ function timeout(ms: number): AbortSignal {
 /* ------------------------------------------------------------------ */
 
 export async function checkHealth(baseUrl: string, timeoutMs = 8000): Promise<HealthResponse> {
-  const client = createApiClient({ baseUrl, token: null });
+  const client = createApiClient({ baseUrl });
   const startedAt = performance.now();
   const data = await unwrap<HealthResponse>(
     client.GET("/api/v1/health", { signal: timeout(timeoutMs) }) as Promise<FetchResult<HealthResponse>>,
@@ -124,31 +127,6 @@ export async function checkHealth(baseUrl: string, timeoutMs = 8000): Promise<He
   return data;
 }
 
-/* ------------------------------------------------------------------ */
-/* 认证                                                                */
-/* ------------------------------------------------------------------ */
-
-export async function login(password: string): Promise<LoginResponse> {
-  return unwrap<LoginResponse>(
-    api().POST("/api/v1/auth/login", {
-      body: { password },
-      signal: timeout(15_000),
-    }) as Promise<FetchResult<LoginResponse>>,
-    { unauthorized: false },
-  );
-}
-
-export async function logout(): Promise<void> {
-  await unwrap<undefined>(
-    api().POST("/api/v1/auth/logout", { signal: timeout(10_000) }) as Promise<FetchResult<undefined>>,
-  );
-}
-
-export async function me(): Promise<MeResponse> {
-  return unwrap<MeResponse>(
-    api().GET("/api/v1/auth/me", { signal: timeout(10_000) }) as Promise<FetchResult<MeResponse>>,
-  );
-}
 
 /* ------------------------------------------------------------------ */
 /* 队列                                                                */

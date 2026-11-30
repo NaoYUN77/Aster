@@ -137,7 +137,7 @@ async function connectorRequest<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
-  const { baseUrl, token } = getApiConfig();
+  const { baseUrl } = getApiConfig();
   if (!baseUrl) {
     throw new ApiError("NETWORK_ERROR", "未配置服务器地址");
   }
@@ -148,8 +148,8 @@ async function connectorRequest<T>(
       ...init,
       headers: {
         Accept: "application/json",
+        "X-Aster-Client": "web",
         ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...init.headers,
       },
       cache: "no-store",

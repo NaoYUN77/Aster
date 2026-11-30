@@ -4,7 +4,6 @@ import { toast } from "sonner";
 import { setUnauthorizedHandler } from "@/api/client";
 import { ChatPage } from "@/features/chat/ChatPage";
 import { useChatEvents } from "@/features/chat/use-chat-events";
-import { LoginPage } from "@/features/auth/LoginPage";
 import { ConnectorsPage } from "@/features/connectors/ConnectorsPage";
 import { FloatingApprovalCapsule } from "@/features/approvals/FloatingApprovalCapsule";
 import { CredentialRequestDialog } from "@/features/connectors/CredentialRequestDialog";
@@ -82,7 +81,8 @@ function RequireAuth() {
   const needsServer = useConnectionStore((state) => state.needsServer);
 
   if (needsServer) return <Navigate to="/setup" replace />;
-  if (status !== "authenticated") return <Navigate to="/login" replace />;
+  // Spec 02: no login gate anymore — the server authenticates nothing, ownership is the network.
+  void status;
   return <AuthenticatedShell />;
 }
 
@@ -93,7 +93,6 @@ function AuthenticatedShell() {
   useConnectorResumeRefresh();
 
   const authStatus = useAuthStore((s) => s.status);
-  const token = useAuthStore((s) => s.token);
   const baseUrl = useConnectionStore((s) => s.baseUrl);
   const notifyHydrated = useNotificationStore((s) => s.hydrated);
   const notifyEnabled = useNotificationStore((s) => s.enabled);
@@ -116,23 +115,21 @@ function AuthenticatedShell() {
     if (!isCapacitor() || !notifyHydrated) return;
     const shouldRun =
       authStatus === "authenticated" &&
-      Boolean(token) &&
       baseUrl !== "" &&
       keepAliveEnabled &&
       notifyEnabled &&
       notifyPermission === "granted";
 
-    if (shouldRun && token) {
+    if (shouldRun) {
       void startAndroidKeepAlive({
         baseUrl,
-        token,
         muted,
         notifyEnabled,
       });
     } else {
       void stopAndroidKeepAlive();
     }
-  }, [authStatus, token, baseUrl, notifyHydrated, keepAliveEnabled, notifyEnabled, notifyPermission, muted]);
+  }, [authStatus, baseUrl, notifyHydrated, keepAliveEnabled, notifyEnabled, notifyPermission, muted]);
 
   return (
     <AppShell>
@@ -151,9 +148,8 @@ export function App() {
       const now = Date.now();
       if (now - lastUnauthorizedAt < 3000) return;
       lastUnauthorizedAt = now;
-      void useAuthStore.getState().invalidate();
       useChatStore.getState().reset();
-      toast.error("登录已失效，请重新登录");
+      toast.error("服务器拒绝了请求（401）——如果你在用 tailscale serve 之外的反代，请检查它的鉴权配置");
     });
     return () => setUnauthorizedHandler(null);
   }, []);
@@ -163,7 +159,6 @@ export function App() {
   return (
     <Routes>
       <Route path="/setup" element={<SetupPage />} />
-      <Route path="/login" element={<LoginPage />} />
       <Route element={<RequireAuth />}>
         <Route path="/" element={<ChatPage />} />
         <Route path="/connectors" element={<ConnectorsPage />} />

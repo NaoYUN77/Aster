@@ -109,48 +109,6 @@ export async function readToolLedger(storage: Storage, conversationId: Conversat
   };
 }
 
-const isGithub = (record: ToolRecord | null | undefined): boolean =>
-  record?.source.kind === "mcp" && record.source.server === "github";
-
-function sameGithubApproval(before: ToolRecord | null | undefined, after: ToolRecord | undefined): boolean {
-  return isGithub(before) && isGithub(after) && typeof before?.githubApproval === "string"
-    && before.githubApproval.length > 0 && before.githubApproval === after?.githubApproval;
-}
-
-/** Read before startup catalog synchronization. This is evidence, never an approval source. */
-export async function inspectGithubToolRecovery(storage: Storage, registry: ToolRegistry, context: Context) {
-  const catalog = await readToolCatalog(storage, context);
-  const prior = new Map(catalog.map((record) => [record.name, record]));
-  const current = registry.records().filter(isGithub);
-  const old = catalog.filter(isGithub);
-  const catalogChanged = old.length !== current.length
-    || old.some((record) => !sameGithubApproval(record, registry.lookup(record.name)));
-  const conversations: { id: ConversationId; remove: string[] }[] = [];
-  let cursor: Cursor | undefined;
-  do {
-    const page = await storage.scanConversations({}, 100, cursor, context);
-    for (const conversation of page.items) {
-      const agent = await find(storage, { kind: "pi.agent", scope: { kind: "conversation", conversationId: conversation.id } }, context);
-      const document = await find(storage, ledgerAddress(conversation.id), context);
-      const ledger = document === undefined ? undefined : value<Ledger>(document);
-      const names = loadedNames((agent?.value ?? {}) as AgentState);
-      const githubNames = names.filter((name) => isGithub(ledger?.loads[name]?.registration)
-        || isGithub(prior.get(name)) || isGithub(registry.lookup(name)));
-      const oldGithubPins = ledger?.resident?.some((name) => isGithub(prior.get(name))) ?? false;
-      const changed = oldGithubPins || githubNames.some((name) => !sameGithubApproval(
-        ledger === undefined ? prior.get(name) : ledger.loads[name]?.registration, registry.lookup(name),
-      ));
-      if (changed || (catalogChanged && (githubNames.length > 0 || ledger?.resident?.some((name) => isGithub(prior.get(name)))))) {
-        conversations.push({ id: conversation.id, remove: githubNames.filter((name) => {
-          const record = registry.lookup(name);
-          return !isGithub(record) || !record?.githubApproval || record.state !== "available";
-        }) });
-      }
-    }
-    cursor = page.next;
-  } while (cursor !== undefined);
-  return { changed: catalogChanged || conversations.length > 0, conversations };
-}
 
 export type ToolLedgerOptions = {
   /** Hold the old catalog until the host has checked paused recovery and settled idle boundaries. */
@@ -265,23 +223,9 @@ export async function withToolLedger(storage: Storage, registry: ToolRegistry, c
       const agent = await find(storage, { kind: "pi.agent", scope: { kind: "conversation", conversationId } }, context);
       const state = agentWrite !== undefined && (agentWrite.type === "document.change" || agentWrite.type === "document.create")
         && agentWrite.content.kind === "base" ? agentWrite.content.value as AgentState : (agent?.value ?? {}) as AgentState;
-      const refresh = loadedNames(state).filter((name) => {
-        const registration = registry.lookup(name);
-        return isGithub(registration) && registration?.githubApproval && registration.state === "available"
-          && !sameGithubApproval(ledger.loads[name]?.registration, registration);
-      });
-      const nextNames = new Set(loadedNames(state));
-      const removedGithub = loadedNames((agent?.value ?? {}) as AgentState)
-        .some((name) => !nextNames.has(name) && isGithub(ledger.loads[name]?.registration));
-      if (JSON.stringify(ledger.resident ?? []) === JSON.stringify(resident) && refresh.length === 0 && !removedGithub) continue;
+      if (JSON.stringify(ledger.resident ?? []) === JSON.stringify(resident)) continue;
       ledger.resident = resident;
       ledger.epoch++;
-      for (const name of refresh) {
-        const load = ledger.loads[name];
-        // A declaration refresh is a new epoch, never a new load or a rewrite of history.
-        if (load === undefined) throw new Error(`Missing tool load metadata: ${name}`);
-        ledger.loads[name] = { ...load, epoch: ledger.epoch, registration: registry.lookup(name)! };
-      }
       changes.set(conversationId, { ledger, existing });
     }
     const augmented = batches.map((batch) => [...batch]);
@@ -314,13 +258,6 @@ export async function withToolLedger(storage: Storage, registry: ToolRegistry, c
   try {
     // Migrate every existing conversation before Session opens; no task is started by migration.
     const initial: StorageWrite[] = [];
-    const priorCatalog = new Map((await readToolCatalog(storage, context)).map((record) => [record.name, record]));
-    const migrationRegistry = { lookup(name: string) {
-      const current = registry.lookup(name);
-      const prior = priorCatalog.get(name);
-      // Never stamp a legacy loaded GitHub declaration with the newly observed approval.
-      return isGithub(current) || isGithub(prior) ? prior : current;
-    } };
     let cursor: Cursor | undefined;
     do {
       const page = await storage.scanConversations({}, 100, cursor, context);
@@ -328,7 +265,7 @@ export async function withToolLedger(storage: Storage, registry: ToolRegistry, c
         const existing = await find(storage, ledgerAddress(conversation.id), context);
         if (existing !== undefined) { value<Ledger>(existing); continue; }
         const agent = await find(storage, { kind: "pi.agent", scope: { kind: "conversation", conversationId: conversation.id } }, context);
-        if (agent !== undefined) initial.push(await ledgerWrite(storage, conversation.id, baseline(agent.value as AgentState, migrationRegistry), undefined, context));
+        if (agent !== undefined) initial.push(await ledgerWrite(storage, conversation.id, baseline(agent.value as AgentState, registry), undefined, context));
       }
       cursor = page.next;
       // Keep migration writes bounded on a host with a long conversation history.

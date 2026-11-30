@@ -19,15 +19,15 @@ export type SubagentSnapshot = {
 };
 
 async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const { baseUrl, token } = getApiConfig();
+  const { baseUrl } = getApiConfig();
   const url = `${baseUrl.replace(/\/+$/, "")}${path}`;
   let response: Response;
   try {
     response = await fetch(url, {
       ...init,
       headers: {
+        "X-Aster-Client": "web",
         ...(init.body ? { "Content-Type": "application/json" } : {}),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(init.headers ?? {}),
       },
     });

@@ -28,6 +28,7 @@ const restoredVolume = `${project}-restored-app`;
 let rehearsalBuilt = false;
 let rehearsalVolumeCreated = false;
 let failureCode = "CHECK_FAILED";
+let lastFailureOutput = "";
 const composeArgs = ["compose", "--project-name", project, "--project-directory", root,
   "--env-file", file("empty.env"), "-f", join(root, "docker-compose.yml"),
   "-f", join(root, "docker-compose.build.yml"), "-f", file("override.yml")];
@@ -54,6 +55,7 @@ function command(program, args, { input, allowFailure = false, timeout = 120_000
       else {
         failureCode = output.includes("env file") ? "COMPOSE_ENV_FILE"
           : output.includes("yaml") ? "COMPOSE_YAML" : `COMMAND_EXIT_${code ?? "SIGNAL"}`;
+        lastFailureOutput = output;
         reject(new Error(`command failed during ${step}`));
       }
     });
@@ -101,7 +103,7 @@ volumes:
   await check("compose-single-service-and-production-boundaries", async () => {
     const result = await compose("config", "--format", "json");
     const config = JSON.parse(result.output);
-    assert.deepEqual(Object.keys(config.services), ["personal-agent"]);
+    assert.deepEqual(Object.keys(config.services).sort(), ["easytier", "personal-agent"]);
     const app = config.services["personal-agent"];
     assert.equal(app.image, images.app);
     assert.ok(app.build, "the build overlay must contribute the build definition");
@@ -111,14 +113,32 @@ volumes:
     assert.deepEqual(app.cap_drop, ["ALL"]);
     assert.ok(app.security_opt?.includes("no-new-privileges:true"));
     assert.ok(!app.ports?.length, "the app must not publish ports");
-    assert.ok(!app.network_mode, "the app uses direct networking");
+    // Spec 02: the app joins the easytier sidecar's namespace; its in-namespace bind exposes
+    // nothing on the host because no publish belongs to it.
+    assert.equal(app.network_mode, "service:easytier");
+    const et = config.services.easytier;
+    assert.equal(et.restart, "unless-stopped");
+    assert.ok(et.cap_add?.includes("NET_ADMIN"), "easytier needs NET_ADMIN for its in-container tun");
+    // Port invariant, spec 02 shape: every publish must be loopback-only EXCEPT the easytier
+    // encrypted-transport listener (tcp+udp 11010 or ASTER_NET_LISTEN_PORT override), which is the
+    // network's public onboarding port by design. The Aster API itself never gets a public publish.
+    for (const mapping of et.ports ?? []) {
+      const hostIp = mapping.host_ip ?? "";
+      const isLoopback = hostIp.startsWith("127.") || hostIp === "::1" || hostIp === "localhost";
+      const isEasytierListener = !isLoopback && Number(mapping.target) === 11010;
+      assert.ok(isLoopback || isEasytierListener,
+        `easytier publish ${JSON.stringify(mapping)} must be loopback or the 11010 network listener`);
+    }
     assert.equal(app.environment.DATA_DIR, "/data");
     // The synthetic env file is the one being read: its values are inlined by rendering.
     assert.equal(app.environment.EXA_API_KEY, credentials.exaKey);
     assert.equal(app.environment.MODEL_PROVIDER, "deepseek");
     assert.equal(app.environment.DEEPSEEK_API_KEY, undefined);
-    assert.deepEqual(Object.keys(config.volumes), ["personal-agent-data"]);
+    assert.deepEqual(Object.keys(config.volumes).sort(), ["personal-agent-data", "personal-agent-easytier"]);
     assert.equal(config.volumes["personal-agent-data"].name, `${project}-app`);
+    // The sidecar must never mount the data volume — a mounted volume is in-use for backups.
+    const etMountSources = (config.services.easytier.volumes ?? []).map((mount) => mount.source ?? "");
+    assert.ok(!etMountSources.includes("personal-agent-data"), "easytier must not mount the data volume");
     const mounts = (app.volumes ?? []).filter((volume) => volume.target === "/data");
     assert.equal(mounts.length, 1);
     assert.equal(mounts[0].source, "personal-agent-data");
@@ -130,7 +150,7 @@ volumes:
     });
     created = true;
     await check("missing-provider-key-fails-without-echoing-credentials", async () => {
-      const result = await command("docker", [...composeArgs, "run", "--rm", "--no-deps", "personal-agent"],
+      const result = await command("docker", [...composeArgs, "run", "--rm", "personal-agent"],
         { allowFailure: true, timeout: 60_000 });
       assert.equal(result.code, 1);
       assert.ok(result.output.includes("DEEPSEEK_API_KEY"), "the failure must name the missing variable");
@@ -142,7 +162,7 @@ volumes:
         "--mount", `type=volume,source=${project}-app,target=/data`,
         "--entrypoint", "flock", images.app, "/data/app.lock", "sleep", "60");
       try {
-        const result = await command("docker", [...composeArgs, "run", "--rm", "--no-deps", "personal-agent"],
+        const result = await command("docker", [...composeArgs, "run", "--rm", "personal-agent"],
           { allowFailure: true, timeout: 30_000 });
         assert.equal(result.code, 1, "same-volume second entrypoint must fail flock");
         assertClean(result.output);
@@ -189,6 +209,43 @@ volumes:
       assertClean(result.output);
       assert.ok(result.output.includes("deployment-backup-rehearsal-ok"));
     });
+    await check("pairing-bootstrap-writes-sidecar-config", async () => {
+      // The acceptance above never boots the app past config validation, so the pairing write
+      // path (and the /net-config volume ownership it depends on) needs its own smoke: boot with
+      // a dummy key, expect the banner, and verify the sidecar config lands in the config volume.
+      const netVolume = `${project}-pairing-net`;
+      await docker("volume", "create", netVolume);
+      const dataVolume = `${project}-pairing-data`;
+      await docker("volume", "create", dataVolume);
+      const boot = `${project}-pairing-boot`;
+      try {
+        await docker("run", "--detach", "--name", boot, "--pull", "never", "--network", "none",
+          "--env", "DEEPSEEK_API_KEY=pairing-smoke-dummy", "--env", "MODEL_PROVIDER=deepseek",
+          "--env", "MODEL_ID=deepseek-flash", "--env", "ASTER_NET_CONFIG_DIR=/net-config",
+          "--env", "ASTER_NET_PEER_URL=tcp://192.0.2.1:11010",
+          "--mount", `type=volume,source=${dataVolume},target=/data`,
+          "--mount", `type=volume,source=${netVolume},target=/net-config`,
+          "--entrypoint", "node", images.app, "dist/src/main.js");
+        // The banner appears once pairing.json and server.toml are written; give the boot a
+        // few seconds, then inspect before tearing down.
+        let banner = "";
+        for (let attempt = 0; attempt < 15; attempt++) {
+          const logs = await command("docker", ["logs", boot], { allowFailure: true });
+          if (logs.output.includes("Aster pairing")) { banner = logs.output; break; }
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+        assert.ok(banner.includes("Aster pairing"), "the pairing banner never appeared in the boot logs");
+        assert.ok(banner.includes("aster://pair?"), "the pairing link never appeared in the boot logs");
+        const verify = await command("docker", ["run", "--rm", "--pull", "never", "--network", "none",
+          "--mount", `type=volume,source=${netVolume},target=/inspect,readonly`, "--entrypoint", "sh",
+          images.app, "-c", "cat /inspect/easytier/server.toml"]);
+        assert.ok(verify.output.includes("[network_identity]"), "server.toml must carry the nested identity section");
+        assert.ok(verify.output.includes("network_secret"), "server.toml must carry the network secret");
+      } finally {
+        await command("docker", ["rm", "--force", boot], { allowFailure: true });
+        await command("docker", ["volume", "rm", netVolume, dataVolume], { allowFailure: true });
+      }
+    });
     await check("container-logs-do-not-contain-synthetic-credentials", async () => {
       const logs = await compose("logs", "--no-color");
       assertClean(logs.output);
@@ -201,6 +258,15 @@ volumes:
 } catch (error) {
   const line = error?.stack?.match(/compose-topology\.mjs:(\d+):/u)?.[1];
   console.error(`Topology acceptance FAILED: ${step} (${failureCode}${line ? `; check-line ${line}` : ""})`);
+  if (lastFailureOutput !== "") {
+    let redacted = lastFailureOutput;
+    for (const secret of Object.values(credentials)) {
+      for (const value of [secret, encodeURIComponent(secret), Buffer.from(secret).toString("base64"), Buffer.from(secret).toString("hex")]) {
+        redacted = redacted.split(value).join("<redacted>");
+      }
+    }
+    console.error(`Last command output (tail):\n${redacted.slice(-3000)}`);
+  }
   process.exitCode = 1;
 } finally {
   if (rehearsalVolumeCreated) {

@@ -9,7 +9,6 @@ export type AndroidKeepAliveStatus = {
 type AsterKeepAlivePlugin = {
   start(options: {
     baseUrl: string;
-    token: string;
     muted: boolean;
     notifyEnabled: boolean;
   }): Promise<{ started: boolean }>;
@@ -29,7 +28,6 @@ const AsterKeepAlive = registerPlugin<AsterKeepAlivePlugin>("AsterKeepAlive");
 
 export async function startAndroidKeepAlive(options: {
   baseUrl: string;
-  token: string;
   muted: boolean;
   notifyEnabled: boolean;
 }): Promise<boolean> {
