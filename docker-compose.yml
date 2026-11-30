@@ -75,4 +75,6 @@ volumes:
     # keeps the name existing deployments already use.
     name: ${ASTER_APP_VOLUME:-personal-agent-data}
   personal-agent-easytier:
-    name: ${ASTER_NET_VOLUME:-personal-agent-easytier}
+    # No explicit name on purpose: the content is a regenerable server.toml copy, and the
+    # compose project prefix keeps parallel deployments (test/prod on one host) isolated —
+    # a fixed name would make them overwrite each other's network credentials.

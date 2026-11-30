@@ -98,8 +98,6 @@ try {
 volumes:
   personal-agent-data:
     name: ${project}-app
-  personal-agent-easytier:
-    name: ${project}-easytier
 `;
   await writeFile(file("override.yml"), override, { mode: 0o600 });
   await check("compose-single-service-and-production-boundaries", async () => {

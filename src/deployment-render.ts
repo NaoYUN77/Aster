@@ -92,9 +92,11 @@ export function checkRenderedProject(bytes: Uint8Array, options: RenderCheckOpti
   const volume = config.volumes["personal-agent-data"];
   // Compose derives "<project>_<key>" when a name is not set; only the explicit name is acceptable.
   if (!volume || volume.name !== environment.volumes.app) fail("RENDER_VOLUME_MISMATCH");
-  // The config volume needs an explicit stable name for the same reason; the environment
-  // description does not name it because it holds only the regenerable server.toml copy.
-  if (!config.volumes["personal-agent-easytier"]?.name) fail("RENDER_VOLUME_MISMATCH");
+  // The config volume must NOT carry an explicit fixed name: it holds only the regenerable
+  // server.toml copy, and a fixed name would make parallel deployments on one host overwrite
+  // each other's network credentials. The compose project prefix isolates them instead.
+  if (config.volumes["personal-agent-easytier"]?.name !== undefined
+    && !config.volumes["personal-agent-easytier"]!.name!.startsWith(`${options.projectName}_`)) fail("RENDER_VOLUME_MISMATCH");
   const dataMounts = (app.volumes ?? []).filter((mount) => mount.target === "/data");
   if (dataMounts.length !== 1 || dataMounts[0]!.source !== "personal-agent-data") fail("RENDER_VOLUME_MISMATCH");
   // The sidecar reads its generated server.toml from the dedicated config volume at /shared.
