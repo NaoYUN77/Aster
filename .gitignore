@@ -7,3 +7,6 @@ github-approval.json
 *.log
 __pycache__/
 *.pyc
+
+# Rust build artifacts (aster-easytier, Tauri)
+target/

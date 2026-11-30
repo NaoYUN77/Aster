@@ -1,3 +1,6 @@
+mod daemon;
+mod net;
+
 #[cfg(desktop)]
 use tauri::{
   menu::{Menu, MenuItem},
@@ -17,12 +20,18 @@ fn restore_main_window(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   let builder = tauri::Builder::default()
-    // Token 与服务器地址存放在 Tauri store（settings.json），不写普通明文配置。
+    // 配对链接与本地回环服务器地址存放在 Tauri store（settings.json）。
     .plugin(tauri_plugin_store::Builder::new().build())
     // 授权页交给系统默认浏览器；授权结束后不做任何关闭/跳转操作。
     .plugin(tauri_plugin_opener::init())
-    // Windows 右下角原生 Toast 通知。
+    // 原生 Toast 通知（仅在窗口失焦时由后台 SSE daemon 弹出）。
     .plugin(tauri_plugin_notification::init())
+    .manage(net::NetState::new())
+    .invoke_handler(tauri::generate_handler![
+      net::connect_pair_link,
+      net::easytier_status,
+      net::disconnect_easytier,
+    ])
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(
@@ -63,6 +72,10 @@ pub fn run() {
         }
 
         tray.build(app)?;
+
+        let net_state = app.state::<net::NetState>();
+        net::restore_from_store(app.handle(), net_state.inner());
+        daemon::start_daemon(app.handle());
       }
 
       Ok(())
