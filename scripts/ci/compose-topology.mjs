@@ -145,7 +145,7 @@ volumes:
     });
     created = true;
     await check("missing-provider-key-fails-without-echoing-credentials", async () => {
-      const result = await command("docker", [...composeArgs, "run", "--rm", "--no-deps", "personal-agent"],
+      const result = await command("docker", [...composeArgs, "run", "--rm", "personal-agent"],
         { allowFailure: true, timeout: 60_000 });
       assert.equal(result.code, 1);
       assert.ok(result.output.includes("DEEPSEEK_API_KEY"), "the failure must name the missing variable");
@@ -157,7 +157,7 @@ volumes:
         "--mount", `type=volume,source=${project}-app,target=/data`,
         "--entrypoint", "flock", images.app, "/data/app.lock", "sleep", "60");
       try {
-        const result = await command("docker", [...composeArgs, "run", "--rm", "--no-deps", "personal-agent"],
+        const result = await command("docker", [...composeArgs, "run", "--rm", "personal-agent"],
           { allowFailure: true, timeout: 30_000 });
         assert.equal(result.code, 1, "same-volume second entrypoint must fail flock");
         assertClean(result.output);

@@ -78,12 +78,12 @@ async function startServer(options: {
   const url = await app.listen({ port: 0, host: "127.0.0.1" });
   worker.start();
   // Spec 02: the server no longer has auth routes. Keep the harness shape so the many call
-  // sites below stay valid: login() is a stub, auth() sends no headers.
+  // sites below stay valid: login() is a stub, auth() now carries the required client marker header.
   const login = async (_password = PASSWORD) => ({
     statusCode: 200,
     json: <T>() => ({ token: "spec02-noauth-token-value", ownerId: "owner" }) as T,
   });
-  const auth = (_token: string): Record<string, string> => ({});
+  const auth = (_token: string): Record<string, string> => ({ "x-aster-client": "test" });
   return {
     app,
     url,
@@ -870,23 +870,29 @@ test("SSE snapshot and queue.changed keep the pending queue in sync across enque
 test("spec02: cross-site mutation origins are rejected, same-origin and origin-less pass", async () => {
   const server = await startServer();
   try {
-    const enqueue = (origin?: string) =>
+    const enqueue = (origin: string | undefined, marker: boolean) =>
       server.app.inject({
         method: "POST",
         url: "/api/v1/messages",
         headers: {
           "content-type": "application/json",
+          ...(marker ? { "x-aster-client": "test" } : {}),
           ...(origin === undefined ? {} : { origin }),
         },
         payload: { clientMessageId: `csrf-${Math.random()}`, text: "hi" },
       });
 
-    // 跨站来源（CSRF 形状）一律 403
-    assert.equal((await enqueue("https://evil.example")).statusCode, 403);
-    // 明确 allowlist 的 WebView 来源放行
-    assert.equal((await enqueue("tauri://localhost")).statusCode, 202);
-    // 无 Origin 的非浏览器客户端（curl/原生 daemon）不受影响
-    assert.equal((await enqueue()).statusCode, 202);
+    // 跨站来源（CSRF 形状）一律 403，带不带客户端标记都一样
+    assert.equal((await enqueue("https://evil.example", true)).statusCode, 403);
+    assert.equal((await enqueue("https://evil.example", false)).statusCode, 403);
+    // 明确 allowlist 的 WebView 来源 + 客户端标记放行
+    assert.equal((await enqueue("tauri://localhost", true)).statusCode, 202);
+    // 无 Origin 的非浏览器客户端（curl/原生 daemon）带标记放行
+    assert.equal((await enqueue(undefined, true)).statusCode, 202);
+    // 缺客户端标记的写请求一律 403——这是 DNS rebinding 防护：就算 hostile origin 与 Host 相同
+    // （同源检查放行），浏览器也无法在跨站简单请求里加自定义头。
+    assert.equal((await enqueue(undefined, false)).statusCode, 403);
+    assert.equal((await enqueue("tauri://localhost", false)).statusCode, 403);
     // GET 不受限制（CSRF-safe 方法）
     assert.equal(
       (await server.app.inject({ method: "GET", url: "/api/v1/messages", headers: { origin: "https://evil.example" } })).statusCode,

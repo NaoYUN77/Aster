@@ -169,7 +169,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       callback(null, config.allowedOrigins.includes(origin));
     },
     methods: ["GET", "POST", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Authorization", "Content-Type", "Cache-Control", "Last-Event-ID"],
+    allowedHeaders: ["Authorization", "Content-Type", "Cache-Control", "Last-Event-ID", "X-Aster-Client"],
     maxAge: 600,
   });
   // The route config enables the limiter; the shared error handler turns its 429 into the API's
@@ -199,6 +199,19 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     }
     if (!sameOrigin && !config.allowedOrigins.includes(origin)) {
       return reply.code(403).send(errorBody("FORBIDDEN", "跨站来源被拒绝"));
+    }
+  });
+
+  // Custom-header proof (spec 02 hardening): mutating requests must carry X-Aster-Client. Browsers
+  // cannot attach custom headers to cross-site simple requests, and the CORS preflight only passes
+  // for allowlisted origins — so even a DNS-rebinding origin whose Host matches (slipping the
+  // same-origin check above) cannot mutate. Non-browser clients add the header trivially. Reads
+  // stay open: they are CSRF-safe by method.
+  app.addHook("preHandler", async (request, reply) => {
+    if (request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS") return;
+    const marker = request.headers["x-aster-client"];
+    if (typeof marker !== "string" || marker === "") {
+      return reply.code(403).send(errorBody("FORBIDDEN", "缺少客户端标记"));
     }
   });
 

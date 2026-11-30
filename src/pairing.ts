@@ -5,6 +5,7 @@
  * `docker compose logs` is all a fresh operator needs.
  */
 import { createHash, randomBytes } from "node:crypto";
+import { networkInterfaces } from "node:os";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 // no type declarations ship with qrcode-terminal; it is a tiny two-function module.
@@ -52,7 +53,13 @@ export function loadOrCreatePairing(dataDir: string, env: NodeJS.ProcessEnv = pr
   const targetPort = Number(env.WEB_PORT ?? "8787") || 8787;
   // The public listener clients dial. Defaults to the documented easytier port on the host's
   // primary address; operators behind NAT or on multi-homed hosts set it explicitly.
-  const peerUrl = env.ASTER_NET_PEER_URL?.trim() || "";
+  let peerUrl = env.ASTER_NET_PEER_URL?.trim() || "";
+  if (peerUrl === "") {
+    // Best-effort default: on a typical VPS the primary interface IS the public address, so the
+    // link works out of the box; NATed/multi-homed hosts override with ASTER_NET_PEER_URL.
+    const candidate = firstPublicIpv4();
+    if (candidate !== null) peerUrl = `tcp://${candidate}:11010`;
+  }
   const params = new URLSearchParams({ net: networkName, secret: networkSecret, target: `${targetVirtualIp}:${targetPort}` });
   if (peerUrl !== "") params.set("peer", peerUrl);
   const link = `aster://pair?${params.toString()}`;
@@ -94,6 +101,21 @@ export function printPairingBanner(info: PairingInfo, log: (line: string) => voi
     log("│ hint: set ASTER_NET_PEER_URL=tcp://<this-host-public-ip>:11010 so the link carries the relay address");
   }
   log("└──────────────────────────────────────────────");
+}
+
+function firstPublicIpv4(): string | null {
+  const candidates: string[] = [];
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      if (entry.family !== "IPv4" || entry.internal) continue;
+      const [a, b] = entry.address.split(".").map(Number);
+      const privateish =
+        a === 10 || (a === 172 && b! >= 16 && b! <= 31) || (a === 192 && b === 168) ||
+        (a === 169 && b === 254) || (a === 100 && b! >= 64 && b! <= 127);
+      if (!privateish) candidates.push(entry.address);
+    }
+  }
+  return candidates.length === 1 ? candidates[0]! : null;
 }
 
 /** Stable fingerprint for tests and logs — never exposes the secret itself. */

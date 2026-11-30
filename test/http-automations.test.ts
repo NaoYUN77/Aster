@@ -94,7 +94,7 @@ async function startAutomationServer(options: {
     log: () => {},
   });
 
-  const headers = {} as Record<string, string>;
+  const headers = { "x-aster-client": "test" } as Record<string, string>;
 
   return {
     app,

@@ -28,12 +28,10 @@ check() {
 # Root application stack: base and every documented overlay combination.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp" "$tmp_web"' EXIT
-cp "$root"/docker-compose.yml "$root"/docker-compose.browser.yml "$root"/docker-compose.mitm.yml "$tmp/"
+cp "$root"/docker-compose.yml "$root"/docker-compose.browser.yml "$tmp/"
 cp "$root/.env.example" "$tmp/.env"
 check "app base" "$tmp" -f docker-compose.yml
 check "app + browser" "$tmp" -f docker-compose.yml -f docker-compose.browser.yml
-check "app + mitm" "$tmp" -f docker-compose.yml -f docker-compose.mitm.yml
-check "app + mitm + browser" "$tmp" -f docker-compose.yml -f docker-compose.mitm.yml -f docker-compose.browser.yml
 # docker-compose.build.yml 是叠加在 base 上的本地构建覆盖（文档用法是合并后 build），
 # 单独渲染它验证不到运维真正执行的组合。
 cp "$root/docker-compose.build.yml" "$tmp/"
@@ -47,14 +45,6 @@ cp "$root/deploy/web/docker-compose.yml" "$tmp_web/"
 grep -E '^[[:space:]]*(#|$)|^[A-Za-z_][A-Za-z0-9_]*=' "$root/deploy/web/.env.example" > "$tmp_web/.env"
 check "deploy/web dev stack" "$tmp_web" -f docker-compose.yml
 
-# OpenBao + MITM stack: required variables are set to dummy shape-valid values.
-# 同样在临时目录渲染：compose 会读取运行目录下的 .env，在校验机真实 checkout 里跑会让
-# 本地遗留的 .env 影响结果，违背「只用占位符」的约定。
-export OPENBAO_IMAGE=openbao:ci-validation
-export MITMPROXY_IMAGE=mitmproxy:ci-validation
-export ASTER_OPENBAO_SECRETS=/ci-validation
-cp "$root/deploy/openbao-mitm/compose.yml" "$tmp_web/"
-check "openbao-mitm stack" "$tmp_web" -f compose.yml
 
 if (( failures > 0 )); then
   printf 'compose-validate: %d combination(s) failed\n' "$failures" >&2

@@ -380,7 +380,7 @@ test("HTTP /api/v1/usage and /api/v1/usage/budget enforce auth, validate inputs,
   });
 
   try {
-    const headers = {} as Record<string, string>;
+    const headers = { "x-aster-client": "test" } as Record<string, string>;
 
     const badRange = await app.inject({ method: "GET", url: "/api/v1/usage?range=90d", headers });
     assert.equal(badRange.statusCode, 400);

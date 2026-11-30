@@ -17,6 +17,7 @@ services:
     env_file:
       - .env
     environment:
+      ASTER_ALLOW_UNSAFE_BIND: "1"
       DATA_DIR: /data
       WEB_PORT: "8787"
       WEB_HOST: 0.0.0.0

@@ -48,6 +48,13 @@ export function createApiClient(options: ApiConfig): ApiClient {
   return createClient<paths>({
     // 契约路径自带 /api/v1 前缀。
     baseUrl,
+    // 服务端要求写请求携带自定义头作为非浏览器简单请求的证明（CSRF/DNS-rebinding 防护）；
+    // 读请求不受影响。EventSource 不走这里，但事件流本来就是 GET。
+    fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      if (!headers.has("X-Aster-Client")) headers.set("X-Aster-Client", "web");
+      return fetch(input, { ...init, headers });
+    },
   });
 }
 

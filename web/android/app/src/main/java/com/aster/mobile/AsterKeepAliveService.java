@@ -119,7 +119,8 @@ public class AsterKeepAliveService extends Service {
 
         String nextUrl = intent.getStringExtra(EXTRA_BASE_URL);
         String nextToken = intent.getStringExtra(EXTRA_TOKEN);
-        if (nextUrl == null || nextUrl.trim().isEmpty() || nextToken == null || nextToken.trim().isEmpty()) {
+        if (nextToken == null) nextToken = "";
+        if (nextUrl == null || nextUrl.trim().isEmpty()) {
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -276,7 +277,7 @@ public class AsterKeepAliveService extends Service {
                 conn = (HttpURLConnection) url.openConnection();
                 currentConnection = conn;
                 conn.setRequestMethod("GET");
-                conn.setRequestProperty("Authorization", "Bearer " + this.token);
+                if (!this.token.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + this.token);
                 conn.setRequestProperty("Accept", "text/event-stream");
                 conn.setRequestProperty("Cache-Control", "no-cache");
                 conn.setConnectTimeout(15_000);
