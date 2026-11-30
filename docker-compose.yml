@@ -40,9 +40,6 @@ services:
     # EasyTier network and this compose file's explicit loopback publish. ASTER_ALLOW_UNSAFE_BIND
     # is set for exactly this namespace-scoped bind, not for any host interface.
     network_mode: "service:easytier"
-    # In MITM mode, secret variables in .env use __vault_<NAME>__ placeholders (for example
-    # DEEPSEEK_API_KEY=__vault_DEEPSEEK_API_KEY__, DEEPSEEK_WEB_API_KEY=__vault_DEEPSEEK_WEB_API_KEY__,
-    # EXA_API_KEY=__vault_EXA_API_KEY__); non-secret settings (MODEL_PROVIDER, MODEL_ID, DATA_DIR,
     # MEMORY_*, WEB_*) keep their normal values.
     env_file:
       - .env
