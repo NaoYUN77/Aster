@@ -39,7 +39,7 @@ export type ApprovalRequestView = {
 };
 
 async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const { baseUrl, token } = getApiConfig();
+  const { baseUrl } = getApiConfig();
   const url = `${baseUrl.replace(/\/+$/, "")}${path}`;
   let response: Response;
   try {
@@ -47,7 +47,6 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
       ...init,
       headers: {
         ...(init.body ? { "Content-Type": "application/json" } : {}),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(init.headers ?? {}),
       },
     });
