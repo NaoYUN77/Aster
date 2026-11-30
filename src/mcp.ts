@@ -243,7 +243,6 @@ export async function listToolsBounded(
   timeoutMs: number,
   signal?: AbortSignal,
   log: (line: string) => void = () => {},
-  strict = false,
 ): Promise<McpToolInfo[]> {
   const tools: McpToolInfo[] = [];
   // The deadline covers the whole listing: per-page timeouts alone would let 10 slow pages take 10 minutes.
@@ -262,17 +261,15 @@ export async function listToolsBounded(
         if (discovery.signal.aborted && !signal?.aborted) throw discovery.signal.reason;
         throw error;
       });
-      const parsed = parseToolList(result, strict);
+      const parsed = parseToolList(result);
       tools.push(...parsed.tools);
       if (tools.length >= MAX_TOOLS_PER_SERVER) {
-        if (strict) throw coded("GitHub discovery count limit", "GITHUB_DISCOVERY_INCOMPLETE");
         log(`MCP tool list truncated at ${MAX_TOOLS_PER_SERVER} tools`);
         return tools.slice(0, MAX_TOOLS_PER_SERVER);
       }
       cursor = parsed.nextCursor;
       if (cursor === undefined) return tools;
     }
-    if (strict) throw coded("GitHub discovery page limit", "GITHUB_DISCOVERY_INCOMPLETE");
     log(`MCP tool list truncated at ${MAX_TOOL_PAGES} pages (${tools.length} tools)`);
     return tools;
   } finally {
@@ -280,10 +277,9 @@ export async function listToolsBounded(
   }
 }
 
-function parseToolList(value: unknown, strict = false): { tools: McpToolInfo[]; nextCursor?: string } {
+function parseToolList(value: unknown): { tools: McpToolInfo[]; nextCursor?: string } {
   if (!isRecord(value) || !Array.isArray(value.tools)) throw new McpError(-32600, "Invalid MCP tools/list result");
-  if (strict && value.tools.some((tool) => !isMcpTool(tool))) throw coded("Invalid GitHub tool declaration", "GITHUB_DISCOVERY_INCOMPLETE");
-  const tools = value.tools.filter(isMcpTool).map((tool) => strict ? { ...tool } : ({
+  const tools = value.tools.filter(isMcpTool).map((tool) => ({
     name: tool.name,
     ...(typeof tool.description === "string" ? { description: tool.description } : {}),
     inputSchema: tool.inputSchema,
@@ -620,7 +616,6 @@ async function connectWithTimeout(
 
 /** Safe code for logs; never includes a message, URL, header, or server stderr. */
 export function mcpErrorCode(error: unknown): string {
-  if (isRecord(error) && typeof error.code === "string" && /^GITHUB_[A-Z_]+$/.test(error.code)) return error.code;
   if (error instanceof McpOAuthAuthorizationRequiredError) return "MCP_AUTH_REQUIRED";
   if (error instanceof McpTimeoutError) return "MCP_TIMEOUT";
   if (error instanceof McpConnectionClosedError) return "MCP_CLOSED";
