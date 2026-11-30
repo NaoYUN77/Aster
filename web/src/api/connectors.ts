@@ -148,6 +148,7 @@ async function connectorRequest<T>(
       ...init,
       headers: {
         Accept: "application/json",
+        "X-Aster-Client": "web",
         ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
         ...init.headers,
       },

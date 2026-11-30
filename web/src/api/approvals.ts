@@ -46,6 +46,7 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
     response = await fetch(url, {
       ...init,
       headers: {
+        "X-Aster-Client": "web",
         ...(init.body ? { "Content-Type": "application/json" } : {}),
         ...(init.headers ?? {}),
       },
