@@ -82,8 +82,11 @@ export function renderEasytierServerConfig(info: PairingInfo): string {
   ].join("\n") + "\n";
 }
 
-export function writeEasytierServerConfig(dataDir: string, info: PairingInfo): string {
-  const dir = join(dataDir, "easytier");
+/** Write the sidecar config into the shared config root (the dedicated easytier volume mount
+ *  in compose, or the data dir in local development). The file is a regenerable copy — the
+ *  durable source of truth is pairing.json in the data volume. */
+export function writeEasytierServerConfig(configRoot: string, info: PairingInfo): string {
+  const dir = join(configRoot, "easytier");
   mkdirSync(dir, { recursive: true });
   const path = join(dir, "server.toml");
   writeFileSync(path, renderEasytierServerConfig(info), { mode: 0o600 });

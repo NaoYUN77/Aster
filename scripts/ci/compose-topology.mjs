@@ -98,6 +98,8 @@ try {
 volumes:
   personal-agent-data:
     name: ${project}-app
+  personal-agent-easytier:
+    name: ${project}-easytier
 `;
   await writeFile(file("override.yml"), override, { mode: 0o600 });
   await check("compose-single-service-and-production-boundaries", async () => {
@@ -134,8 +136,11 @@ volumes:
     assert.equal(app.environment.EXA_API_KEY, credentials.exaKey);
     assert.equal(app.environment.MODEL_PROVIDER, "deepseek");
     assert.equal(app.environment.DEEPSEEK_API_KEY, undefined);
-    assert.deepEqual(Object.keys(config.volumes), ["personal-agent-data"]);
+    assert.deepEqual(Object.keys(config.volumes).sort(), ["personal-agent-data", "personal-agent-easytier"]);
     assert.equal(config.volumes["personal-agent-data"].name, `${project}-app`);
+    // The sidecar must never mount the data volume — a mounted volume is in-use for backups.
+    const etMountSources = (config.services.easytier.volumes ?? []).map((mount) => mount.source ?? "");
+    assert.ok(!etMountSources.includes("personal-agent-data"), "easytier must not mount the data volume");
     const mounts = (app.volumes ?? []).filter((volume) => volume.target === "/data");
     assert.equal(mounts.length, 1);
     assert.equal(mounts[0].source, "personal-agent-data");

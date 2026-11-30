@@ -88,16 +88,24 @@ export function checkRenderedProject(bytes: Uint8Array, options: RenderCheckOpti
   if (!app || serviceKeys !== "easytier,personal-agent") fail("RENDER_SERVICE_MISSING");
 
   // An extra volume is a deployment resource the description does not name, so it is rejected.
-  if (Object.keys(config.volumes).join() !== "personal-agent-data") fail("RENDER_VOLUME_MISMATCH");
+  if (Object.keys(config.volumes).join() !== "personal-agent-data,personal-agent-easytier") fail("RENDER_VOLUME_MISMATCH");
   const volume = config.volumes["personal-agent-data"];
   // Compose derives "<project>_<key>" when a name is not set; only the explicit name is acceptable.
   if (!volume || volume.name !== environment.volumes.app) fail("RENDER_VOLUME_MISMATCH");
+  // The config volume needs an explicit stable name for the same reason; the environment
+  // description does not name it because it holds only the regenerable server.toml copy.
+  if (!config.volumes["personal-agent-easytier"]?.name) fail("RENDER_VOLUME_MISMATCH");
   const dataMounts = (app.volumes ?? []).filter((mount) => mount.target === "/data");
   if (dataMounts.length !== 1 || dataMounts[0]!.source !== "personal-agent-data") fail("RENDER_VOLUME_MISMATCH");
-  // The sidecar reads its generated server.toml from the same volume at /shared.
+  // The sidecar reads its generated server.toml from the dedicated config volume at /shared.
+  // It must never mount the data volume: a mounted volume is in-use and every backup would be
+  // refused, and the sidecar has no business seeing owner data.
   const sidecar = config.services.easytier;
   const sharedMounts = (sidecar?.volumes ?? []).filter((mount) => mount.target === "/shared");
-  if (sharedMounts.length !== 1 || sharedMounts[0]!.source !== "personal-agent-data") fail("RENDER_VOLUME_MISMATCH");
+  if (sharedMounts.length !== 1 || sharedMounts[0]!.source !== "personal-agent-easytier") fail("RENDER_VOLUME_MISMATCH");
+  if ((sidecar?.volumes ?? []).some((mount) => mount.source === "personal-agent-data")) fail("RENDER_VOLUME_MISMATCH");
+  const netConfigMounts = (app.volumes ?? []).filter((mount) => mount.target === "/net-config");
+  if (netConfigMounts.length !== 1 || netConfigMounts[0]!.source !== "personal-agent-easytier") fail("RENDER_VOLUME_MISMATCH");
 
   // Compose adds only its implicit default network; a named network means the file set drifted
   // from the single-service base stack.

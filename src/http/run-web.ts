@@ -49,7 +49,11 @@ export async function runWebMode(
   // server.toml into the shared volume, and print the pairing link + QR once per boot.
   const pairing = loadOrCreatePairing(config.dataDir);
   if (pairing !== null) {
-    writeEasytierServerConfig(config.dataDir, pairing);
+    // In the compose deployment the sidecar reads its config from the dedicated easytier
+    // volume (never the data volume — a mounted volume counts as in-use and would block
+    // backups, and the sidecar must not see owner data). Local development has no sidecar,
+    // so the data dir fallback keeps the layout unchanged there.
+    writeEasytierServerConfig(process.env.ASTER_NET_CONFIG_DIR ?? config.dataDir, pairing);
     printPairingBanner(pairing, (line) => console.info(line));
   }
 
