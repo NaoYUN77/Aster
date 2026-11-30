@@ -97,6 +97,9 @@ export function checkRenderedProject(bytes: Uint8Array, options: RenderCheckOpti
   // each other's network credentials. The compose project prefix isolates them instead.
   if (config.volumes["personal-agent-easytier"]?.name !== undefined
     && !config.volumes["personal-agent-easytier"]!.name!.startsWith(`${options.projectName}_`)) fail("RENDER_VOLUME_MISMATCH");
+  // Anti-aliasing: if ASTER_APP_VOLUME is ever set to the config volume's derived name, both
+  // services mount one physical volume and every backup is refused as in-use again.
+  if (volume!.name === config.volumes["personal-agent-easytier"]?.name) fail("RENDER_VOLUME_MISMATCH");
   const dataMounts = (app.volumes ?? []).filter((mount) => mount.target === "/data");
   if (dataMounts.length !== 1 || dataMounts[0]!.source !== "personal-agent-data") fail("RENDER_VOLUME_MISMATCH");
   // The sidecar reads its generated server.toml from the dedicated config volume at /shared.
