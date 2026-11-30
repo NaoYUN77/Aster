@@ -1,11 +1,5 @@
-# Base single-service deployment. To route outbound HTTPS through the OpenBao + MITM proxy
-# (http://aster-mitm:14322 on aster_mitm_clients, authenticated with the proxy token file) with
-# __vault_<NAME>__ placeholders in .env, layer docker-compose.mitm.yml:
-#   docker compose -f docker-compose.yml -f docker-compose.mitm.yml --env-file .env up -d
-# Rollback: drop `-f docker-compose.mitm.yml` and restore plaintext values in .env.
-# To give the agent a browser, layer docker-compose.browser.yml as well: it mounts the
-# agent-browser CLI into this container and points it at a browser running on another host
-# The two layers are independent.
+# EasyTier two-service deployment (spec 02): the easytier sidecar owns the network namespace
+# and is the network relay; the app joins it. Layer docker-compose.browser.yml to give the agent a browser.
 services:
   # EasyTier sidecar (spec 02): owns the network namespace, runs the server node WITH tun inside
   # the container — the no-TUN rule only constrains clients, and a container tun does not fight
