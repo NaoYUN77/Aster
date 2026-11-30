@@ -81,10 +81,11 @@ export function checkRenderedProject(bytes: Uint8Array, options: RenderCheckOpti
   const environment = options.environment;
   if (config.name !== options.projectName || config.name !== environment.composeProject) fail("RENDER_PROJECT_MISMATCH");
 
-  // The topology is exactly one service; anything else is a different stack than the description
-  // sanctions (the service key set is compared, not just the app's presence).
+  // Spec 02 topology: exactly the easytier sidecar plus the app; anything else is a different
+  // stack than the description sanctions (the service key set is compared, not just presence).
   const app = config.services["personal-agent"];
-  if (!app || Object.keys(config.services).join() !== "personal-agent") fail("RENDER_SERVICE_MISSING");
+  const serviceKeys = Object.keys(config.services).sort().join();
+  if (!app || serviceKeys !== "easytier,personal-agent") fail("RENDER_SERVICE_MISSING");
 
   // An extra volume is a deployment resource the description does not name, so it is rejected.
   if (Object.keys(config.volumes).join() !== "personal-agent-data") fail("RENDER_VOLUME_MISMATCH");
@@ -93,6 +94,10 @@ export function checkRenderedProject(bytes: Uint8Array, options: RenderCheckOpti
   if (!volume || volume.name !== environment.volumes.app) fail("RENDER_VOLUME_MISMATCH");
   const dataMounts = (app.volumes ?? []).filter((mount) => mount.target === "/data");
   if (dataMounts.length !== 1 || dataMounts[0]!.source !== "personal-agent-data") fail("RENDER_VOLUME_MISMATCH");
+  // The sidecar reads its generated server.toml from the same volume at /shared.
+  const sidecar = config.services.easytier;
+  const sharedMounts = (sidecar?.volumes ?? []).filter((mount) => mount.target === "/shared");
+  if (sharedMounts.length !== 1 || sharedMounts[0]!.source !== "personal-agent-data") fail("RENDER_VOLUME_MISMATCH");
 
   // Compose adds only its implicit default network; a named network means the file set drifted
   // from the single-service base stack.
@@ -102,21 +107,23 @@ export function checkRenderedProject(bytes: Uint8Array, options: RenderCheckOpti
   }
 
   // The app must never be reachable from the LAN/公网 directly (spec 02): publishing is only
-  // sanctioned when every mapping binds a loopback host ip, which is exactly how the EasyTier sidecar
-  // on the host reaches the container. Any non-loopback or wildcard binding is unsanctioned.
-  for (const service of Object.values(config.services)) {
+  // sanctioned when every mapping binds a loopback host ip — EXCEPT the easytier encrypted-transport
+  // listener (target 11010 tcp/udp), which is the network's public onboarding port by design and
+  // carries no Aster API traffic. Any other non-loopback or wildcard binding is unsanctioned.
+  for (const [serviceKey, service] of Object.entries(config.services)) {
     for (const port of service.ports ?? []) {
       const hostIp = port.host_ip ?? "";
       const loopback = hostIp.startsWith("127.") || hostIp === "::1" || hostIp === "localhost";
-      if (!loopback) fail("RENDER_PUBLISHED_PORT");
+      const easytierListener = serviceKey === "easytier" && Number(port.target) === 11010;
+      if (!loopback && !easytierListener) fail("RENDER_PUBLISHED_PORT");
     }
   }
 
   // Boundaries the base Compose file pins and a per-environment override must not weaken.
   if (!app.cap_drop?.includes("ALL")) fail("RENDER_BOUNDARY_MISMATCH");
   if (!app.security_opt?.includes("no-new-privileges:true")) fail("RENDER_BOUNDARY_MISMATCH");
-  // A shared network namespace is not part of this topology; the app networks directly.
-  if (app.network_mode !== undefined) fail("RENDER_BOUNDARY_MISMATCH");
+  // The app joins the sidecar's namespace; its in-namespace bind exposes nothing on the host.
+  if (app.network_mode !== "service:easytier") fail("RENDER_BOUNDARY_MISMATCH");
 
   return {
     status: "render-matches-environment",
