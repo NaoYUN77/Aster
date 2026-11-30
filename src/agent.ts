@@ -51,7 +51,7 @@ import { createSubagentExtension, SubagentManager } from "./subagents/index.js";
 import type { UsageLedger } from "./usage/index.js";
 import { beginRequest, type TraceOutcome } from "./trace.js";
 import { createWebExtension } from "./web-tools.js";
-import { inspectGithubToolRecovery, readResidentTools, withToolLedger } from "./tool-ledger.js";
+import { readResidentTools, withToolLedger } from "./tool-ledger.js";
 import { installMcpTools, orderedMcpExtensions } from "./tool-pins.js";
 
 const context = BACKGROUND_CONTEXT;
@@ -629,7 +629,6 @@ export async function openAgent(
 
   let durableStorage: Storage;
   let syncCatalog = false;
-  let githubRecovery: Awaited<ReturnType<typeof inspectGithubToolRecovery>>;
   try {
     if (options.enableSubagents === true) {
       subagents = new SubagentManager({
@@ -651,13 +650,6 @@ export async function openAgent(
       }));
     }
     const rawStorage = storage ?? await openNodeSqliteStorage(join(config.dataDir, "agent.sqlite"));
-    try {
-      // Capture old declarations before ledger migration or startup observation can replace evidence.
-      githubRecovery = await inspectGithubToolRecovery(rawStorage, registry, context);
-    } catch (error) {
-      await rawStorage.close(context).catch(() => {});
-      throw error;
-    }
     durableStorage = await withToolLedger(rawStorage, registry, context, { catalogSync: () => syncCatalog });
     harness = await Harness.open(durableStorage, {
       models,
@@ -686,18 +678,6 @@ export async function openAgent(
         console.error(`Loop guard could not stop the run: ${error instanceof Error ? error.message : String(error)}`);
       });
     });
-    const checkGithubRecovery = async () => {
-      if (!githubRecovery.changed) return;
-      const inspection = await harness.inspect(context);
-      const unfinished = inspection.tasks.length > 0 || inspection.submissions.length > 0
-        || (memory !== undefined && await hasUnsubmittedMemoryProjection(durableStorage, root.id, context));
-      if (unfinished) {
-        throw Object.assign(new Error("GitHub approval changed while unfinished work exists; preserve the prior baseline and settle or explicitly stop that work before publishing new declarations."), {
-          code: "GITHUB_APPROVAL_RECOVERY",
-        });
-      }
-    };
-    await checkGithubRecovery();
     if (memory) {
       memory.attach(harness, root);
       memory.startDreaming();
@@ -711,21 +691,15 @@ export async function openAgent(
       console.error("MCP pin configuration deferred until an idle restart (TOOL_PIN_RECOVERY)");
     }
     const pins = installMcpTools(registry, mcpExtensions, mcp.pins, console.error, recovering ? priorPins : undefined);
-    const boundaries = new Map(githubRecovery.conversations.map((conversation) => [conversation.id, conversation.remove]));
-    if (!recovering && JSON.stringify(pins) !== JSON.stringify(priorPins) && !boundaries.has(root.id)) boundaries.set(root.id, []);
-    for (const [id, remove] of boundaries) {
-      const conversation = await harness.conversation(id, context);
-      if (conversation === undefined) throw new Error("Missing GitHub recovery conversation");
-      // Atomic context head and ledger settlement, with scheduling still paused. Never reset live work.
-      await conversation.commit(async (tx) => {
-        if (remove.length > 0) {
-          const agent = await tx.doc(AgentDoc, id);
-          const names = new Set(remove);
-          if (Array.isArray(agent.modelTools)) agent.modelTools = agent.modelTools.filter((name) => !names.has(name));
-          else if (agent.modelTools?.add) agent.modelTools = { ...agent.modelTools, add: agent.modelTools.add.filter((name) => !names.has(name)) };
-        }
-        await tx.appendEntry(id, { kind: ResetEntry.kind, head: "self" });
-      }, context);
+    // Atomic context head and ledger settlement when the resident-pin set changed, with scheduling
+    // still paused. Never reset live work.
+    if (!recovering && JSON.stringify(pins) !== JSON.stringify(priorPins)) {
+      const conversation = await harness.conversation(root.id, context);
+      if (conversation !== undefined) {
+        await conversation.commit(async (tx) => {
+          await tx.appendEntry(root.id, { kind: ResetEntry.kind, head: "self" });
+        }, context);
+      }
     }
     syncCatalog = true;
     await root.configure({
