@@ -101,7 +101,7 @@ volumes:
   await check("compose-single-service-and-production-boundaries", async () => {
     const result = await compose("config", "--format", "json");
     const config = JSON.parse(result.output);
-    assert.deepEqual(Object.keys(config.services), ["personal-agent"]);
+    assert.deepEqual(Object.keys(config.services).sort(), ["easytier", "personal-agent"]);
     const app = config.services["personal-agent"];
     assert.equal(app.image, images.app);
     assert.ok(app.build, "the build overlay must contribute the build definition");
@@ -111,7 +111,22 @@ volumes:
     assert.deepEqual(app.cap_drop, ["ALL"]);
     assert.ok(app.security_opt?.includes("no-new-privileges:true"));
     assert.ok(!app.ports?.length, "the app must not publish ports");
-    assert.ok(!app.network_mode, "the app uses direct networking");
+    // Spec 02: the app joins the easytier sidecar's namespace; its in-namespace bind exposes
+    // nothing on the host because no publish belongs to it.
+    assert.equal(app.network_mode, "service:easytier");
+    const et = config.services.easytier;
+    assert.equal(et.restart, "unless-stopped");
+    assert.ok(et.cap_add?.includes("NET_ADMIN"), "easytier needs NET_ADMIN for its in-container tun");
+    // Port invariant, spec 02 shape: every publish must be loopback-only EXCEPT the easytier
+    // encrypted-transport listener (tcp+udp 11010 or ASTER_NET_LISTEN_PORT override), which is the
+    // network's public onboarding port by design. The Aster API itself never gets a public publish.
+    for (const mapping of et.ports ?? []) {
+      const hostIp = mapping.host_ip ?? "";
+      const isLoopback = hostIp.startsWith("127.") || hostIp === "::1" || hostIp === "localhost";
+      const isEasytierListener = !isLoopback && Number(mapping.target) === 11010;
+      assert.ok(isLoopback || isEasytierListener,
+        `easytier publish ${JSON.stringify(mapping)} must be loopback or the 11010 network listener`);
+    }
     assert.equal(app.environment.DATA_DIR, "/data");
     // The synthetic env file is the one being read: its values are inlined by rendering.
     assert.equal(app.environment.EXA_API_KEY, credentials.exaKey);
