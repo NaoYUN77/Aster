@@ -28,6 +28,7 @@ const restoredVolume = `${project}-restored-app`;
 let rehearsalBuilt = false;
 let rehearsalVolumeCreated = false;
 let failureCode = "CHECK_FAILED";
+let lastFailureOutput = "";
 const composeArgs = ["compose", "--project-name", project, "--project-directory", root,
   "--env-file", file("empty.env"), "-f", join(root, "docker-compose.yml"),
   "-f", join(root, "docker-compose.build.yml"), "-f", file("override.yml")];
@@ -54,6 +55,7 @@ function command(program, args, { input, allowFailure = false, timeout = 120_000
       else {
         failureCode = output.includes("env file") ? "COMPOSE_ENV_FILE"
           : output.includes("yaml") ? "COMPOSE_YAML" : `COMMAND_EXIT_${code ?? "SIGNAL"}`;
+        lastFailureOutput = output;
         reject(new Error(`command failed during ${step}`));
       }
     });
@@ -216,6 +218,15 @@ volumes:
 } catch (error) {
   const line = error?.stack?.match(/compose-topology\.mjs:(\d+):/u)?.[1];
   console.error(`Topology acceptance FAILED: ${step} (${failureCode}${line ? `; check-line ${line}` : ""})`);
+  if (lastFailureOutput !== "") {
+    let redacted = lastFailureOutput;
+    for (const secret of Object.values(credentials)) {
+      for (const value of [secret, encodeURIComponent(secret), Buffer.from(secret).toString("base64"), Buffer.from(secret).toString("hex")]) {
+        redacted = redacted.split(value).join("<redacted>");
+      }
+    }
+    console.error(`Last command output (tail):\n${redacted.slice(-3000)}`);
+  }
   process.exitCode = 1;
 } finally {
   if (rehearsalVolumeCreated) {
