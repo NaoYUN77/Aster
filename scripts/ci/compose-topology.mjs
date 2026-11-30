@@ -211,6 +211,43 @@ volumes:
       assertClean(result.output);
       assert.ok(result.output.includes("deployment-backup-rehearsal-ok"));
     });
+    await check("pairing-bootstrap-writes-sidecar-config", async () => {
+      // The acceptance above never boots the app past config validation, so the pairing write
+      // path (and the /net-config volume ownership it depends on) needs its own smoke: boot with
+      // a dummy key, expect the banner, and verify the sidecar config lands in the config volume.
+      const netVolume = `${project}-pairing-net`;
+      await docker("volume", "create", netVolume);
+      const dataVolume = `${project}-pairing-data`;
+      await docker("volume", "create", dataVolume);
+      const boot = `${project}-pairing-boot`;
+      try {
+        await docker("run", "--detach", "--name", boot, "--pull", "never", "--network", "none",
+          "--env", "DEEPSEEK_API_KEY=pairing-smoke-dummy", "--env", "MODEL_PROVIDER=deepseek",
+          "--env", "MODEL_ID=deepseek-flash", "--env", "ASTER_NET_CONFIG_DIR=/net-config",
+          "--env", "ASTER_NET_PEER_URL=tcp://192.0.2.1:11010",
+          "--mount", `type=volume,source=${dataVolume},target=/data`,
+          "--mount", `type=volume,source=${netVolume},target=/net-config`,
+          "--entrypoint", "node", images.app, "dist/src/main.js");
+        // The banner appears once pairing.json and server.toml are written; give the boot a
+        // few seconds, then inspect before tearing down.
+        let banner = "";
+        for (let attempt = 0; attempt < 15; attempt++) {
+          const logs = await command("docker", ["logs", boot], { allowFailure: true });
+          if (logs.output.includes("Aster pairing")) { banner = logs.output; break; }
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+        assert.ok(banner.includes("Aster pairing"), "the pairing banner never appeared in the boot logs");
+        assert.ok(banner.includes("aster://pair?"), "the pairing link never appeared in the boot logs");
+        const verify = await command("docker", ["run", "--rm", "--pull", "never", "--network", "none",
+          "--mount", `type=volume,source=${netVolume},target=/inspect,readonly`, "--entrypoint", "sh",
+          images.app, "-c", "cat /inspect/easytier/server.toml"]);
+        assert.ok(verify.output.includes("[network_identity]"), "server.toml must carry the nested identity section");
+        assert.ok(verify.output.includes("network_secret"), "server.toml must carry the network secret");
+      } finally {
+        await command("docker", ["rm", "--force", boot], { allowFailure: true });
+        await command("docker", ["volume", "rm", netVolume, dataVolume], { allowFailure: true });
+      }
+    });
     await check("container-logs-do-not-contain-synthetic-credentials", async () => {
       const logs = await compose("logs", "--no-color");
       assertClean(logs.output);
