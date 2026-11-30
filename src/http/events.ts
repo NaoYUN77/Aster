@@ -1,4 +1,5 @@
 import type { ServerResponse } from "node:http";
+import { PERSISTED_SSE_EVENTS, type SseEventStore } from "./event-store.js";
 
 /**
  * SSE fan-out for the single-owner adapter. Every connected client receives the same events; there
@@ -33,10 +34,20 @@ export class EventHub {
   private readonly heartbeat: NodeJS.Timeout;
   private nextId = 1;
   private closed = false;
+  private store: SseEventStore | undefined;
 
   constructor(private readonly log: (line: string) => void = (line) => console.error(line)) {
-    this.heartbeat = setInterval(() => this.sendComment("heartbeat"), HEARTBEAT_MS);
+    this.heartbeat = setInterval(() => this.sendComment(`heartbeat ${Date.now()}`), HEARTBEAT_MS);
     this.heartbeat.unref();
+  }
+
+  /** Attach the durable cursor store (spec 02): notification events persist before fan-out. */
+  attachStore(store: SseEventStore): void {
+    this.store = store;
+  }
+
+  latestEventId(): number {
+    return this.store?.latestId() ?? 0;
   }
 
   get size(): number {
@@ -61,11 +72,54 @@ export class EventHub {
   }
 
   broadcast(event: SseEventName, data: unknown): void {
-    for (const { res } of [...this.clients.values()]) this.sendTo(res, event, data);
+    // Persist first, fan out second: a client that disconnects mid-broadcast can still replay
+    // the event from the durable cursor (spec 02 §3.2).
+    const cursorId = this.store !== undefined && PERSISTED_SSE_EVENTS.has(event)
+      ? this.store.append(event, data)
+      : undefined;
+    for (const { res } of [...this.clients.values()]) this.sendTo(res, event, data, cursorId);
   }
 
-  private sendTo(res: ServerResponse, event: SseEventName, data: unknown): void {
-    this.write(res, `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  private sendTo(res: ServerResponse, event: SseEventName, data: unknown, cursorId?: number, replayed = false): void {
+    const idLine = cursorId === undefined ? "" : `id: ${cursorId}\n`;
+    const payload = replayed && data !== null && typeof data === "object" && !Array.isArray(data)
+      ? { ...(data as Record<string, unknown>), replayed: true }
+      : data;
+    this.write(res, `${idLine}event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+  }
+
+  /** Persisted events after a cursor as plain data (for the /events/poll endpoint). */
+  storeEventsAfter(after: number): { id: number; event: string; data: unknown; createdAt: number; replayed: true }[] {
+    if (this.store === undefined) return [];
+    return this.store.after(after).map((stored) => ({
+      id: stored.id,
+      event: stored.eventType,
+      data: stored.payload,
+      createdAt: stored.createdAt,
+      replayed: true as const,
+    }));
+  }
+
+  /** Replay persisted events after a cursor onto a freshly connected response, marked replayed. */
+  replayAfter(res: ServerResponse, after: number): number {
+    if (this.store === undefined) return 0;
+    // Paginate until the client is fully caught up: after() caps each batch, and stopping at the
+    // first one would silently drop every notification beyond it (the live stream only covers
+    // events that happen after this connection opened).
+    let total = 0;
+    let cursor = after;
+    for (;;) {
+      const events = this.store.after(cursor);
+      if (events.length === 0) break;
+      for (const stored of events) {
+        this.sendTo(res, stored.eventType as SseEventName, stored.payload, stored.id, true);
+      }
+      total += events.length;
+      const lastId = events[events.length - 1]!.id;
+      if (lastId <= cursor) break; // 防御：游标不动时避免死循环
+      cursor = lastId;
+    }
+    return total;
   }
 
   private sendComment(comment: string): void {

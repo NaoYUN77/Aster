@@ -21,8 +21,7 @@ test("the web entry needs no bot token and defaults to a local owner identity", 
   assert.equal(config.channel.ownerId, "owner");
   const web = config.web;
   assert.equal(web.port, 8787);
-  assert.equal(web.host, "0.0.0.0");
-  assert.equal(web.sessionTtlDays, 30);
+  assert.equal(web.host, "127.0.0.1");
   assert.equal(web.staticDir, "web/dist");
   assert.equal(web.trustProxy, false);
   assert.ok(web.allowedOrigins.includes("http://localhost:5173"));
@@ -40,7 +39,6 @@ test("WEB_OWNER_ID and WEB_* bounds are validated", () => {
   assert.throws(() => readConfig({ ...WEB_ENV, WEB_OWNER_ID: "two words" }), ConfigurationError);
   assert.throws(() => readConfig({ ...WEB_ENV, WEB_PORT: "0" }), ConfigurationError);
   assert.throws(() => readConfig({ ...WEB_ENV, WEB_ALLOWED_ORIGINS: "not-an-origin" }), ConfigurationError);
-  assert.throws(() => readConfig({ ...WEB_ENV, WEB_SESSION_TTL_DAYS: "0" }), ConfigurationError);
   assert.throws(() => readConfig({ ...WEB_ENV, WEB_TRUST_PROXY: "yes" }), ConfigurationError);
 });
 

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { openAgent } from "../agent.js";
 import { buildAgentOptions } from "../agent-options.js";
@@ -16,13 +17,7 @@ import { createSubagentWatchTriageRunner, createWatchers, type WatchersRuntime }
 import { SqliteWatchStore } from "../watchers/store.js";
 import { AgentGate } from "./agent-gate.js";
 import { WebHostDelivery } from "./host-delivery.js";
-import {
-  AUTH_FILE_NAME,
-  AuthError,
-  loadPasswordRecord,
-  SessionStore,
-  type PasswordRecord,
-} from "./auth.js";
+import { SseEventStore } from "./event-store.js";
 import { EventHub } from "./events.js";
 import { createWebServer } from "./server.js";
 import { WebRequestStore } from "./store.js";
@@ -43,21 +38,16 @@ export async function runWebMode(
 ): Promise<void> {
   const web: WebConfig = config.web;
 
-  const authPath = join(config.dataDir, AUTH_FILE_NAME);
-  let auth: PasswordRecord;
-  try {
-    auth = loadPasswordRecord(authPath);
-  } catch (error) {
-    if (error instanceof AuthError && error.code === "AUTH_NOT_CONFIGURED") {
-      throw new ConfigurationError(
-        `Web password is not configured (${authPath}); run "npm run web:set-password" with the same DATA_DIR first`,
-      );
-    }
-    throw new ConfigurationError("web-auth.json is invalid; set the password again with npm run web:set-password");
+  // Spec 02: password login is gone. A leftover web-auth.json is harmless — sessions are simply
+  // no longer read — but say so once so nobody believes it still protects anything.
+  if (existsSync(join(config.dataDir, "web-auth.json"))) {
+    console.info("web-auth.json is deprecated and ignored: Aster now binds loopback behind the EasyTier private network without password login");
   }
 
   const store = new WebRequestStore(join(config.dataDir, "web.sqlite"));
   const hub = new EventHub();
+  const sseEventStore = new SseEventStore(join(config.dataDir, "web.sqlite"));
+  hub.attachStore(sseEventStore);
   const approvals = new ApprovalService({
     dbPath: join(config.dataDir, "approvals.sqlite"),
     hub,
@@ -87,15 +77,12 @@ export async function runWebMode(
   let routinesStore: SqliteRoutineStore | undefined;
   let routines: RoutinesRuntime | undefined;
   let connectors: OpenConnectorsResult | undefined;
-  let sessionCleanup: NodeJS.Timeout | undefined;
   let modelVersion = 0;
   let runtime: { notifyModelChanged: () => void } | undefined;
   const usage: { last: ModelUsedEvent | undefined } = { last: undefined };
   const ownerId = config.channel.ownerId;
 
   try {
-    const sessions = new SessionStore(store.database, web.sessionTtlDays * 24 * 60 * 60 * 1000);
-    sessions.cleanup();
 
     // Reminders, watches and routines are only registered when this adapter has a host delivery
     // path. Without it the tools must not exist: a reminder that can never be pushed is worse than
@@ -225,8 +212,6 @@ export async function runWebMode(
       config: web,
       ownerId,
       version: WEB_APP_VERSION,
-      auth,
-      sessions,
       store,
       hub,
       worker,
@@ -282,8 +267,6 @@ export async function runWebMode(
     scheduler?.start();
     watchers?.start();
     routines?.start();
-    sessionCleanup = setInterval(() => sessions.cleanup(), 60 * 60 * 1000);
-    sessionCleanup.unref();
     console.info(`Web adapter listening on ${web.host}:${web.port}; owner ${ownerId}; data ${config.dataDir}`);
 
     await new Promise<void>((resolve) => {
@@ -291,7 +274,6 @@ export async function runWebMode(
       else signal.addEventListener("abort", () => resolve(), { once: true });
     });
   } finally {
-    if (sessionCleanup !== undefined) clearInterval(sessionCleanup);
     // Stop background senders before the durable writer and SSE hub close. A delivery already in
     // flight is bounded by the same signal; its store row decides whether it is retried.
     await routines?.stop().catch((error: unknown) => {

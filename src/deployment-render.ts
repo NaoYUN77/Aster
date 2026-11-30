@@ -101,10 +101,15 @@ export function checkRenderedProject(bytes: Uint8Array, options: RenderCheckOpti
     if (network.name !== undefined && network.name !== `${options.projectName}_default`) fail("RENDER_NETWORK_MISMATCH");
   }
 
-  // The app publishes no port: the base stack reaches the web adapter through Compose networking,
-  // so any published port is unsanctioned.
+  // The app must never be reachable from the LAN/公网 directly (spec 02): publishing is only
+  // sanctioned when every mapping binds a loopback host ip, which is exactly how the EasyTier sidecar
+  // on the host reaches the container. Any non-loopback or wildcard binding is unsanctioned.
   for (const service of Object.values(config.services)) {
-    if ((service.ports ?? []).length > 0) fail("RENDER_PUBLISHED_PORT");
+    for (const port of service.ports ?? []) {
+      const hostIp = port.host_ip ?? "";
+      const loopback = hostIp.startsWith("127.") || hostIp === "::1" || hostIp === "localhost";
+      if (!loopback) fail("RENDER_PUBLISHED_PORT");
+    }
   }
 
   // Boundaries the base Compose file pins and a per-environment override must not weaken.
