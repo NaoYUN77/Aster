@@ -26,6 +26,9 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
 
+        // Restore the userspace tunnel before the keep-alive service or worker
+        // try to hit http://127.0.0.1 — otherwise the loopback port is closed.
+        AsterEasyTier.ensureRunning(context);
         AsterSyncWorker.schedule(context);
 
         if (!AsterKeepAliveService.isEnabledInPreferences(context)) {

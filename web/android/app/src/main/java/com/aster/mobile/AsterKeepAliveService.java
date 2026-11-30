@@ -198,6 +198,9 @@ public class AsterKeepAliveService extends Service {
         }
         boolean connectionChanged = !storedUrl.equals(this.baseUrl);
         this.baseUrl = storedUrl.replaceAll("/+$", "");
+        if (ensureLoopbackTunnel()) {
+            connectionChanged = true;
+        }
 
         if (!promoteToForeground()) {
             stopSelf();
@@ -387,6 +390,26 @@ public class AsterKeepAliveService extends Service {
         }
     }
 
+
+    /**
+     * If the API origin is loopback, start (or restore) the EasyTier --no-tun forward
+     * so {@code http://127.0.0.1:<port>} is actually listening. Returns true when the
+     * stored base URL changed (the JNI layer may have picked a new port).
+     */
+    private boolean ensureLoopbackTunnel() {
+        String url = this.baseUrl;
+        if (url == null) return false;
+        if (!url.contains("127.0.0.1") && !url.contains("localhost")) return false;
+        if (!AsterEasyTier.ensureRunning(this)) return false;
+        String updated = AsterEasyTier.localUrlFromPreferences(this);
+        if (updated == null || updated.trim().isEmpty()) return false;
+        String normalized = updated.replaceAll("/+$", "");
+        if (normalized.equals(this.baseUrl)) return false;
+        this.baseUrl = normalized;
+        prefs(this).edit().putString(PREF_BASE_URL, this.baseUrl).apply();
+        return true;
+    }
+
     private void persistCursor(long id) {
         if (id <= 0 || id <= this.lastEventId) return;
         this.lastEventId = id;
@@ -398,6 +421,7 @@ public class AsterKeepAliveService extends Service {
         while (active.get()) {
             HttpURLConnection conn = null;
             try {
+                ensureLoopbackTunnel();
                 long cursor = this.lastEventId;
                 String urlText = this.baseUrl + "/api/v1/events" + (cursor > 0 ? "?after=" + cursor : "");
                 URL url = new URL(urlText);

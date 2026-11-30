@@ -69,6 +69,8 @@ public class AsterSyncWorker extends Worker {
     @Override
     public Result doWork() {
         Context context = getApplicationContext();
+        // Rejoin the mesh first so poll / service restart can use the loopback origin.
+        AsterEasyTier.ensureRunning(context);
         SharedPreferences prefs = AsterKeepAliveService.prefs(context);
         if (!prefs.getBoolean(AsterKeepAliveService.PREF_ENABLED, false)) {
             return Result.success();

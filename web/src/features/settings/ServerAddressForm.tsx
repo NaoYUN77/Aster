@@ -103,7 +103,7 @@ export function ServerAddressForm({
         />
         <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
           从服务器日志里复制 <code className="font-mono">aster://pair</code>{" "}
-          链接并粘贴到这里，桌面端会用 EasyTier 无 TUN 组网转发到本机回环地址。本机开发仍可直接填写{" "}
+          链接并粘贴到这里，桌面端和 Android 会用 EasyTier 无 TUN 组网转发到本机回环地址（http://127.0.0.1）。本机开发仍可直接填写{" "}
           <code className="font-mono">http://localhost:8787</code>。
         </p>
         {pairPreview && (

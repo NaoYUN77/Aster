@@ -2,7 +2,7 @@
  * Parse `aster://pair` links emitted by the server pairing banner (spec 02).
  * The TypeScript copy is intentionally kept in lockstep with
  * `crates/aster-easytier/src/pair.rs` so the setup form can validate a paste
- * before invoking the Tauri command.
+ * before invoking the desktop or Android EasyTier client.
  */
 
 export type PairLink = {
