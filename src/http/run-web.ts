@@ -19,6 +19,7 @@ import { AgentGate } from "./agent-gate.js";
 import { WebHostDelivery } from "./host-delivery.js";
 import { SseEventStore } from "./event-store.js";
 import { EventHub } from "./events.js";
+import { loadOrCreatePairing, printPairingBanner, writeEasytierServerConfig } from "../pairing.js";
 import { createWebServer } from "./server.js";
 import { WebRequestStore } from "./store.js";
 import { RequestWorker } from "./worker.js";
@@ -42,6 +43,14 @@ export async function runWebMode(
   // no longer read — but say so once so nobody believes it still protects anything.
   if (existsSync(join(config.dataDir, "web-auth.json"))) {
     console.info("web-auth.json is deprecated and ignored: Aster now binds loopback behind the EasyTier private network without password login");
+  }
+
+  // EasyTier pairing bootstrap: generate or reload the network credentials, emit the sidecar's
+  // server.toml into the shared volume, and print the pairing link + QR once per boot.
+  const pairing = loadOrCreatePairing(config.dataDir);
+  if (pairing !== null) {
+    writeEasytierServerConfig(config.dataDir, pairing);
+    printPairingBanner(pairing, (line) => console.info(line));
   }
 
   const store = new WebRequestStore(join(config.dataDir, "web.sqlite"));
