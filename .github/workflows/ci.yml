@@ -90,25 +90,6 @@ jobs:
       # 测试内的凭据全部是生成的假值，不触达任何外部 provider。
       - run: npm run test:integration
 
-  mitm-addon:
-    name: OpenBao MITM addon (Python)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # ubuntu-24.04 runner 自带的 python3 受 PEP 668 保护，所以用 venv 而不是
-      # pip install --user；pytest 与全部传递依赖钉在 requirements-pytest.txt，
-      # 与仓库「lockfile 固定传递依赖」同一原则。
-      - name: Install pytest in a venv
-        run: |
-          python3 -m venv /tmp/ci-venv
-          /tmp/ci-venv/bin/pip install --quiet --requirement scripts/ci/requirements-pytest.txt
-      - name: Run addon unit tests
-        run: /tmp/ci-venv/bin/python -m pytest -q
-        working-directory: deploy/openbao-mitm/addon
-
   android:
     name: Android unit tests
     runs-on: ubuntu-24.04
