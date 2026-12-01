@@ -136,6 +136,46 @@ jobs:
           ./gradlew test --console=plain
         working-directory: web/android
 
+  android-jni:
+    name: Android EasyTier JNI (arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler pkg-config clang cmake ninja-build
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crates/aster-easytier/target
+            crates/aster-easytier-jni/target
+          key: android-jni-${{ runner.os }}-${{ hashFiles('crates/aster-easytier/Cargo.lock', 'crates/aster-easytier-jni/Cargo.lock', 'crates/aster-easytier/Cargo.toml', 'crates/aster-easytier-jni/Cargo.toml') }}
+          restore-keys: android-jni-${{ runner.os }}-
+      - name: Unit-test shared crate and JNI helpers (no easytier runtime)
+        run: bash scripts/ci/build-android-jni.sh --unit-only
+      # Official EasyTier releases ship no usable JNI artifact (APK only has a
+      # GUI-bound libapp_lib.so). Cross-compile the slim --no-tun wrapper from
+      # source for arm64-v8a; tun stays disabled so the build never needs VpnService.
+      - name: Install Android NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+      - name: Cross-compile arm64-v8a JNI cdylib
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          bash scripts/ci/build-android-jni.sh --cross
+
   containers:
     name: Final image and deployment checks
     runs-on: ubuntu-24.04
