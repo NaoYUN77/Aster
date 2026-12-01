@@ -3,6 +3,7 @@ import { ArrowUp, Square } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { COMPOSER_PLACEHOLDER, chatColumnClass } from "./chat-layout";
 import type { SendMode } from "./use-chat-actions";
 
 const MAX_CHARS = 32_000;
@@ -13,6 +14,8 @@ type ComposerProps = {
   activeStatus: "queued" | "running" | null;
   /** 输入框左下角插槽（例如内嵌模型选择器），保持 Composer 单测可独立渲染。 */
   leftSlot?: ReactNode;
+  /** 右侧 Inspector 打开时，输入列不再锁 960 居中。 */
+  inspectorOpen?: boolean;
 };
 
 /** Enter = 排队，Ctrl/⌘+Enter = 立即插入，Shift+Enter = 换行。 */
@@ -95,7 +98,7 @@ export function ComposerActions({
         <Button
           type="button"
           size="icon"
-          className="size-8 shrink-0 rounded-full disabled:bg-border disabled:text-muted-foreground disabled:opacity-100 sm:size-7"
+          className="size-8 shrink-0 rounded-full bg-primary text-primary-foreground disabled:bg-send-idle disabled:text-text-muted disabled:opacity-100 sm:size-7"
           disabled={disabled || !hasText}
           onClick={() => onSend("queue")}
           aria-label="发送"
@@ -108,7 +111,7 @@ export function ComposerActions({
   );
 }
 
-export function Composer({ onSend, onStop, activeStatus, leftSlot }: ComposerProps) {
+export function Composer({ onSend, onStop, activeStatus, leftSlot, inspectorOpen = false }: ComposerProps) {
   const [text, setText] = useState("");
   const [pending, setPending] = useState(false);
   const [scrollable, setScrollable] = useState(false);
@@ -163,9 +166,9 @@ export function Composer({ onSend, onStop, activeStatus, leftSlot }: ComposerPro
   const overLimit = text.length > MAX_CHARS;
 
   return (
-    <div className="shrink-0 bg-background safe-bottom">
-      <div className="mx-auto w-full max-w-3xl px-3 pb-2.5 pt-1 sm:px-6 sm:pb-3">
-        <div className="rounded-[20px] border border-border bg-secondary transition-all focus-within:border-primary focus-within:bg-card focus-within:ring-2 focus-within:ring-ring">
+    <div className="shrink-0 bg-stage safe-bottom">
+      <div className={chatColumnClass(inspectorOpen, "composer")}>
+        <div className="rounded-[24px] bg-composer transition-colors focus-within:bg-composer">
           <div className="px-3.5 pb-0.5 pt-2">
             <textarea
               ref={textareaRef}
@@ -176,10 +179,10 @@ export function Composer({ onSend, onStop, activeStatus, leftSlot }: ComposerPro
               placeholder={
                 activeStatus === "running"
                   ? "补充或继续发消息…"
-                  : "给 Aster 发消息…"
+                  : COMPOSER_PLACEHOLDER
               }
               className={cn(
-                "max-h-32 min-h-[22px] w-full resize-none bg-transparent text-[14px] leading-snug outline-none placeholder:text-muted-foreground/80",
+                "max-h-32 min-h-[24px] w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-foreground outline-none placeholder:text-text-muted",
                 scrollable ? "overflow-y-auto" : "overflow-y-hidden",
               )}
               aria-label="消息输入框"

@@ -6,30 +6,50 @@
   --radius: 0.875rem;
 
   --background: #ffffff;
-  --foreground: #111318;
+  --foreground: #111112;
   --card: #ffffff;
-  --card-foreground: #111318;
+  --card-foreground: #111112;
   --popover: #ffffff;
-  --popover-foreground: #111318;
-  --primary: #1877f2;
+  --popover-foreground: #111112;
+  --primary: #0064d4;
   --primary-foreground: #ffffff;
   --secondary: #f3f4f6;
-  --secondary-foreground: #1f2430;
+  --secondary-foreground: #111112;
   --muted: #f6f7f9;
-  --muted-foreground: #68707d;
-  --accent: #edf4ff;
-  --accent-foreground: #1877f2;
+  --muted-foreground: #5f6368;
+  --accent: #ebf4ff;
+  --accent-foreground: #0064d4;
   --destructive: #dc2626;
   --destructive-foreground: #ffffff;
   --success: #16a34a;
   --warning: #d97706;
-  --border: rgba(17, 19, 24, 0.08);
+  --border: #eceef0;
   --input: rgba(17, 19, 24, 0.12);
-  --ring: rgba(24, 119, 242, 0.28);
+  --ring: rgba(0, 100, 212, 0.28);
 
-  --bubble-user: #1877f2;
-  --bubble-user-foreground: #ffffff;
-  --code-bg: #f6f7f9;
+  --bubble-user: #cbe5fe;
+  --bubble-user-foreground: #111112;
+  --code-bg: #f4f5f7;
+
+  /* 2026-11-25 accepted chat shell (light). Do not approximate with older tokens. */
+  --shell: #fafafa;
+  --stage: #ffffff;
+  --text-secondary: #5f6368;
+  --text-muted: #8e9299;
+  --online: #1f8a5b;
+  --attention: #b2681e;
+  --attention-bg: #fdf5ec;
+  --attention-badge: #fceeef;
+  --tab-selected: #ebf4ff;
+  --selected: #eeeff1;
+  --composer: #efefef;
+  --send-idle: #dfe2e6;
+  --chip: #f2f3f5;
+  --chip-border: #d4d7dd;
+  --system-card: #f4f5f7;
+  --neutral-block: #e9eaec;
+  --inset: #f0f1f3;
+  --hairline: #eceef0;
 }
 
 .dark {
@@ -58,6 +78,26 @@
   --bubble-user: #2563eb;
   --bubble-user-foreground: #ffffff;
   --code-bg: #0c0c0e;
+
+  /* Keep dark usable; do not invent an unreviewed dark recreation of 11-25. */
+  --shell: #000000;
+  --stage: #000000;
+  --text-secondary: #8e8e98;
+  --text-muted: #8e8e98;
+  --online: #22c55e;
+  --attention: #fbbf24;
+  --attention-bg: rgba(251, 191, 36, 0.12);
+  --attention-badge: rgba(251, 191, 36, 0.16);
+  --tab-selected: rgba(59, 130, 246, 0.18);
+  --selected: #111114;
+  --composer: #111114;
+  --send-idle: #27272a;
+  --chip: #111114;
+  --chip-border: rgba(255, 255, 255, 0.16);
+  --system-card: #111114;
+  --neutral-block: #16161a;
+  --inset: #111114;
+  --hairline: rgba(255, 255, 255, 0.11);
 }
 
 @theme inline {
@@ -85,6 +125,24 @@
   --color-bubble-user: var(--bubble-user);
   --color-bubble-user-foreground: var(--bubble-user-foreground);
   --color-code-bg: var(--code-bg);
+  --color-shell: var(--shell);
+  --color-stage: var(--stage);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+  --color-online: var(--online);
+  --color-attention: var(--attention);
+  --color-attention-bg: var(--attention-bg);
+  --color-attention-badge: var(--attention-badge);
+  --color-tab-selected: var(--tab-selected);
+  --color-selected: var(--selected);
+  --color-composer: var(--composer);
+  --color-send-idle: var(--send-idle);
+  --color-chip: var(--chip);
+  --color-chip-border: var(--chip-border);
+  --color-system-card: var(--system-card);
+  --color-neutral-block: var(--neutral-block);
+  --color-inset: var(--inset);
+  --color-hairline: var(--hairline);
 
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);

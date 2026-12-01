@@ -81,7 +81,7 @@ export function MessageItem({
           draggable={false}
         />
         <div className="min-w-0 flex-1">
-          <div className="max-w-full rounded-2xl border border-border/80 bg-secondary/55 px-3.5 py-2.5 text-foreground sm:max-w-[92%]">
+          <div className="max-w-full rounded-2xl bg-system-card px-3.5 py-2.5 text-foreground sm:max-w-[92%]">
             <div className="mb-1.5 flex items-center gap-1.5">
               <Badge variant="outline" className="gap-1 rounded-full bg-card/80 px-2 py-0.5 text-[11px] font-medium text-primary">
                 <SourceIcon className="size-3" />
@@ -104,7 +104,7 @@ export function MessageItem({
     const pending = message.status === "sending" || message.status === "queued";
     return (
       <div className="flex flex-col items-end gap-1 animate-fade-up">
-        <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-[22px] rounded-br-md bg-bubble-user px-4 py-2.5 text-[15px] leading-relaxed text-bubble-user-foreground sm:max-w-[74%]">
+        <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-[22px] bg-bubble-user px-4 py-2.5 text-[15px] leading-relaxed text-bubble-user-foreground sm:max-w-[74%]">
           {message.text}
         </div>
         <div className="flex flex-wrap items-center justify-end gap-1.5 pr-1 text-[11px] text-muted-foreground">
@@ -155,12 +155,12 @@ export function MessageItem({
         draggable={false}
       />
       <div className="min-w-0 flex-1">
-        <div className="max-w-full text-foreground sm:max-w-[92%]">
+        <div className="max-w-full rounded-2xl bg-system-card px-3.5 py-2.5 text-foreground sm:max-w-[92%]">
           {usage && <DegradedNotice usage={usage} />}
           {message.text.trim() !== "" ? (
             <Markdown text={message.text} />
           ) : (
-            <p className="text-sm text-muted-foreground">（无文本内容）</p>
+            <p className="text-sm text-text-secondary">（无文本内容）</p>
           )}
 
           {message.status === "failed" && (

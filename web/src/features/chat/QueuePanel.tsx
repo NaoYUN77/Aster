@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import type { QueuedRequest } from "@/api/types";
 import { formatTime } from "@/lib/time";
+import { chatColumnClass } from "./chat-layout";
 
 type QueuePanelProps = {
   items: QueuedRequest[];
@@ -12,6 +13,7 @@ type QueuePanelProps = {
   promoting: string[];
   onPromote: (item: QueuedRequest) => Promise<void>;
   onCancel: (item: QueuedRequest) => Promise<void>;
+  inspectorOpen?: boolean;
 };
 
 /**
@@ -24,6 +26,7 @@ export function QueuePanel({
   promoting,
   onPromote,
   onCancel,
+  inspectorOpen = false,
 }: QueuePanelProps) {
   const [cancellingId, setCancellingId] = useState<string | null>(null);
 
@@ -43,10 +46,10 @@ export function QueuePanel({
 
   return (
     <section
-      className="shrink-0 bg-background"
+      className="shrink-0 bg-stage"
       aria-label="等待发送的消息"
     >
-      <div className="mx-auto w-full max-w-3xl px-3 pb-1.5 pt-1 sm:px-6">
+      <div className={`${chatColumnClass(inspectorOpen, "composer").replace("pb-2.5 pt-1 md:pb-4", "pb-1.5 pt-1")}`}>
         <div className="rounded-2xl bg-secondary px-3 py-2">
           <div className="mb-1.5 flex items-center gap-1.5 px-0.5 text-[11px] font-medium text-muted-foreground">
             <ListOrdered className="size-3.5 text-primary" />
