@@ -9,6 +9,7 @@ import { MainApprovalInline } from "@/features/approvals/ApprovalActionCard";
 import { formatDayLabel } from "@/lib/time";
 import { MessageItem, TypingIndicator } from "./MessageItem";
 import type { DisplayMessage } from "./use-display-messages";
+import { chatColumnClass } from "./chat-layout";
 
 type MessageListProps = {
   messages: DisplayMessage[];
@@ -23,11 +24,12 @@ type MessageListProps = {
   activeModelLabel?: string;
   sseState: SseState;
   onRetryMessage: (message: DisplayMessage) => void;
+  inspectorOpen?: boolean;
 };
 
-function LoadingState() {
+function LoadingState({ inspectorOpen = false }: { inspectorOpen?: boolean }) {
   return (
-    <div className="mx-auto w-full max-w-3xl space-y-5 px-4 pb-6 pt-[96px] md:px-6 md:pt-[118px]">
+    <div className={`${chatColumnClass(inspectorOpen, "thread")} space-y-5 pb-6`}>
       <div className="flex justify-end">
         <Skeleton className="h-10 w-48 rounded-[22px]" />
       </div>
@@ -83,6 +85,7 @@ export function MessageList({
   activeModelLabel,
   sseState,
   onRetryMessage,
+  inspectorOpen = false,
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
@@ -138,7 +141,7 @@ export function MessageList({
     element.scrollTop = element.scrollHeight;
   }, [isLoading]);
 
-  if (isLoading) return <LoadingState />;
+  if (isLoading) return <LoadingState inspectorOpen={inspectorOpen} />;
 
   if (isError) {
     return (
@@ -167,7 +170,7 @@ export function MessageList({
   return (
     <div className="relative flex h-full min-h-0 flex-col">
       {(sseState === "reconnecting" || sseState === "connecting") && (
-        <div className="pointer-events-none absolute inset-x-0 top-[88px] z-20 flex justify-center md:top-[108px]">
+        <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center">
           <div className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-warning/30 bg-background/95 px-3 py-1 text-[11px] font-medium text-warning shadow-sm backdrop-blur">
             <Spinner className="size-3" />
             {sseState === "connecting" ? "正在连接实时通道…" : "连接中断，正在重连…"}
@@ -180,7 +183,7 @@ export function MessageList({
         onScroll={handleScroll}
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
       >
-        <div className="mx-auto w-full max-w-3xl space-y-5 px-4 pb-6 pt-[92px] md:px-6 md:pb-8 md:pt-[114px]">
+        <div className={`${chatColumnClass(inspectorOpen, "thread")} space-y-5 pb-6 md:pb-8`}>
           {isFetchingEarlier && (
             <div className="flex justify-center py-1">
               <Spinner className="size-4 text-muted-foreground" />
@@ -200,7 +203,7 @@ export function MessageList({
               <Fragment key={message.id}>
                 {showDay && (
                   <div className="flex justify-center py-1">
-                    <span className="rounded-full bg-secondary px-3 py-1 text-[11px] font-medium text-muted-foreground">
+                    <span className="rounded-full bg-chip px-3 py-1 text-[11px] font-medium text-text-secondary">
                       {day}
                     </span>
                   </div>

@@ -7,6 +7,7 @@ import { cancelSubagent, type SubagentSnapshot } from "@/api/subagents";
 import { Spinner } from "@/components/ui/spinner";
 import { ApprovalActionBody, useCountdownClock } from "@/features/approvals/ApprovalActionCard";
 import { cn } from "@/lib/utils";
+import { chatColumnClass } from "./chat-layout";
 import { useApprovalStore } from "@/store/approvals";
 import { isSubagentActive, useSubagentStore } from "@/store/subagents";
 
@@ -97,7 +98,7 @@ function SubagentInlineApprovalDrawer({
  * - 若某条 Sub-agent 存在待审批敏感操作，点击其「待审批」标签即可在该行下方就地展开审批卡片，不额外占第三条胶囊、也不阻塞对话；
  * - 全部子任务结束后保留 3 秒完成态回执后由 store 自动收起隐藏。
  */
-export function SubagentPanel() {
+export function SubagentPanel({ inspectorOpen = false }: { inspectorOpen?: boolean } = {}) {
   const storeItems = useSubagentStore((state) => state.items);
   const pendingApprovals = useApprovalStore((state) => state.pending);
 
@@ -196,8 +197,8 @@ export function SubagentPanel() {
   };
 
   return (
-    <section className="shrink-0 bg-background" aria-label="运行中的子任务">
-      <div className="mx-auto w-full max-w-3xl px-3 pb-1.5 pt-1 sm:px-6">
+    <section className="shrink-0 bg-stage" aria-label="运行中的子任务">
+      <div className={`${chatColumnClass(inspectorOpen, "composer").replace("pb-2.5 pt-1 md:pb-4", "pb-1.5 pt-1")}`}>
         <div className="overflow-hidden rounded-2xl border border-border/80 bg-secondary/85 transition-all">
           <button
             type="button"
