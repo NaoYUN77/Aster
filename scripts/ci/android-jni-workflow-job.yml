@@ -21,7 +21,9 @@
       - name: Install host build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler pkg-config clang cmake ninja-build
+          # libprotoc-dev / libprotobuf-dev ship google/protobuf/{duration,timestamp}.proto
+          # which prost-wkt-types 0.6.1 needs when compiling pbtime.proto.
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotoc-dev libprotobuf-dev pkg-config clang cmake ninja-build
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal

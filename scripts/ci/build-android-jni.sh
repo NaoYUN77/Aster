@@ -8,8 +8,10 @@
 #       cross-compile the cdylib for aarch64-linux-android (arm64-v8a) and copy
 #       libaster_easytier_jni.so into web/android/app/src/main/jniLibs/arm64-v8a/.
 #
-# Requires: rustc/cargo (and rustup for --cross), protoc for the runtime build,
-# and ANDROID_NDK_HOME (or ANDROID_NDK_ROOT / ANDROID_HOME/ndk/<ver>) for --cross.
+# Requires: rustc/cargo (and rustup for --cross), protoc plus the protobuf
+# well-known types (Debian/Ubuntu: protobuf-compiler libprotoc-dev
+# libprotobuf-dev) for the runtime build, and ANDROID_NDK_HOME (or
+# ANDROID_NDK_ROOT / ANDROID_HOME/ndk/<ver>) for --cross.
 set -euo pipefail
 
 usage() {
@@ -105,6 +107,43 @@ run_cross() {
   if [[ -z "${LIBCLANG_PATH:-}" && -d "$prebuilt/lib" ]]; then
     export LIBCLANG_PATH="$prebuilt/lib"
   fi
+
+  # prost-wkt-types 0.6.1 compiles pbtime.proto, which imports
+  # google/protobuf/{duration,timestamp}.proto. Ubuntu's protobuf-compiler
+  # package does not ship those includes; libprotoc-dev / libprotobuf-dev do.
+  # The job template in scripts/ci/android-jni-workflow-job.yml also lists
+  # those packages. Live .github/workflows/ci.yml could not be updated from
+  # this token (needs the `workflow` OAuth scope), so the script installs
+  # them itself when running on GitHub Actions.
+  ensure_protoc_wkt() {
+    local have_protoc=0 have_wkt=0
+    if command -v protoc >/dev/null 2>&1; then
+      have_protoc=1
+    fi
+    if [[ -f /usr/include/google/protobuf/timestamp.proto || -f /usr/local/include/google/protobuf/timestamp.proto ]]; then
+      have_wkt=1
+    fi
+    if [[ "$have_protoc" -eq 1 && "$have_wkt" -eq 1 ]]; then
+      return 0
+    fi
+    if [[ -n "${GITHUB_ACTIONS:-}" ]] && command -v sudo >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+      echo "==> installing protobuf-compiler libprotoc-dev libprotobuf-dev (well-known types)"
+      sudo apt-get update
+      sudo apt-get install -y --no-install-recommends protobuf-compiler libprotoc-dev libprotobuf-dev
+    fi
+    if ! command -v protoc >/dev/null 2>&1; then
+      echo "protoc is required for --features runtime (prost-wkt-types)" >&2
+      echo "on Debian/Ubuntu: sudo apt-get install -y protobuf-compiler libprotoc-dev libprotobuf-dev" >&2
+      exit 1
+    fi
+    if [[ ! -f /usr/include/google/protobuf/timestamp.proto && ! -f /usr/local/include/google/protobuf/timestamp.proto ]]; then
+      echo "google/protobuf well-known .proto files not found (needed by prost-wkt-types)" >&2
+      echo "on Debian/Ubuntu: sudo apt-get install -y libprotoc-dev libprotobuf-dev" >&2
+      exit 1
+    fi
+  }
+  ensure_protoc_wkt
+  export PROTOC="${PROTOC:-$(command -v protoc)}"
 
   echo "==> cargo build aster-easytier-jni --release --target aarch64-linux-android"
   echo "    NDK=$ndk"
