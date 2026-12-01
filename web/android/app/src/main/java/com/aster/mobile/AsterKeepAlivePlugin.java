@@ -18,6 +18,8 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 /**
  * Capacitor bridge exposing Android foreground keep-alive service control and battery optimization
  * whitelist shortcut to the Aster web UI.
+ *
+ * Spec 02: no bearer token is accepted or forwarded — transport boundary is EasyTier membership.
  */
 @CapacitorPlugin(name = "AsterKeepAlive")
 public class AsterKeepAlivePlugin extends Plugin {
@@ -25,21 +27,19 @@ public class AsterKeepAlivePlugin extends Plugin {
     @PluginMethod
     public void start(PluginCall call) {
         String baseUrl = call.getString("baseUrl", "");
-        String token = call.getString("token", "");
         boolean muted = Boolean.TRUE.equals(call.getBoolean("muted", false));
         boolean notifyEnabled = Boolean.TRUE.equals(call.getBoolean("notifyEnabled", true));
 
-        // Spec 02: no bearer token anymore — the transport boundary is the private network.
         if (baseUrl == null || baseUrl.trim().isEmpty()) {
             call.reject("baseUrl is required");
             return;
         }
 
         Context context = getContext();
+        AsterSyncWorker.schedule(context);
         Intent intent = new Intent(context, AsterKeepAliveService.class);
         intent.setAction(AsterKeepAliveService.ACTION_START);
         intent.putExtra(AsterKeepAliveService.EXTRA_BASE_URL, baseUrl.trim());
-        intent.putExtra(AsterKeepAliveService.EXTRA_TOKEN, token == null ? "" : token.trim());
         intent.putExtra(AsterKeepAliveService.EXTRA_MUTED, muted);
         intent.putExtra(AsterKeepAliveService.EXTRA_NOTIFY_ENABLED, notifyEnabled);
 

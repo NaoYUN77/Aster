@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { checkHealth, configureApi } from "@/api/client";
 import { toApiError } from "@/api/errors";
+import { connectAndroidPairLink } from "@/lib/android-net";
 import { connectPairLink } from "@/lib/desktop-net";
 import { looksLikePairLink, parsePairLink } from "@/lib/pair-link";
 import { platform } from "@/lib/platform";
@@ -32,20 +33,24 @@ const SERVER_URL_KEY = "serverUrl";
 const PAIR_LINK_KEY = "pairLink";
 
 function pairUnsupportedMessage(): string {
-  if (platform() === "capacitor") {
-    return "Android 组网将在下一期提供，请先用桌面客户端粘贴配对链接，或填写本机开发地址";
-  }
-  return "配对链接需要在桌面客户端中使用";
+  return "配对链接需要在桌面或 Android 客户端中使用";
+}
+
+async function connectNativePairLink(link: string): Promise<{ localUrl: string; localPort: number }> {
+  const plat = platform();
+  if (plat === "tauri") return connectPairLink(link);
+  if (plat === "capacitor") return connectAndroidPairLink(link);
+  throw new Error(pairUnsupportedMessage());
 }
 
 async function startPairingTunnel(input: string): Promise<SaveServerResult> {
   const parsed = parsePairLink(input);
   if (!parsed.ok) return parsed;
-  if (platform() !== "tauri") {
+  if (platform() !== "tauri" && platform() !== "capacitor") {
     return { ok: false, message: pairUnsupportedMessage() };
   }
   try {
-    const result = await connectPairLink(parsed.link);
+    const result = await connectNativePairLink(parsed.link);
     await storageSet(SERVER_URL_KEY, result.localUrl);
     await storageSet(PAIR_LINK_KEY, parsed.link);
     configureApi({ baseUrl: result.localUrl });
@@ -68,8 +73,20 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       return;
     }
 
-    // Desktop: the Rust shell restores the EasyTier tunnel during setup() and
-    // writes the loopback origin into the store. We only have to read it back.
+    // Android: restore the EasyTier tunnel from the saved pairing link so the
+    // API client points at http://127.0.0.1:<port>. Desktop does this in the
+    // Rust shell during setup() and we only have to read the stored origin.
+    if (platform() === "capacitor") {
+      const storedLink = await storageGet(PAIR_LINK_KEY);
+      if (storedLink && looksLikePairLink(storedLink)) {
+        const restored = await startPairingTunnel(storedLink);
+        if (restored.ok) {
+          set({ ready: true, baseUrl: restored.url, needsServer: false });
+          return;
+        }
+      }
+    }
+
     const stored = await storageGet(SERVER_URL_KEY);
     if (stored) {
       const validation = validateServerUrl(stored);

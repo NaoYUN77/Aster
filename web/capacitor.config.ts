@@ -12,7 +12,8 @@ const config: CapacitorConfig = {
     androidScheme: "https",
   },
   android: {
-    allowMixedContent: false,
+    // The shell is https://localhost; the EasyTier forward is http://127.0.0.1.
+    allowMixedContent: true,
   },
 };
 

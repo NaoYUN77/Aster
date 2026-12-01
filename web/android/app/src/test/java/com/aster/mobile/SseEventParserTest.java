@@ -17,13 +17,13 @@ public class SseEventParserTest {
         SseEventParser parser = new SseEventParser();
         List<String> seen = new ArrayList<>();
 
-        parser.feedLine(": heartbeat", (e, d) -> seen.add(e + ":" + d));
-        parser.feedLine("", (e, d) -> seen.add(e + ":" + d));
+        parser.feedLine(": heartbeat", (e, d, id) -> seen.add(e + ":" + d));
+        parser.feedLine("", (e, d, id) -> seen.add(e + ":" + d));
         assertTrue(seen.isEmpty());
 
-        parser.feedLine("event: host.message", (e, d) -> seen.add(e + ":" + d));
-        parser.feedLine("data: {\"source\":\"watch\",\"message\":{\"id\":\"m1\",\"text\":\"hi\"}}", (e, d) -> seen.add(e + ":" + d));
-        parser.feedLine("", (e, d) -> seen.add(e + ":" + d));
+        parser.feedLine("event: host.message", (e, d, id) -> seen.add(e + ":" + d));
+        parser.feedLine("data: {\"source\":\"watch\",\"message\":{\"id\":\"m1\",\"text\":\"hi\"}}", (e, d, id) -> seen.add(e + ":" + d));
+        parser.feedLine("", (e, d, id) -> seen.add(e + ":" + d));
 
         assertEquals(1, seen.size());
         assertTrue(seen.get(0).startsWith("host.message:"));
@@ -69,5 +69,46 @@ public class SseEventParserTest {
 
         assertNull(SseEventParser.extractAlert("snapshot", "{}"));
         assertNull(SseEventParser.extractAlert("request.done", "{\"message\":{\"id\":\"1\",\"text\":\"ok\"}}"));
+    }
+
+    @Test
+    public void parsesNumericCursorIdOnFrames() {
+        SseEventParser parser = new SseEventParser();
+        List<String> seen = new ArrayList<>();
+
+        parser.feedLine("id: 42", (e, d, id) -> seen.add(e + ":" + id));
+        parser.feedLine("event: host.message", (e, d, id) -> seen.add(e + ":" + id));
+        parser.feedLine("data: {\"message\":{\"id\":\"m1\",\"text\":\"hi\"}}", (e, d, id) -> seen.add(e + ":" + id));
+        parser.feedLine("", (e, d, id) -> seen.add(e + ":" + id));
+
+        assertEquals(1, seen.size());
+        assertEquals("host.message:42", seen.get(0));
+    }
+
+    @Test
+    public void framesWithoutIdReportMinusOne() {
+        SseEventParser parser = new SseEventParser();
+        List<Long> ids = new ArrayList<>();
+
+        parser.feedLine("event: queue.changed", (e, d, id) -> ids.add(id));
+        parser.feedLine("data: {\"items\":[]}", (e, d, id) -> ids.add(id));
+        parser.feedLine("", (e, d, id) -> ids.add(id));
+
+        assertEquals(1, ids.size());
+        assertEquals(Long.valueOf(-1L), ids.get(0));
+    }
+
+    @Test
+    public void ignoresNonNumericCursorIds() {
+        SseEventParser parser = new SseEventParser();
+        List<Long> ids = new ArrayList<>();
+
+        parser.feedLine("id: abc", (e, d, id) -> ids.add(id));
+        parser.feedLine("event: host.message", (e, d, id) -> ids.add(id));
+        parser.feedLine("data: {\"message\":{\"id\":\"m1\",\"text\":\"hi\"}}", (e, d, id) -> ids.add(id));
+        parser.feedLine("", (e, d, id) -> ids.add(id));
+
+        assertEquals(1, ids.size());
+        assertEquals(Long.valueOf(-1L), ids.get(0));
     }
 }

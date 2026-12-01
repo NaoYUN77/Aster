@@ -1,0 +1,22 @@
+[package]
+name = "aster-easytier-jni"
+version = "0.1.0"
+description = "JNI cdylib wrapping crates/aster-easytier for the Aster Android client"
+authors = ["Aster"]
+license = "AGPL-3.0-only"
+edition = "2024"
+rust-version = "1.85"
+
+[lib]
+name = "aster_easytier_jni"
+crate-type = ["cdylib"]
+
+[features]
+default = ["runtime"]
+# Pulls in easytier via the shared crate. Disable to unit-test renderConfig / parse
+# without compiling the EasyTier runtime.
+runtime = ["aster-easytier/runtime"]
+
+[dependencies]
+aster-easytier = { path = "../aster-easytier", default-features = false }
+jni = "0.21"
