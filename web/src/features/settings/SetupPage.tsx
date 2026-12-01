@@ -3,13 +3,11 @@ import { ArrowLeft } from "lucide-react";
 import asterIdleUrl from "@/assets/companion/aster-idle.png";
 import { Button } from "@/components/ui/button";
 import { platform, platformLabel } from "@/lib/platform";
-import { useAuthStore } from "@/store/auth";
 import { useConnectionStore } from "@/store/connection";
 import { ServerAddressForm } from "./ServerAddressForm";
 
 export function SetupPage() {
   const baseUrl = useConnectionStore((state) => state.baseUrl);
-  const status = useAuthStore((state) => state.status);
   const navigate = useNavigate();
 
   const goBack = () => {
@@ -47,7 +45,7 @@ export function SetupPage() {
           />
           <h1 className="text-xl font-semibold tracking-tight">连接 Aster 服务器</h1>
           <p className="mt-1 text-xs text-muted-foreground">
-            {platformLabel()} · 配置你的自托管地址
+            {platformLabel()} · 粘贴配对链接，或填写本机开发地址
           </p>
         </div>
 
@@ -55,9 +53,7 @@ export function SetupPage() {
           <ServerAddressForm
             initialUrl={baseUrl}
             submitLabel="保存并继续"
-            onSaved={() =>
-              navigate(status === "authenticated" ? "/" : "/login", { replace: true })
-            }
+            onSaved={() => navigate("/", { replace: true })}
           />
         </div>
       </div>

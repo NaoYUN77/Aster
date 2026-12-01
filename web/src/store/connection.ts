@@ -1,16 +1,22 @@
 import { create } from "zustand";
 import { checkHealth, configureApi } from "@/api/client";
 import { toApiError } from "@/api/errors";
+import { connectPairLink } from "@/lib/desktop-net";
+import { looksLikePairLink, parsePairLink } from "@/lib/pair-link";
 import { platform } from "@/lib/platform";
 import {
   defaultWebBaseUrl,
   normalizeServerUrl,
   validateServerUrl,
 } from "@/lib/server-url";
-import { storageGet, storageSet } from "@/lib/storage";
+import { storageGet, storageRemove, storageSet } from "@/lib/storage";
 
 export type ConnectionTestResult =
   | { ok: true; version: string; latencyMs: number }
+  | { ok: false; message: string };
+
+export type SaveServerResult =
+  | { ok: true; url: string }
   | { ok: false; message: string };
 
 type ConnectionState = {
@@ -18,11 +24,36 @@ type ConnectionState = {
   baseUrl: string;
   needsServer: boolean;
   bootstrap: () => Promise<void>;
-  saveServerUrl: (input: string) => Promise<{ ok: true } | { ok: false; message: string }>;
+  saveServerUrl: (input: string) => Promise<SaveServerResult>;
   testConnection: (input?: string) => Promise<ConnectionTestResult>;
 };
 
 const SERVER_URL_KEY = "serverUrl";
+const PAIR_LINK_KEY = "pairLink";
+
+function pairUnsupportedMessage(): string {
+  if (platform() === "capacitor") {
+    return "Android 组网将在下一期提供，请先用桌面客户端粘贴配对链接，或填写本机开发地址";
+  }
+  return "配对链接需要在桌面客户端中使用";
+}
+
+async function startPairingTunnel(input: string): Promise<SaveServerResult> {
+  const parsed = parsePairLink(input);
+  if (!parsed.ok) return parsed;
+  if (platform() !== "tauri") {
+    return { ok: false, message: pairUnsupportedMessage() };
+  }
+  try {
+    const result = await connectPairLink(parsed.link);
+    await storageSet(SERVER_URL_KEY, result.localUrl);
+    await storageSet(PAIR_LINK_KEY, parsed.link);
+    configureApi({ baseUrl: result.localUrl });
+    return { ok: true, url: result.localUrl };
+  } catch (error) {
+    return { ok: false, message: toApiError(error).message };
+  }
+}
 
 export const useConnectionStore = create<ConnectionState>((set, get) => ({
   ready: false,
@@ -37,6 +68,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       return;
     }
 
+    // Desktop: the Rust shell restores the EasyTier tunnel during setup() and
+    // writes the loopback origin into the store. We only have to read it back.
     const stored = await storageGet(SERVER_URL_KEY);
     if (stored) {
       const validation = validateServerUrl(stored);
@@ -52,16 +85,35 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   },
 
   saveServerUrl: async (input) => {
+    if (looksLikePairLink(input)) {
+      const result = await startPairingTunnel(input);
+      if (result.ok) {
+        set({ baseUrl: result.url, needsServer: false });
+      }
+      return result;
+    }
+
     const validation = validateServerUrl(input);
     if (!validation.ok) return { ok: false, message: validation.message };
     await storageSet(SERVER_URL_KEY, validation.url);
+    await storageRemove(PAIR_LINK_KEY);
     configureApi({ baseUrl: validation.url });
     set({ baseUrl: validation.url, needsServer: false });
-    return { ok: true };
+    return { ok: true, url: validation.url };
   },
 
   testConnection: async (input) => {
-    const target = input === undefined ? get().baseUrl : normalizeServerUrl(input);
+    const raw = input === undefined ? get().baseUrl : input;
+    let target = raw;
+    if (looksLikePairLink(raw)) {
+      const started = await startPairingTunnel(raw);
+      if (!started.ok) return { ok: false, message: started.message };
+      target = started.url;
+      set({ baseUrl: started.url, needsServer: false });
+    } else if (input !== undefined) {
+      target = normalizeServerUrl(input);
+    }
+
     const validation = validateServerUrl(target);
     if (!validation.ok) return { ok: false, message: validation.message };
 

@@ -149,7 +149,7 @@ export function App() {
       if (now - lastUnauthorizedAt < 3000) return;
       lastUnauthorizedAt = now;
       useChatStore.getState().reset();
-      toast.error("服务器拒绝了请求（401）——如果你在用 tailscale serve 之外的反代，请检查它的鉴权配置");
+      toast.error("服务器拒绝了请求（401）。组网成员资格是唯一边界，请确认桌面端已通过配对链接连上，且没有额外的反代鉴权");
     });
     return () => setUnauthorizedHandler(null);
   }, []);

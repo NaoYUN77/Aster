@@ -1,9 +1,9 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { CheckCircle2, PlugZap, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
-import { validateServerUrl } from "@/lib/server-url";
+import { looksLikePairLink, parsePairLink } from "@/lib/pair-link";
+import { cn } from "@/lib/utils";
 import {
   useConnectionStore,
   type ConnectionTestResult,
@@ -30,12 +30,15 @@ export function ServerAddressForm({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
 
+  const pairPreview = useMemo(() => {
+    if (!looksLikePairLink(url)) return null;
+    const parsed = parsePairLink(url);
+    return parsed.ok ? parsed.params : null;
+  }, [url]);
+
   const runTest = async () => {
-    const validation = validateServerUrl(url);
-    if (!validation.ok) {
-      setError(validation.message);
-      setTestResult(null);
-      return;
+    if (!looksLikePairLink(url)) {
+      // validateServerUrl is applied inside testConnection for ordinary URLs.
     }
     setError(null);
     setTesting(true);
@@ -43,6 +46,7 @@ export function ServerAddressForm({
     try {
       const result = await testConnection(url);
       setTestResult(result);
+      if (!result.ok) setError(null);
     } finally {
       setTesting(false);
     }
@@ -51,11 +55,6 @@ export function ServerAddressForm({
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (saving) return;
-    const validation = validateServerUrl(url);
-    if (!validation.ok) {
-      setError(validation.message);
-      return;
-    }
     setError(null);
     setSaving(true);
     try {
@@ -64,7 +63,7 @@ export function ServerAddressForm({
         setError(result.message);
         return;
       }
-      onSaved?.(validation.url);
+      onSaved?.(result.url);
     } finally {
       setSaving(false);
     }
@@ -74,9 +73,9 @@ export function ServerAddressForm({
     <form onSubmit={save} className="space-y-3">
       <div>
         <label htmlFor="server-url" className="mb-1.5 block text-xs font-medium text-muted-foreground">
-          服务器地址
+          配对链接或服务器地址
         </label>
-        <Input
+        <textarea
           id="server-url"
           value={url}
           onChange={(event) => {
@@ -84,17 +83,35 @@ export function ServerAddressForm({
             setError(null);
             setTestResult(null);
           }}
-          placeholder="https://aster.example.com"
+          onPaste={(event) => {
+            const pasted = event.clipboardData.getData("text");
+            if (!looksLikePairLink(pasted)) return;
+            event.preventDefault();
+            const parsed = parsePairLink(pasted);
+            setUrl(parsed.ok ? parsed.link : pasted.trim());
+            setError(parsed.ok ? null : parsed.message);
+            setTestResult(null);
+          }}
+          placeholder="aster://pair?net=… 或 http://localhost:8787"
           autoCapitalize="none"
           autoCorrect="off"
           spellCheck={false}
-          inputMode="url"
-          className="font-mono text-sm"
+          rows={3}
+          className={cn(
+            "flex min-h-20 w-full resize-y rounded-md border border-input bg-card px-3 py-2 font-mono text-sm shadow-xs outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-50",
+          )}
         />
         <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-          远程服务器必须使用 <code className="font-mono">https://</code>；本机开发可用{" "}
-          <code className="font-mono">http://localhost:8787</code>。只填协议、域名和端口。
+          从服务器日志里复制 <code className="font-mono">aster://pair</code>{" "}
+          链接并粘贴到这里，桌面端会用 EasyTier 无 TUN 组网转发到本机回环地址。本机开发仍可直接填写{" "}
+          <code className="font-mono">http://localhost:8787</code>。
         </p>
+        {pairPreview && (
+          <p className="mt-1.5 text-[11px] leading-relaxed text-success">
+            已识别配对链接 · 网络 {pairPreview.networkName} · 目标 {pairPreview.targetHost}:
+            {pairPreview.targetPort}
+          </p>
+        )}
       </div>
 
       {error && (
@@ -129,7 +146,7 @@ export function ServerAddressForm({
         </Button>
         <Button type="submit" className="flex-1" disabled={saving || testing || url.trim() === ""}>
           {saving ? <Spinner /> : null}
-          {saving ? "保存中…" : submitLabel}
+          {saving ? "连接中…" : submitLabel}
         </Button>
       </div>
     </form>

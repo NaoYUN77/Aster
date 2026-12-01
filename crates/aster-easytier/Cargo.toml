@@ -1,0 +1,23 @@
+[package]
+name = "aster-easytier"
+version = "0.1.0"
+description = "Shared EasyTier --no-tun client wrapper for Aster desktop and Android"
+authors = ["Aster"]
+license = "AGPL-3.0-only"
+edition = "2024"
+rust-version = "1.85"
+
+[features]
+default = ["runtime"]
+# Pulls in easytier (the v2.6.4 crate that also builds the easytier-core binary).
+# Disable this feature to unit-test pair-link parsing and TOML rendering without compiling easytier.
+runtime = ["dep:easytier"]
+
+[dependencies]
+thiserror = "2"
+url = "2"
+
+# The compose sidecar uses easytier/easytier:v2.6.4. The published crate name at that tag is
+# `easytier` (the binary is named easytier-core). The later easytier-core 2.7+ control-plane
+# crate is a different split and is not used here, so clients stay compatible with the sidecar.
+easytier = { git = "https://github.com/EasyTier/EasyTier.git", tag = "v2.6.4", default-features = false, features = ["smoltcp"], optional = true }
