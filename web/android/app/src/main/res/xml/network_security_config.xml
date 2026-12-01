@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- EasyTier --no-tun forwards the Aster HTTP API to 127.0.0.1. Allow cleartext
+<!-- EasyTier no-TUN forwards the Aster HTTP API to 127.0.0.1. Allow cleartext
      only for loopback; do not permit cleartext to any other host. -->
 <network-security-config>
     <domain-config cleartextTrafficPermitted="true">
