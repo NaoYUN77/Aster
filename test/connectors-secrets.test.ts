@@ -35,6 +35,8 @@ test("file secrets are read by logical name and a missing file names only the it
 
 test("an unreadable secret is a safe error that does not include the path or value", async () => {
   if (typeof process.getuid === "function" && process.getuid() === 0) return;
+  // chmod 0o000 does not revoke read access on Windows; the unreadable-file path is POSIX-only.
+  if (process.platform === "win32") return;
   const { directory, provider } = await secrets({ github_client_secret: "super-secret-value" });
   try {
     await chmod(join(directory, "github_client_secret"), 0o000);
