@@ -203,6 +203,7 @@ export async function runWebMode(
         primary: { provider: config.provider, modelId: config.model },
         fallbacks: [...(config.failover?.fallbacks ?? [])],
       },
+      signal,
     });
     // Provider lifecycle events reach every client; a pool/routing rebuild re-announces the
     // model state through the same `model.changed` broadcast a manual switch uses.

@@ -32,7 +32,7 @@ import {
 } from "./model-failover.js";
 import { createModelCommandHandler } from "./model-command.js";
 import { createModelSelectionService, type ModelSelectionService } from "./model-control.js";
-import type { ModelConfigApi, ModelConfigSnapshot } from "./model-config/types.js";
+import type { ModelConfigApi, ModelConfigSnapshot, ModelRef } from "./model-config/types.js";
 import { createModelFacade } from "./model-config/registry.js";
 import {
   projectEntry,
@@ -825,10 +825,15 @@ export async function openAgent(
       }
     }
     syncCatalog = true;
+    // Track the ref the root is configured with: a routing reload swaps the pool behind the
+    // facade, but this conversation still names the ref resolved here, so reply() re-resolves
+    // the chat role before each request and reconfigures when it moved.
+    const initialModel = modelConfigService === undefined
+      ? { provider: config.provider, modelId: config.model }
+      : modelConfigService.resolveRole("chat");
+    let rootChatModel: ModelRef | undefined = modelConfigService === undefined ? undefined : initialModel;
     await root.configure({
-      model: modelConfigService === undefined
-        ? { provider: config.provider, modelId: config.model }
-        : modelConfigService.resolveRole("chat"),
+      model: initialModel,
       cwd: workingDirectory,
       instructions,
     }, context);
@@ -897,6 +902,21 @@ export async function openAgent(
       } catch (error) {
         console.error(`Memory instructions could not be refreshed: ${errorCode(error)}`);
       }
+    }
+
+    /**
+     * The chat role resolves at call time: `PUT /api/v1/model-routing` rebuilds the pool behind
+     * the facade but the root conversation keeps the ref it was configured with. Re-resolve once
+     * per request and reconfigure when the role moved; a run already in flight keeps answering on
+     * the model it started with.
+     */
+    async function syncChatModel(): Promise<void> {
+      if (modelConfigService === undefined) return;
+      const next = modelConfigService.resolveRole("chat");
+      const current = rootChatModel;
+      if (current !== undefined && next.provider === current.provider && next.modelId === current.modelId) return;
+      await root.configure({ model: next }, context);
+      rootChatModel = next;
     }
 
     /**
@@ -1209,6 +1229,8 @@ export async function openAgent(
           fields: { textBytes: Buffer.byteLength(request.text, "utf8") },
         });
         await refreshMemory();
+        // A routing change takes effect on the next request, not by interrupting a live run.
+        await syncChatModel();
         // Reminder behavior appends one host-owned line exactly once; nothing is written anywhere.
         const reminder = memory?.reminderLine();
         const asked = reminder === undefined ? request : { ...request, text: `${request.text}\n\n${reminder}` };
@@ -1311,6 +1333,11 @@ export async function openAgent(
           const cwd = join(config.dataDir, "workspace", "routines", String(input.routineId));
           await mkdir(cwd, { recursive: true });
           await target.configure({
+            // The same chat-role expression a fresh routine conversation is created with, so a
+            // routing change reaches an existing conversation on its next scheduled run too.
+            model: modelConfigService === undefined
+              ? { provider: config.provider, modelId: config.model }
+              : modelConfigService.resolveRole("chat"),
             cwd,
             compaction: { enabled: true, backgroundTokens: 0 },
             instructions: buildRoutineInstructions({

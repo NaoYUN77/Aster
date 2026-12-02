@@ -114,9 +114,15 @@ export function checkedBaseUrl(value: unknown, field: string): string {
   }
 }
 
-function checkedCatalogPath(value: unknown, field: string): string {
-  if (typeof value !== "string" || !value.startsWith("/") || value.length > MAX_CATALOG_PATH_CHARS
-    || value.includes("..") || /[\s?#]/.test(value)) {
+/**
+ * The catalog/test path is concatenated onto `baseUrl`, so it must stay a plain absolute path:
+ * a leading `//` rebases the URL onto another host, and `@`, `:` or a backslash can smuggle an
+ * authority or scheme fragment past the join (SSRF). Anything the URL parser could reinterpret
+ * — query, fragment, whitespace, dot segments — is rejected for the same reason.
+ */
+export function checkedCatalogPath(value: unknown, field: string): string {
+  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//")
+    || value.length > MAX_CATALOG_PATH_CHARS || value.includes("..") || /[\s?#@\\:]/.test(value)) {
     throw new ModelConfigError("INVALID_PROVIDER_CONFIG", `${field} must be an absolute path such as /models`);
   }
   return value;

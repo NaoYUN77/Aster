@@ -64,7 +64,8 @@ export type MockRequest = {
   errorCode?: string;
 };
 
-type Selection = { id: string; kind: "manual" | "auto" } | null;
+/** 选中的模型按 (provider, id) 精确定位：跨厂商可能出现同名 modelId。 */
+type Selection = { id: string; provider: string; kind: "manual" | "auto" } | null;
 
 export type MockConnectorStatus = "pending" | "connected" | "error" | "revoked";
 
@@ -395,7 +396,9 @@ function freshRouting(): ModelRoutingConfig {
   return {
     chat: {
       primary: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
-      fallbacks: [{ provider: "ollama", modelId: "qwen3-8b" }],
+      // 后端要求 fallback.contextWindow >= primary.contextWindow（422
+      // FALLBACK_CONTEXT_TOO_SMALL）；qwen3-8b 只有 32k，种子改用同厂商 200k 模型。
+      fallbacks: [{ provider: "anthropic", modelId: "claude-haiku-4-5" }],
     },
     subagent: null,
     dreaming: null,
@@ -589,9 +592,18 @@ function selectableById(modelId: string): ProviderAwareSelectable | undefined {
   return allSelectable().find((model) => model.id === modelId);
 }
 
+function selectableByRef(
+  provider: string,
+  modelId: string,
+): ProviderAwareSelectable | undefined {
+  return allSelectable().find(
+    (model) => model.provider === provider && model.id === modelId,
+  );
+}
+
 function activeModelRef(): ModelRef {
   if (!state.selection) return MOCK_PRIMARY;
-  const model = selectableById(state.selection.id);
+  const model = selectableByRef(state.selection.provider, state.selection.id);
   if (!model) return MOCK_PRIMARY;
   return { provider: model.provider, id: model.id, label: model.label, name: model.name };
 }
@@ -599,7 +611,9 @@ function activeModelRef(): ModelRef {
 export function mockModels(): ModelsResponse {
   const base = buildModelsResponse(state.selection);
   // fixtures.buildModelsResponse 只认识 MOCK_SELECTABLE；选中厂商池模型时补齐 current。
-  const selected = state.selection ? selectableById(state.selection.id) : undefined;
+  const selected = state.selection
+    ? selectableByRef(state.selection.provider, state.selection.id)
+    : undefined;
   const current =
     state.selection && selected
       ? {
@@ -621,16 +635,24 @@ export function mockModels(): ModelsResponse {
 }
 
 export function mockSelectModel(
-  input: { action: "select"; modelId: string } | { action: "primary" },
+  input:
+    | { action: "select"; modelId: string; provider?: string }
+    | { action: "primary" },
 ):
   | { ok: true; models: ModelsResponse; effective: "immediate" | "next_request" }
   | { ok: false; status: number; code: string; message: string } {
   if (input.action === "select") {
-    const model = selectableById(input.modelId);
+    // 与后端 select(modelId, provider ?? primaryProvider) 对齐：
+    // 带 provider → 全目录 (provider, id) 精确匹配；不带 → 只在旧目录按 id 查找，
+    // 动态厂商模型必须显式带 provider，否则 404。
+    const model =
+      input.provider !== undefined
+        ? selectableByRef(input.provider, input.modelId)
+        : MOCK_SELECTABLE.find((item) => item.id === input.modelId);
     if (!model) {
-      return { ok: false, status: 400, code: "MODEL_NOT_FOUND", message: "模型不存在" };
+      return { ok: false, status: 404, code: "MODEL_NOT_FOUND", message: "模型不存在" };
     }
-    state.selection = { id: model.id, kind: "manual" };
+    state.selection = { id: model.id, provider: model.provider, kind: "manual" };
   } else {
     state.selection = null;
   }
@@ -682,7 +704,7 @@ export function mockMessages(
 
 const REPLY_POOL = [
   "收到。这是 **MSW mock** 的回复，用于在真实后端就绪前验证 UI。\n\n- 消息列表与状态更新正常\n- 停止按钮可用\n- 历史分页按 entry cursor 工作",
-  "已处理完成。\n\n```ts\n// 选择模型不产生聊天消息，也不调用模型\nexport async function selectModel(modelId: string) {\n  return api.POST(\"/models/select\", {\n    body: { action: \"select\", modelId },\n  });\n}\n```",
+  "已处理完成。\n\n```ts\n// 选择模型不产生聊天消息，也不调用模型\nexport async function selectModel(modelId: string, provider?: string) {\n  return api.POST(\"/models/select\", {\n    body: { action: \"select\", modelId, provider },\n  });\n}\n```",
   "明白。补充两点：\n\n1. 三端共用同一份 `web/dist`\n2. 模型列表只信 `/api/v1/models`，不硬编码 id\n\n> 当前回复来自 mock，未调用真实模型。",
   "这是一个 mock 回复。你可以试试右上角的 **模型** 按钮，切换到「GLM Mock」再发一条消息，会看到一次手动模型降级的提示。",
 ];
@@ -717,7 +739,7 @@ function nextReply(text: string): { text: string; tool?: { name: string; status:
     const target = command.slice("$model".length).trim();
     const model = selectableById(target);
     if (model) {
-      state.selection = { id: model.id, kind: "manual" };
+      state.selection = { id: model.id, provider: model.provider, kind: "manual" };
       state.modelVersion += 1;
       const models = mockModels();
       emit("model.changed", { current: models.current, version: state.modelVersion });
@@ -857,7 +879,9 @@ function finishRequest(request: MockRequest): void {
   const requestedKind = state.selection?.kind ?? "primary";
 
   // 演示：手动选择的“GLM Mock”模拟不可用，由主模型回答，degraded=true。
-  const degraded = state.selection?.id === MOCK_UNSTABLE_MODEL_ID;
+  const degraded =
+    state.selection?.provider === MOCK_PRIMARY.provider &&
+    state.selection.id === MOCK_UNSTABLE_MODEL_ID;
   const actual: ModelRef = degraded ? MOCK_PRIMARY : requestedRef;
   const kind = requestedKind;
 
@@ -2445,13 +2469,16 @@ export function mockSetRouting(
       );
     }
   }
+  // 与后端 registry.setRouting 一致：每个 fallback 的 contextWindow 必须 >=
+  // chat.primary 的 contextWindow，违反 → 422 FALLBACK_CONTEXT_TOO_SMALL。
+  const primaryModel = findConfiguredModel(input.chat.primary)!;
   for (const ref of input.chat.fallbacks) {
     const model = findConfiguredModel(ref)!;
-    if (model.contextWindow < 4_096) {
+    if (model.contextWindow < primaryModel.contextWindow) {
       return fail(
-        400,
+        422,
         "FALLBACK_CONTEXT_TOO_SMALL",
-        `备选模型 ${ref.modelId} 的上下文窗口（${model.contextWindow}）过小，无法作为降级兜底`,
+        `备选模型 ${ref.provider}/${ref.modelId} 的上下文窗口（${model.contextWindow}）小于主模型（${primaryModel.contextWindow}），无法作为降级兜底`,
       );
     }
   }

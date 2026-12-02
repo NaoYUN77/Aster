@@ -22,7 +22,16 @@ import { fakeAgent, fixtureSelection } from "./http-testkit.js";
 
 const CLIENT = { "x-aster-client": "test" };
 
-type RecordedRequest = { url: string; method: string; authorization: string | null; body: string | null };
+type RecordedRequest = {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  authorization: string | null;
+  apiKey: string | null;
+  googApiKey: string | null;
+  anthropicVersion: string | null;
+  body: string | null;
+};
 
 /** A catalog entry shaped like the provider /models listing the service maps. */
 const CATALOG_ENTRY = {
@@ -38,10 +47,15 @@ const CATALOG_ENTRY = {
 
 function fetchReturning(status: number, body: unknown, requests: RecordedRequest[]) {
   return (async (input: string | URL | Request, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
     requests.push({
       url: String(input),
       method: init?.method ?? "GET",
-      authorization: new Headers(init?.headers).get("authorization"),
+      headers: Object.fromEntries(headers.entries()),
+      authorization: headers.get("authorization"),
+      apiKey: headers.get("x-api-key"),
+      googApiKey: headers.get("x-goog-api-key"),
+      anthropicVersion: headers.get("anthropic-version"),
       body: typeof init?.body === "string" ? init.body : null,
     });
     return new Response(typeof body === "string" ? body : JSON.stringify(body), {
@@ -596,6 +610,327 @@ test("mutating provider routes without X-Aster-Client are rejected 403", async (
     // Reads stay open.
     const read = await server.app.inject({ method: "GET", url: "/api/v1/providers" });
     assert.equal(read.statusCode, 200);
+  } finally {
+    await server.close();
+  }
+});
+
+test("catalogPath SSRF: crafted paths are rejected 400 before any outbound fetch", async () => {
+  const requests: RecordedRequest[] = [];
+  const server = await startServer({ fetchImpl: fetchReturning(200, { data: [CATALOG_ENTRY] }, requests) });
+  try {
+    // The userinfo trick swallows 127.0.0.1 and reaches cloud metadata; `//` rebases the URL
+    // onto another host. None of these may produce a single outbound request.
+    for (const catalogPath of [
+      "@169.254.169.254/latest/meta-data/",
+      "//evil.com/v1/models",
+      "/models@evil.com",
+      "/v1/../models",
+      "/models?raw=1",
+      "/models#frag",
+      "/m odels",
+      "/v1/models:full",
+      "\\models",
+      "models",
+    ]) {
+      const res = await server.app.inject({
+        method: "POST", url: "/api/v1/providers/test", headers: CLIENT,
+        payload: {
+          baseUrl: "http://127.0.0.1",
+          defaultApi: "openai-completions",
+          auth: { type: "none" },
+          catalogPath,
+        },
+      });
+      assert.equal(res.statusCode, 400, catalogPath);
+      assert.equal(
+        res.json<{ error: { code: string } }>().error.code,
+        "INVALID_PROVIDER_CONFIG",
+        catalogPath,
+      );
+    }
+    assert.equal(requests.length, 0, "a rejected catalogPath must not produce any outbound request");
+  } finally {
+    await server.close();
+  }
+});
+
+test("connectivity probe sends the credential header each wire protocol reads", async () => {
+  const requests: RecordedRequest[] = [];
+  // One body serving all protocols: {data:[...]} for the OpenAI/Anthropic listings,
+  // {models:[...]} for the Gemini one.
+  const server = await startServer({
+    fetchImpl: fetchReturning(200, { data: [CATALOG_ENTRY], models: [{ name: "models/m1" }] }, requests),
+  });
+  try {
+    const probe = (payload: Record<string, unknown>) => server.app.inject({
+      method: "POST", url: "/api/v1/providers/test", headers: CLIENT, payload,
+    });
+
+    for (const defaultApi of ["openai-completions", "openai-responses"]) {
+      requests.length = 0;
+      const res = await probe({
+        baseUrl: "https://gw.example.com/v1",
+        defaultApi,
+        auth: { type: "api_key", apiKey: "test-key-oai" },
+      });
+      assert.equal(res.statusCode, 200, defaultApi);
+      assert.equal(res.json<{ ok: boolean }>().ok, true, defaultApi);
+      assert.equal(requests[0]?.authorization, "Bearer test-key-oai", defaultApi);
+      assert.equal(requests[0]?.apiKey, null, defaultApi);
+      assert.equal(requests[0]?.googApiKey, null, defaultApi);
+    }
+
+    requests.length = 0;
+    const anthropic = await probe({
+      baseUrl: "https://gw.example.com",
+      defaultApi: "anthropic-messages",
+      auth: { type: "api_key", apiKey: "test-key-ant" },
+    });
+    assert.equal(anthropic.statusCode, 200);
+    assert.equal(anthropic.json<{ ok: boolean }>().ok, true);
+    assert.equal(requests[0]?.apiKey, "test-key-ant");
+    assert.equal(requests[0]?.anthropicVersion, "2023-06-01");
+    assert.equal(requests[0]?.authorization, null);
+    assert.equal(requests[0]?.googApiKey, null);
+
+    requests.length = 0;
+    const google = await probe({
+      baseUrl: "https://gw.example.com/v1beta",
+      defaultApi: "google-generative-ai",
+      auth: { type: "api_key", apiKey: "test-key-ggl" },
+      testModelId: "m1",
+    });
+    assert.equal(google.statusCode, 200);
+    const googleBody = google.json<{ ok: boolean; discoveredModels?: number }>();
+    assert.equal(googleBody.ok, true);
+    assert.equal(googleBody.discoveredModels, 1);
+    assert.equal(requests[0]?.googApiKey, "test-key-ggl");
+    assert.equal(requests[0]?.authorization, null);
+    assert.equal(requests[0]?.apiKey, null);
+
+    // The full "models/<id>" spelling matches the same listing entry.
+    const fullName = await probe({
+      baseUrl: "https://gw.example.com/v1beta",
+      defaultApi: "google-generative-ai",
+      auth: { type: "none" },
+      testModelId: "models/m1",
+    });
+    assert.equal(fullName.json<{ ok: boolean }>().ok, true);
+    const missing = await probe({
+      baseUrl: "https://gw.example.com/v1beta",
+      defaultApi: "google-generative-ai",
+      auth: { type: "none" },
+      testModelId: "not-listed",
+    });
+    assert.equal(missing.json<{ ok: boolean; errorCode?: string }>().errorCode, "MODEL_NOT_FOUND");
+
+    // Without a key no credential header goes out — anthropic-version is protocol metadata,
+    // not a credential, so it is still sent.
+    for (const [defaultApi, header] of [
+      ["openai-completions", "authorization"],
+      ["anthropic-messages", "x-api-key"],
+      ["google-generative-ai", "x-goog-api-key"],
+    ] as const) {
+      requests.length = 0;
+      const res = await probe({
+        baseUrl: "https://gw.example.com/v1",
+        defaultApi,
+        auth: { type: "none" },
+      });
+      assert.equal(res.statusCode, 200, defaultApi);
+      assert.equal(requests[0]?.headers[header] ?? null, null, `${defaultApi} sent ${header}`);
+    }
+    assert.equal(requests.at(-1)?.googApiKey, null);
+    requests.length = 0;
+    await probe({ baseUrl: "https://gw.example.com", defaultApi: "anthropic-messages", auth: { type: "none" } });
+    assert.equal(requests[0]?.anthropicVersion, "2023-06-01");
+
+    requests.length = 0;
+    const badApi = await probe({
+      baseUrl: "http://127.0.0.1",
+      defaultApi: "bogus-api",
+      auth: { type: "none" },
+    });
+    assert.equal(badApi.statusCode, 400);
+    assert.equal(badApi.json<{ error: { code: string } }>().error.code, "INVALID_PROVIDER_CONFIG");
+    assert.equal(requests.length, 0);
+  } finally {
+    await server.close();
+  }
+});
+
+test("malformed auth blocks fail 400 on create, patch and the dry-run probe", async () => {
+  const requests: RecordedRequest[] = [];
+  const server = await startServer({ fetchImpl: fetchReturning(200, { data: [CATALOG_ENTRY] }, requests) });
+  try {
+    const malformed = [
+      undefined,
+      null,
+      "api-key",
+      { type: "api_key" },
+      { type: "api_key", apiKey: "" },
+      { type: "api_key", apiKey: "   " },
+      { type: "api_key", apiKey: 42 },
+      { type: "api_key", apiKey: "k", envVar: "GW_KEY" },
+      { type: "api_key", envVar: "lower case" },
+      { type: "oauth", apiKey: "k" },
+      {},
+    ];
+    let index = 0;
+    for (const auth of malformed) {
+      index += 1;
+      const res = await server.app.inject({
+        method: "POST", url: "/api/v1/providers", headers: CLIENT,
+        payload: {
+          id: `bad-auth-${index}`,
+          baseUrl: "http://127.0.0.1:11434/v1",
+          ...(auth === undefined ? {} : { auth }),
+        },
+      });
+      assert.equal(res.statusCode, 400, JSON.stringify(auth));
+      assert.equal(res.json<{ error: { code: string } }>().error.code, "INVALID_PROVIDER_CONFIG", JSON.stringify(auth));
+
+      const probe = await server.app.inject({
+        method: "POST", url: "/api/v1/providers/test", headers: CLIENT,
+        payload: {
+          baseUrl: "http://127.0.0.1:11434/v1",
+          defaultApi: "openai-completions",
+          ...(auth === undefined ? {} : { auth }),
+        },
+      });
+      assert.equal(probe.statusCode, 400, `probe ${JSON.stringify(auth)}`);
+      assert.equal(probe.json<{ error: { code: string } }>().error.code, "INVALID_PROVIDER_CONFIG", `probe ${JSON.stringify(auth)}`);
+    }
+    assert.equal(requests.length, 0, "a rejected auth block must not reach the probe");
+
+    const created = await server.app.inject({
+      method: "POST", url: "/api/v1/providers", headers: CLIENT,
+      payload: { id: "patch-auth", baseUrl: "http://127.0.0.1:11434/v1", auth: { type: "none" } },
+    });
+    assert.equal(created.statusCode, 201);
+    const patched = await server.app.inject({
+      method: "PATCH", url: "/api/v1/providers/patch-auth", headers: CLIENT,
+      payload: { auth: { type: "api_key", apiKey: "" } },
+    });
+    assert.equal(patched.statusCode, 400);
+    assert.equal(patched.json<{ error: { code: string } }>().error.code, "INVALID_PROVIDER_CONFIG");
+  } finally {
+    await server.close();
+  }
+});
+
+test("PATCH cannot disable a routing-referenced provider nor drop its referenced models", async () => {
+  const server = await startServer();
+  try {
+    const created = await server.app.inject({
+      method: "POST", url: "/api/v1/providers", headers: CLIENT,
+      payload: {
+        id: "routed-gw",
+        baseUrl: "http://127.0.0.1:9100/v1",
+        auth: { type: "none" },
+        models: [
+          { id: "m1", api: "openai-completions", contextWindow: 200_000, maxTokens: 8_192 },
+          { id: "m2", api: "openai-completions", contextWindow: 200_000, maxTokens: 8_192 },
+        ],
+      },
+    });
+    assert.equal(created.statusCode, 201);
+    const routed = await server.app.inject({
+      method: "PUT", url: "/api/v1/model-routing", headers: CLIENT,
+      payload: {
+        chat: {
+          primary: { provider: "openai", modelId: "gpt-4o-mini" },
+          fallbacks: [{ provider: "routed-gw", modelId: "m1" }],
+        },
+        subagent: null,
+        dreaming: null,
+        compaction: null,
+      },
+    });
+    assert.equal(routed.statusCode, 200);
+
+    const disable = await server.app.inject({
+      method: "PATCH", url: "/api/v1/providers/routed-gw", headers: CLIENT,
+      payload: { enabled: false },
+    });
+    assert.equal(disable.statusCode, 409);
+    assert.equal(disable.json<{ error: { code: string } }>().error.code, "PROVIDER_IN_USE");
+
+    const drop = await server.app.inject({
+      method: "PATCH", url: "/api/v1/providers/routed-gw", headers: CLIENT,
+      payload: { models: [{ id: "m2", api: "openai-completions", contextWindow: 200_000, maxTokens: 8_192 }] },
+    });
+    assert.equal(drop.statusCode, 409);
+    assert.equal(drop.json<{ error: { code: string } }>().error.code, "PROVIDER_IN_USE");
+
+    // The rejected patches did not land: the provider is still enabled and still lists m1.
+    const listed = await server.app.inject({ method: "GET", url: "/api/v1/providers" });
+    const gw = listed.json<{
+      items: Array<{ id: string; enabled: boolean; models: Array<{ id: string }> }>;
+    }>().items.find((item) => item.id === "routed-gw");
+    assert.equal(gw?.enabled, true);
+    assert.deepEqual(gw?.models.map((model) => model.id), ["m1", "m2"]);
+
+    // Unrelated fields still patch, and an unreferenced provider disables fine.
+    const relabel = await server.app.inject({
+      method: "PATCH", url: "/api/v1/providers/routed-gw", headers: CLIENT,
+      payload: { label: "Still Routed" },
+    });
+    assert.equal(relabel.statusCode, 200);
+
+    const free = await server.app.inject({
+      method: "POST", url: "/api/v1/providers", headers: CLIENT,
+      payload: {
+        id: "free-gw",
+        baseUrl: "http://127.0.0.1:9200/v1",
+        auth: { type: "none" },
+        models: [{ id: "m1", api: "openai-completions", contextWindow: 200_000, maxTokens: 8_192 }],
+      },
+    });
+    assert.equal(free.statusCode, 201);
+    const disableFree = await server.app.inject({
+      method: "PATCH", url: "/api/v1/providers/free-gw", headers: CLIENT,
+      payload: { enabled: false },
+    });
+    assert.equal(disableFree.statusCode, 200);
+    assert.equal(disableFree.json<{ provider: { enabled: boolean } }>().provider.enabled, false);
+  } finally {
+    await server.close();
+  }
+});
+
+test("PATCH models preserves an entry's explicit origin instead of stamping manual", async () => {
+  const server = await startServer();
+  try {
+    const created = await server.app.inject({
+      method: "POST", url: "/api/v1/providers", headers: CLIENT,
+      payload: {
+        id: "origin-keep",
+        baseUrl: "http://127.0.0.1:9100/v1",
+        auth: { type: "none" },
+        models: [{ id: "m1", api: "openai-completions", contextWindow: 128_000, maxTokens: 8_192 }],
+      },
+    });
+    assert.equal(created.statusCode, 201);
+
+    const patched = await server.app.inject({
+      method: "PATCH", url: "/api/v1/providers/origin-keep", headers: CLIENT,
+      payload: {
+        models: [
+          { id: "m1", api: "openai-completions", contextWindow: 128_000, maxTokens: 8_192, origin: "catalog" },
+          { id: "m2", api: "openai-completions", contextWindow: 128_000, maxTokens: 8_192, origin: "preset" },
+          { id: "m3", api: "openai-completions", contextWindow: 128_000, maxTokens: 8_192 },
+        ],
+      },
+    });
+    assert.equal(patched.statusCode, 200);
+    const models = patched.json<{
+      provider: { models: Array<{ id: string; origin?: string }> };
+    }>().provider.models;
+    assert.equal(models.find((model) => model.id === "m1")?.origin, "catalog");
+    assert.equal(models.find((model) => model.id === "m2")?.origin, "preset");
+    assert.equal(models.find((model) => model.id === "m3")?.origin, "manual");
   } finally {
     await server.close();
   }

@@ -52,22 +52,50 @@ export const PRESET_CATEGORY_LABEL: Record<ProviderPreset["category"], string> =
 
 const PROVIDER_ID_PATTERN = /^[a-z][a-z0-9-]{0,23}$/;
 
-function suggestProviderId(presetId: string): string {
+/**
+ * 后端编译期内置厂商 id（src/providers.ts PROVIDERS）：动态厂商与之同名会被
+ * isProviderId 判为已注册 → 409 PROVIDER_ID_CONFLICT。预设 id 恰好是内置 id 时
+ * 建议名加 -custom 后缀避开；最长 "moonshotai-cn" + "-custom" = 20 字符，仍合法。
+ */
+const RESERVED_PROVIDER_IDS = new Set([
+  "openai",
+  "anthropic",
+  "google",
+  "deepseek",
+  "xai",
+  "mistral",
+  "groq",
+  "moonshotai",
+  "moonshotai-cn",
+  "minimax",
+  "zai",
+  "openrouter",
+]);
+
+// 导出供单元测试断言内置 id 的 -custom 后缀避让（ProviderEditorDialog.test.tsx）。
+export function suggestProviderId(presetId: string): string {
   const cleaned = presetId
     .replace(/^custom-/, "")
     .toLowerCase()
     .replace(/[^a-z0-9-]/g, "-")
     .replace(/^[^a-z]+/, "")
     .slice(0, 24);
-  return PROVIDER_ID_PATTERN.test(cleaned) ? cleaned : "my-provider";
+  const base = PROVIDER_ID_PATTERN.test(cleaned) ? cleaned : "my-provider";
+  return RESERVED_PROVIDER_IDS.has(base) ? `${base}-custom` : base;
 }
 
-type ModelRow = {
+export type ModelRow = {
   id: string;
   name: string;
   api: SupportedApi;
   contextWindow: string;
   maxTokens: string;
+  /** 表格不展示的模型元数据：preset/catalog 模型保存时原样带回，否则被抹掉。 */
+  reasoning?: ConfiguredModel["reasoning"];
+  input?: ConfiguredModel["input"];
+  cost?: ConfiguredModel["cost"];
+  compat?: ConfiguredModel["compat"];
+  origin?: ConfiguredModel["origin"];
 };
 
 type FormState = {
@@ -87,14 +115,46 @@ type FormState = {
   catalogPath: string;
 };
 
-function rowsFromModels(models: ConfiguredModel[]): ModelRow[] {
+// 导出供单元测试直接做行 ↔ 契约模型转换的往返断言（ProviderEditorDialog.test.tsx）。
+export function rowsFromModels(models: ConfiguredModel[]): ModelRow[] {
   return models.map((model) => ({
     id: model.id,
     name: model.name ?? "",
     api: model.api,
     contextWindow: String(model.contextWindow),
     maxTokens: String(model.maxTokens),
+    ...(model.reasoning !== undefined ? { reasoning: model.reasoning } : {}),
+    ...(model.input !== undefined ? { input: model.input } : {}),
+    ...(model.cost !== undefined ? { cost: model.cost } : {}),
+    ...(model.compat !== undefined ? { compat: model.compat } : {}),
+    ...(model.origin !== undefined ? { origin: model.origin } : {}),
   }));
+}
+
+/**
+ * 行 → ConfiguredModel：可编辑字段从表单值解析，其余元数据透传；
+ * 「添加模型」新建的行没有 origin，按手动录入标记为 manual。
+ */
+export function modelsFromRows(rows: ModelRow[]): {
+  models: ConfiguredModel[];
+  valid: boolean;
+} {
+  const models: ConfiguredModel[] = rows
+    .filter((row) => row.id.trim() !== "")
+    .map((row) => ({
+      id: row.id.trim(),
+      ...(row.name.trim() !== "" ? { name: row.name.trim() } : {}),
+      api: row.api,
+      contextWindow: Math.max(0, Number.parseInt(row.contextWindow, 10) || 0),
+      maxTokens: Math.max(0, Number.parseInt(row.maxTokens, 10) || 0),
+      ...(row.reasoning !== undefined ? { reasoning: row.reasoning } : {}),
+      ...(row.input !== undefined ? { input: row.input } : {}),
+      ...(row.cost !== undefined ? { cost: row.cost } : {}),
+      ...(row.compat !== undefined ? { compat: row.compat } : {}),
+      origin: row.origin ?? "manual",
+    }));
+  const valid = models.every((model) => model.contextWindow > 0 && model.maxTokens > 0);
+  return { models, valid };
 }
 
 function formFromPreset(preset: ProviderPreset): FormState {
@@ -256,17 +316,7 @@ export function ProviderEditorDialog({
 
   const parseModels = (): { models: ConfiguredModel[]; valid: boolean } => {
     if (!form) return { models: [], valid: true };
-    const rows = form.models.filter((row) => row.id.trim() !== "");
-    const models: ConfiguredModel[] = rows.map((row) => ({
-      id: row.id.trim(),
-      ...(row.name.trim() !== "" ? { name: row.name.trim() } : {}),
-      api: row.api,
-      contextWindow: Math.max(0, Number.parseInt(row.contextWindow, 10) || 0),
-      maxTokens: Math.max(0, Number.parseInt(row.maxTokens, 10) || 0),
-      origin: "manual",
-    }));
-    const valid = models.every((model) => model.contextWindow > 0 && model.maxTokens > 0);
-    return { models, valid };
+    return modelsFromRows(form.models);
   };
 
   const baseFieldsValid = (() => {

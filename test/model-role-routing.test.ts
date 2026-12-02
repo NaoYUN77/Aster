@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { openAgent } from "../src/agent.js";
+import { readConfig } from "../src/config.js";
 import { ModelConfigError, ModelConfigService } from "../src/model-config/index.js";
+import { validateProviderConfig, type CustomProviderDeclaration } from "../src/provider-config.js";
+import { PROVIDER_IDS } from "../src/providers.js";
+import { withMemoryOff } from "./support/memory-off.js";
 import type {
   ModelConfigApi,
   ModelConfigSnapshot,
@@ -251,5 +258,159 @@ test("dynamicProviderIds tracks only enabled dynamic providers", async () => {
     assert.equal(service.dynamicProviderIds().has("openai"), false, "env provider is not dynamic");
   } finally {
     await close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Agent-level regression (P0-2): the root conversation must follow a chat
+// routing change instead of keeping the model it was configured with at
+// startup. Real `openAgent`, real local stub gateways.
+// ---------------------------------------------------------------------------
+
+type SeenRequest = {
+  readonly method: string;
+  readonly url: string;
+  readonly authorization?: string;
+  readonly body: string;
+};
+
+type Route = (response: ServerResponse, body: string) => void;
+
+/** A stand-in provider gateway: it records what it is asked and answers in kind. */
+async function startGateway(routes: Record<string, Route>) {
+  const seen: SeenRequest[] = [];
+  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      const header = request.headers["authorization"];
+      const authorization = Array.isArray(header) ? header[0] : header;
+      seen.push({
+        method: request.method ?? "",
+        url: request.url ?? "",
+        ...(authorization === undefined ? {} : { authorization }),
+        body,
+      });
+      const route = routes[(request.url ?? "").split("?")[0]!];
+      if (route === undefined) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end("{}");
+        return;
+      }
+      route(response, body);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    seen,
+    completions: () => seen.filter((request) => request.url === "/v1/chat/completions"),
+    close: () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
+  };
+}
+
+/** The `/v1/models` JSON catalog the OpenAI-compatible gateway shape answers with. */
+function modelsCatalog(response: ServerResponse): void {
+  response.writeHead(200, { "content-type": "application/json" });
+  response.end(JSON.stringify({
+    data: [{
+      id: "m1",
+      display_name: "Stub Model One",
+      context_window: 128_000,
+      max_output_tokens: 8_192,
+      native_endpoints: ["/v1/chat/completions"],
+      modalities: ["text"],
+    }],
+  }));
+}
+
+/** SSE, as an OpenAI-compatible endpoint streams a one-word answer. */
+function streamChat(response: ServerResponse): void {
+  response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+  const chunk = (delta: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    `data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: null }], ...extra })}\n\n`;
+  response.write(chunk({ role: "assistant", content: "" }));
+  response.write(chunk({ content: "pong" }));
+  response.write(`data: ${JSON.stringify({
+    id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "m1",
+    choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+    usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 },
+  })}\n\n`);
+  response.write("data: [DONE]\n\n");
+  response.end();
+}
+
+function declarationOf(provider: Record<string, unknown>): CustomProviderDeclaration {
+  const result = validateProviderConfig({ providers: [provider] }, PROVIDER_IDS);
+  assert.equal(result.error, undefined);
+  return result.providers[0]!;
+}
+
+test("openAgent reply follows a chat.primary routing change on the next request", async () => {
+  const gatewayA = await startGateway({
+    "/v1/models": (response) => modelsCatalog(response),
+    "/v1/chat/completions": (response) => streamChat(response),
+  });
+  const gatewayB = await startGateway({
+    "/v1/models": (response) => modelsCatalog(response),
+    "/v1/chat/completions": (response) => streamChat(response),
+  });
+  const dataDir = await mkdtemp(join(tmpdir(), "aster-role-routing-agent-"));
+  let app: Awaited<ReturnType<typeof openAgent>> | undefined;
+  try {
+    // Two declared providers with equally sized models: a primary swap is always legal.
+    const stubModel = {
+      id: "m1",
+      api: "openai-completions",
+      contextWindow: 128_000,
+      maxTokens: 8_192,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+    const declarations = [
+      declarationOf({ id: "gw-a", baseUrl: gatewayA.baseUrl, apiKeyEnv: "MAGPIE_A_KEY", models: [stubModel] }),
+      declarationOf({ id: "gw-b", baseUrl: gatewayB.baseUrl, apiKeyEnv: "MAGPIE_B_KEY", models: [stubModel] }),
+    ];
+    const env = {
+      WEB_OWNER_ID: "1",
+      MODEL_PROVIDER: "gw-a",
+      MODEL_ID: "m1",
+      MAGPIE_A_KEY: "gateway-a-key",
+      MAGPIE_B_KEY: "gateway-b-key",
+      DATA_DIR: dataDir,
+    };
+    const config = withMemoryOff(readConfig(env, declarations));
+    const service = await ModelConfigService.create({
+      dataDir,
+      env,
+      customProviders: declarations,
+      defaults: { primary: { provider: "gw-a", modelId: "m1" }, fallbacks: [] },
+    });
+    // The service owns the pool; the `models` argument is unused in this wiring.
+    app = await openAgent(config, undefined, undefined, { modelConfig: service });
+    const ask = (id: string) => app!.reply({
+      requestId: `web:test:${id}`,
+      conversationId: "owner",
+      senderId: "1",
+      text: "ping",
+    }, new AbortController().signal);
+
+    assert.equal(await ask("1"), "pong");
+    assert.equal(gatewayA.completions().length, 1, "the first reply did not reach gw-a");
+    assert.equal(gatewayB.completions().length, 0, "gw-b was called before the routing change");
+
+    await service.setRouting(routing({
+      chat: { primary: { provider: "gw-b", modelId: "m1" }, fallbacks: [] },
+    }));
+
+    assert.equal(await ask("2"), "pong");
+    assert.equal(gatewayB.completions().length, 1, "the second reply did not reach the new primary");
+    assert.equal(gatewayA.completions().length, 1, "the retired primary was called again");
+  } finally {
+    await app?.close();
+    await gatewayA.close();
+    await gatewayB.close();
+    await rm(dataDir, { recursive: true, force: true });
   }
 });

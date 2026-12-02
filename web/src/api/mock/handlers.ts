@@ -118,11 +118,16 @@ export const handlers = [
   http.post(`${API}/models/select`, async ({ request }) => {
     await delay(220);
     const body = (await request.json().catch(() => null)) as
-      | { action?: unknown; modelId?: unknown }
+      | { action?: unknown; modelId?: unknown; provider?: unknown }
       | null;
 
     if (body?.action === "select" && typeof body.modelId === "string") {
-      const result = mockSelectModel({ action: "select", modelId: body.modelId });
+      const result = mockSelectModel({
+        action: "select",
+        modelId: body.modelId,
+        // 动态厂商模型必须带 provider 才能命中（与后端 select 语义一致）。
+        ...(typeof body.provider === "string" ? { provider: body.provider } : {}),
+      });
       if (!result.ok) {
         return apiError(result.code, result.message, result.status);
       }

@@ -14,6 +14,8 @@ import {
   MAX_MODELS,
   PROVIDER_ID,
   SUPPORTED_APIS,
+  type CompatDeclaration,
+  type CustomModelDeclaration,
   type CustomProviderDeclaration,
 } from "../provider-config.js";
 import {
@@ -49,6 +51,7 @@ import type {
   ModelRole,
   ModelRoutingConfig,
   ModelRoutingUpdate,
+  ProviderAuthInput,
   ProviderAuthView,
   ProviderCreateInput,
   ProviderPreset,
@@ -86,6 +89,8 @@ export type ModelConfigServiceOptions = {
   readonly defaults: { primary: ModelRef; fallbacks: ModelRef[] };
   /** Injected fetch for the tester and catalog refresh; defaults to the global fetch. */
   readonly fetchFn?: typeof fetch;
+  /** Shutdown signal forwarded to the boot-time catalog fetches. */
+  readonly signal?: AbortSignal;
   readonly log?: (line: string) => void;
 };
 
@@ -151,6 +156,37 @@ function copyConfigured(model: ConfiguredModel): ConfiguredModel {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Runtime guard for the auth block. Handlers cast request bodies to the input types, so a
+ * malformed shape — missing, null, an unknown type, both or neither credential key — would
+ * otherwise crash the credential plumbing as a 500 instead of failing as a 400 here.
+ */
+function validateAuthInput(value: unknown, field: string): ProviderAuthInput {
+  if (!isRecord(value) || typeof value.type !== "string") {
+    throw new ModelConfigError("INVALID_PROVIDER_CONFIG", `${field} must be an object with a type`);
+  }
+  if (value.type === "none") return { type: "none" };
+  if (value.type !== "api_key") {
+    throw new ModelConfigError("INVALID_PROVIDER_CONFIG", `${field}.type must be api_key or none`);
+  }
+  const hasKey = "apiKey" in value;
+  const hasEnv = "envVar" in value;
+  if (hasKey === hasEnv) {
+    throw new ModelConfigError("INVALID_PROVIDER_CONFIG", `${field} must carry exactly one of apiKey or envVar`);
+  }
+  if (hasKey) {
+    if (typeof value.apiKey !== "string" || value.apiKey.trim() === "") {
+      throw new ModelConfigError("INVALID_PROVIDER_CONFIG", `${field}.apiKey must be a non-empty string`);
+    }
+    return { type: "api_key", apiKey: value.apiKey };
+  }
+  return { type: "api_key", envVar: validateEnvVarName(value.envVar, `${field}.envVar`) };
+}
+
 /**
  * One service over three persisted files: `model-providers.json` (configured providers, no
  * secrets), `model-secrets.json` (the only place a key rests) and `model-routing.json` (role
@@ -176,6 +212,8 @@ export class ModelConfigService implements ModelConfigApi {
   readonly #facade: { readonly models: Models; swap(next: Models): void };
   #pool: MutableModels;
   #routing: ModelRoutingConfig;
+  /** Declared provider id → models the boot-time catalog fetch returned (P0-4 / AC-08). */
+  readonly #catalogModels = new Map<string, Model<Api>[]>();
   readonly #reloadListeners = new Set<(snapshot: ModelConfigSnapshot) => void>();
   readonly #providerListeners = new Set<(event: ProvidersChangedEvent) => void>();
 
@@ -201,7 +239,44 @@ export class ModelConfigService implements ModelConfigApi {
   }
 
   static async create(options: ModelConfigServiceOptions): Promise<ModelConfigService> {
-    return new ModelConfigService(options);
+    const service = new ModelConfigService(options);
+    await service.#fetchDeclaredCatalogs(options.signal);
+    return service;
+  }
+
+  /**
+   * Boot-time catalog read for every declaration carrying a `catalog` block — the coverage
+   * the legacy `refreshProviderCatalogs` path gave `providers.json`, now applied to the
+   * service's own pool. A gateway that cannot be read is logged and left with an empty
+   * catalog rather than bricking boot: declared models still load, and the provider's own
+   * `fetchModels` hook can retry the listing on demand. Anything that is not a CatalogError
+   * is a bug and still propagates.
+   */
+  async #fetchDeclaredCatalogs(signal: AbortSignal | undefined): Promise<void> {
+    let attempted = false;
+    for (const declaration of this.#custom) {
+      if (declaration.catalog === undefined) continue;
+      attempted = true;
+      const apiKey = this.#env[declaration.apiKeyEnv]?.trim() || undefined;
+      try {
+        const result = await fetchCatalogModels(declaration, {
+          ...(apiKey === undefined ? {} : { apiKey }),
+          ...(this.#fetchFn === undefined ? {} : { fetch: this.#fetchFn }),
+          ...(signal === undefined ? {} : { signal }),
+        });
+        this.#catalogModels.set(declaration.id, [...result.models]);
+        for (const reason of result.skipped) {
+          this.#log(`Provider ${declaration.id} ignored a catalog entry: ${reason}`);
+        }
+      } catch (error) {
+        // CatalogError messages are credential-free by construction, so they are safe to log.
+        if (!(error instanceof CatalogError)) throw error;
+        this.#log(`Model catalog for provider ${declaration.id} could not be read at startup: ${error.message}`);
+      }
+    }
+    // Fold the fetched models into the pool and views; a no-catalog configuration skips the
+    // extra build entirely.
+    if (attempted) this.#rebuild();
   }
 
   // ------------------------------------------------------------------ views
@@ -294,7 +369,13 @@ export class ModelConfigService implements ModelConfigApi {
         hasCredential: this.#hasEnv(info.envVar),
       },
       ...(info.catalogPath === undefined ? {} : { catalog: { path: info.catalogPath } }),
-      models: info.models.map(copyConfigured),
+      // Fetched catalog entries follow the declared models; a declared id always wins.
+      models: [
+        ...info.models.map(copyConfigured),
+        ...(this.#catalogModels.get(info.id) ?? [])
+          .filter((model) => info.models.every((declared) => declared.id !== model.id))
+          .map((model) => modelToConfigured(model, "catalog")),
+      ],
       updatedAt: this.#bootedAt,
     };
   }
@@ -394,8 +475,43 @@ export class ModelConfigService implements ModelConfigApi {
   #envProvider(id: string) {
     if (isProviderId(id)) return PROVIDERS[id].create();
     const declaration = findCustomProvider(this.#custom, id);
-    if (declaration !== undefined) return createCustomProvider(declaration);
+    if (declaration !== undefined) return createCustomProvider(this.#withCatalogModels(declaration));
     throw new ConfigurationError(`Routing names a provider that is not known: ${id}`);
+  }
+
+  /**
+   * The declaration the pool is built from: the operator's own models plus whatever the
+   * boot-time catalog fetch returned, folded back into `CustomModelDeclaration` entries.
+   * Declared models keep their identity on an id collision — a fetched row never shadows them.
+   */
+  #withCatalogModels(declaration: CustomProviderDeclaration): CustomProviderDeclaration {
+    const fetched = this.#catalogModels.get(declaration.id);
+    if (fetched === undefined || fetched.length === 0) return declaration;
+    const declaredIds = new Set(declaration.models.map((model) => model.id));
+    const extra: CustomModelDeclaration[] = [];
+    for (const model of fetched) {
+      if (declaredIds.has(model.id)) continue;
+      extra.push({
+        id: model.id,
+        name: model.name,
+        api: model.api as SupportedApi,
+        contextWindow: model.contextWindow,
+        maxTokens: model.maxTokens,
+        reasoning: model.reasoning,
+        input: [...model.input] as ModelModality[],
+        // The declaration keeps the four billing rates only — the same projection
+        // `modelToConfigured` applies on the way into views.
+        cost: {
+          input: model.cost.input,
+          output: model.cost.output,
+          cacheRead: model.cost.cacheRead,
+          cacheWrite: model.cost.cacheWrite,
+        },
+        ...(model.compat === undefined ? {} : { compat: model.compat as unknown as CompatDeclaration }),
+      });
+    }
+    if (extra.length === 0) return declaration;
+    return { ...declaration, models: [...declaration.models, ...extra] };
   }
 
   #buildPool(): MutableModels {
@@ -601,7 +717,8 @@ export class ModelConfigService implements ModelConfigApi {
     return stored;
   }
 
-  async #applyAuth(id: string, auth: ProviderCreateInput["auth"]): Promise<StoredAuth> {
+  async #applyAuth(id: string, input: ProviderCreateInput["auth"]): Promise<StoredAuth> {
+    const auth = validateAuthInput(input, "auth");
     if (auth.type === "none") {
       await this.#secrets.delete(id);
       return { type: "none" };
@@ -610,9 +727,8 @@ export class ModelConfigService implements ModelConfigApi {
       await this.#secrets.set(id, auth.apiKey);
       return { type: "api_key", mode: "stored", hint: maskApiKey(auth.apiKey) };
     }
-    const envVar = validateEnvVarName(auth.envVar, "auth.envVar");
     await this.#secrets.delete(id);
-    return { type: "api_key", mode: "env", envVar };
+    return { type: "api_key", mode: "env", envVar: auth.envVar };
   }
 
   async createProvider(input: ProviderCreateInput): Promise<ProviderRecordView> {
@@ -705,9 +821,31 @@ export class ModelConfigService implements ModelConfigApi {
     const catalog = patch.catalog === undefined
       ? stored.catalog
       : validateCatalogOption(patch.catalog, "catalog");
+    // A caller may echo an origin tag back (preset, catalog); only a tagless entry counts as
+    // manual. Stamping every model "manual" would rewrite history the catalog refresh checks.
     const models = patch.models === undefined
       ? stored.models
-      : validateConfiguredModels(patch.models, "models").map((model) => ({ ...model, origin: "manual" as const }));
+      : validateConfiguredModels(patch.models, "models").map((model) => ({ ...model, origin: model.origin ?? "manual" }));
+    const enabled = patch.enabled ?? stored.enabled;
+    // Routing protection, evaluated against the post-patch provider: disabling a provider the
+    // routing still names, or dropping a model the routing resolves, would break the live chain.
+    const referenced = this.#routingRefs(this.#routing).filter((ref) => ref.provider === id);
+    if (!enabled && referenced.length > 0) {
+      const ref = referenced[0]!;
+      throw new ModelConfigError(
+        "PROVIDER_IN_USE",
+        `Provider ${id} is used by the model routing (${ref.provider}/${ref.modelId}) and cannot be disabled`,
+      );
+    }
+    if (patch.models !== undefined) {
+      const dropped = referenced.find((ref) => !models.some((model) => model.id === ref.modelId));
+      if (dropped !== undefined) {
+        throw new ModelConfigError(
+          "PROVIDER_IN_USE",
+          `Provider ${id} is used by the model routing (${dropped.provider}/${dropped.modelId}); the models patch cannot remove it`,
+        );
+      }
+    }
     // An omitted auth block keeps the stored credential untouched; a replacement swaps mode and
     // rotates or deletes the secret row accordingly.
     const auth = patch.auth === undefined ? stored.auth : await this.#applyAuth(id, patch.auth);
@@ -715,7 +853,7 @@ export class ModelConfigService implements ModelConfigApi {
       id: stored.id,
       presetId,
       label,
-      enabled: patch.enabled ?? stored.enabled,
+      enabled,
       baseUrl,
       ...(apiBaseUrls === undefined ? {} : { apiBaseUrls }),
       defaultApi,
@@ -758,11 +896,12 @@ export class ModelConfigService implements ModelConfigApi {
   }
 
   async testProvider(input: ProviderTestInput): Promise<ProviderTestResult> {
-    const apiKey = input.auth.type === "none"
+    const auth = validateAuthInput(input.auth, "auth");
+    const apiKey = auth.type === "none"
       ? undefined
-      : "apiKey" in input.auth
-        ? input.auth.apiKey
-        : this.#env[input.auth.envVar]?.trim() || undefined;
+      : "apiKey" in auth
+        ? auth.apiKey
+        : this.#env[auth.envVar]?.trim() || undefined;
     return testProviderEndpoint(
       {
         baseUrl: input.baseUrl,
