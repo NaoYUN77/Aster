@@ -120,7 +120,7 @@ function EmptyState() {
         </p>
         <p className="mt-3 text-xs text-text-muted">
           左下角可随时切换模型，或发送{" "}
-          <code className="rounded border border-border bg-chip px-1.5 py-0.5 font-mono text-foreground">
+          <code className="rounded-md border border-chip-border/80 bg-chip px-1.5 py-0.5 font-mono text-[11.5px] text-foreground">
             $model
           </code>{" "}
           命令。

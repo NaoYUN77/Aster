@@ -1,11 +1,21 @@
-import { SUPPORTED_APIS } from "../provider-config.js";
+import {
+  MAX_CONTEXT_WINDOW,
+  MAX_OUTPUT_TOKENS,
+  MODEL_ID,
+  SUPPORTED_APIS,
+} from "../provider-config.js";
 import { checkedBaseUrl, checkedCatalogPath, ModelConfigError } from "./store.js";
-import type { ProviderTestResult, SupportedApi } from "./types.js";
+import type { DynamicModelEntry, ModelModality, ProviderTestResult, SupportedApi } from "./types.js";
 
 const TEST_TIMEOUT_MS = 10_000;
 const DEFAULT_TEST_PATH = "/models";
 const ANTHROPIC_VERSION = "2023-06-01";
 const GOOGLE_NAME_PREFIX = "models/";
+const MAX_DISCOVERED_MODELS = 200;
+const SAMPLE_MODEL_LIMIT = 5;
+const DEFAULT_DISCOVERED_CONTEXT_WINDOW = 128_000;
+const DEFAULT_DISCOVERED_MAX_TOKENS = 8_192;
+const MODALITIES: readonly string[] = ["text", "image"];
 
 export type ProviderTestEndpointInput = {
   readonly baseUrl: string;
@@ -60,6 +70,109 @@ function entryListsModel(entry: unknown, api: SupportedApi, testModelId: string)
       && (name === testModelId || name === `${GOOGLE_NAME_PREFIX}${testModelId}`);
   }
   return (entry as { id?: unknown }).id === testModelId;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readPositiveInteger(...candidates: unknown[]): number | undefined {
+  for (const value of candidates) {
+    if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
+  }
+  return undefined;
+}
+
+function readNonEmptyString(...candidates: unknown[]): string | undefined {
+  for (const value of candidates) {
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return undefined;
+}
+
+function readModalities(value: unknown): ModelModality[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const allowed = value.filter((item): item is ModelModality => typeof item === "string" && MODALITIES.includes(item));
+  return allowed.length === 0 ? undefined : [...new Set(allowed)];
+}
+
+/**
+ * Extract structured model metadata from a provider's model-listing payload.
+ * Bounded to `MAX_DISCOVERED_MODELS` entries so oversized gateways cannot bloat the UI or exceed
+ * the persisted provider model cap.
+ */
+export function extractDynamicModels(
+  entries: readonly unknown[],
+  api: SupportedApi,
+): DynamicModelEntry[] {
+  const models: DynamicModelEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const rawEntry of entries) {
+    if (models.length >= MAX_DISCOVERED_MODELS) break;
+    if (!isRecord(rawEntry)) continue;
+
+    let rawId: string | undefined;
+    if (api === "google-generative-ai") {
+      // Skip non-chat Gemini models (e.g. embedding/aqa) when the endpoint advertises methods.
+      if (
+        Array.isArray(rawEntry.supportedGenerationMethods)
+        && !rawEntry.supportedGenerationMethods.includes("generateContent")
+      ) {
+        continue;
+      }
+      const candidate = readNonEmptyString(rawEntry.name, rawEntry.id);
+      rawId = candidate?.startsWith(GOOGLE_NAME_PREFIX)
+        ? candidate.slice(GOOGLE_NAME_PREFIX.length)
+        : candidate;
+    } else {
+      rawId = readNonEmptyString(rawEntry.id);
+    }
+
+    if (rawId === undefined || !MODEL_ID.test(rawId) || seen.has(rawId)) continue;
+    seen.add(rawId);
+
+    const rawContext = readPositiveInteger(
+      rawEntry.context_window,
+      rawEntry.context_length,
+      rawEntry.max_model_len,
+      rawEntry.input_token_limit,
+      rawEntry.inputTokenLimit,
+    );
+    const contextWindow = Math.min(rawContext ?? DEFAULT_DISCOVERED_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW);
+
+    const rawMaxTokens = readPositiveInteger(
+      rawEntry.max_output_tokens,
+      rawEntry.max_tokens,
+      rawEntry.output_token_limit,
+      rawEntry.outputTokenLimit,
+    );
+    const maxTokens = Math.min(
+      rawMaxTokens ?? DEFAULT_DISCOVERED_MAX_TOKENS,
+      MAX_OUTPUT_TOKENS,
+      contextWindow,
+    );
+
+    const name = readNonEmptyString(
+      rawEntry.display_name,
+      rawEntry.displayName,
+      api === "google-generative-ai" ? undefined : rawEntry.name,
+    );
+    const input = readModalities(rawEntry.modalities ?? rawEntry.input);
+
+    const entry: DynamicModelEntry = {
+      id: rawId,
+      api,
+      contextWindow,
+      maxTokens,
+    };
+    if (name !== undefined && name !== rawId) entry.name = name;
+    if (typeof rawEntry.reasoning === "boolean") entry.reasoning = rawEntry.reasoning;
+    if (input !== undefined) entry.input = input;
+    models.push(entry);
+  }
+
+  return models;
 }
 
 /**
@@ -145,6 +258,9 @@ export async function testProviderEndpoint(
     return { ok: false, latencyMs, errorCode: "PROTOCOL", message: "endpoint did not return a model list" };
   }
 
+  const models = extractDynamicModels(entries, input.defaultApi);
+  const sampleModels = models.slice(0, SAMPLE_MODEL_LIMIT).map((model) => model.id);
+
   const testModelId = input.testModelId;
   if (testModelId !== undefined) {
     const listed = entries.some((entry) => entryListsModel(entry, input.defaultApi, testModelId));
@@ -153,10 +269,18 @@ export async function testProviderEndpoint(
         ok: false,
         latencyMs,
         discoveredModels: entries.length,
+        sampleModels,
+        models,
         errorCode: "MODEL_NOT_FOUND",
         message: `model ${testModelId} not listed by endpoint`,
       };
     }
   }
-  return { ok: true, latencyMs, discoveredModels: entries.length };
+  return {
+    ok: true,
+    latencyMs,
+    discoveredModels: entries.length,
+    sampleModels,
+    models,
+  };
 }
