@@ -81,6 +81,7 @@ import {
   readCompactionTurnCount,
   recordCompletedUserRequest,
   type CompactionUsageObservation,
+  type SummaryModelSource,
 } from "./compaction.js";
 import { buildActivityDigest, type ActivitySource } from "./activity.js";
 
@@ -89,9 +90,16 @@ export type MemoryIntegrationOptions = {
   readonly root: string;
   /** The exact instructions text configured on the conversation (block A, application part). */
   readonly instructions: string;
-  readonly model: { readonly provider: string; readonly modelId: string };
-  /** The model's context window when the catalog states one; thresholds derive from it. */
-  readonly contextWindow?: number;
+  /**
+   * The summary model. A getter is resolved at each use, so a routing change moves compaction
+   * onto the new role model without reopening the harness.
+   */
+  readonly model: SummaryModelSource;
+  /**
+   * The model's context window when the catalog states one; thresholds derive from it.
+   * A getter form follows routing changes: each read resolves the current value.
+   */
+  readonly contextWindow?: number | (() => number | undefined);
   readonly budget: MemoryBudget;
   readonly reserveTokens: number;
   readonly timezone: string;
@@ -181,11 +189,17 @@ export class MemoryIntegration {
 
   /** The native compaction policy for the harness settings, derived from the one budget (§10). */
   compactionSettings() {
-    return nativeCompactionPolicy(this.#options.budget, this.#options.reserveTokens, this.#options.contextWindow);
+    return nativeCompactionPolicy(this.#options.budget, this.#options.reserveTokens, this.#contextWindowValue());
   }
 
   get contextWindow(): number {
-    return this.#options.contextWindow ?? FALLBACK_CONTEXT_WINDOW;
+    return this.#contextWindowValue() ?? FALLBACK_CONTEXT_WINDOW;
+  }
+
+  /** The configured window, resolved through the getter form when the host supplies one. */
+  #contextWindowValue(): number | undefined {
+    const value = this.#options.contextWindow;
+    return typeof value === "function" ? value() : value;
   }
 
   /**

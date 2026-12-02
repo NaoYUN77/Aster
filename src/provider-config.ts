@@ -1,18 +1,18 @@
 import { readFile } from "node:fs/promises";
 
-const MAX_PROVIDERS = 8;
-const MAX_MODELS = 256;
-const DEFAULT_CATALOG_PATH = "/models";
-const DEFAULT_CATALOG_TIMEOUT_MS = 10_000;
-const MIN_CATALOG_TIMEOUT_MS = 1_000;
-const MAX_CATALOG_TIMEOUT_MS = 60_000;
-const MAX_BASE_URL_CHARS = 2_048;
-const MAX_CONTEXT_WINDOW = 20_000_000;
-const MAX_OUTPUT_TOKENS = 1_000_000;
+export const MAX_PROVIDERS = 8;
+export const MAX_MODELS = 256;
+export const DEFAULT_CATALOG_PATH = "/models";
+export const DEFAULT_CATALOG_TIMEOUT_MS = 10_000;
+export const MIN_CATALOG_TIMEOUT_MS = 1_000;
+export const MAX_CATALOG_TIMEOUT_MS = 60_000;
+export const MAX_BASE_URL_CHARS = 2_048;
+export const MAX_CONTEXT_WINDOW = 20_000_000;
+export const MAX_OUTPUT_TOKENS = 1_000_000;
 const MAX_COST_PER_MILLION = 1_000_000;
-const PROVIDER_ID = /^[a-z][a-z0-9-]{0,23}$/;
-const ENV_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
-const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+export const PROVIDER_ID = /^[a-z][a-z0-9-]{0,23}$/;
+export const ENV_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
+export const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 // A key name that reads as a credential, so a value mistakenly pasted here gets a pointed message.
 const SECRET_LOOKING = /(api[-_]?key|apikey|token|secret|password|credential|authorization|bearer)/i;
 
@@ -253,7 +253,7 @@ function parseApiBaseUrls(value: unknown, field: string): Partial<Record<Support
   return addresses;
 }
 
-function parseBaseUrl(value: unknown, field: string): string {
+export function parseBaseUrl(value: unknown, field: string): string {
   const raw = readString(value, field);
   if (raw.length > MAX_BASE_URL_CHARS) throw new ProviderConfigError(`${field} is too long`);
   let url: URL;
@@ -452,10 +452,27 @@ function unknownKey(field: string, key: string): ProviderConfigError {
 }
 
 /**
+ * Link-local addresses: IPv4 169.254.0.0/16 and IPv6 fe80::/10. `isPrivateHost` admits them for the
+ * operator-declared providers.json path, but the remotely writable model-config API rejects
+ * http://link-local — cloud metadata endpoints (169.254.169.254) live in this range, and the spec's
+ * http allow-list (loopback / RFC1918 / CGNAT) does not include it.
+ */
+export function isLinkLocalHost(hostname: string): boolean {
+  const host = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+  const lower = host.toLowerCase();
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lower);
+  if (v4) {
+    const parts = v4.slice(1).map(Number);
+    return parts[0] === 169 && parts[1] === 254;
+  }
+  return /^fe[89ab][0-9a-f]:/.test(lower);
+}
+
+/**
  * True when plain HTTP to this hostname cannot leave the machine or its private network: loopback,
  * RFC 1918, link-local, CGNAT (Tailscale), or an IPv6 unique-local address.
  */
-function isPrivateHost(hostname: string): boolean {
+export function isPrivateHost(hostname: string): boolean {
   const host = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
   const lower = host.toLowerCase();
   if (lower === "localhost" || lower.endsWith(".localhost") || lower === "::1") return true;

@@ -31,7 +31,9 @@ import {
   type ModelUsedEvent,
 } from "./model-failover.js";
 import { createModelCommandHandler } from "./model-command.js";
-import { createModelSelectionService } from "./model-control.js";
+import { createModelSelectionService, type ModelSelectionService } from "./model-control.js";
+import type { ModelConfigApi, ModelConfigSnapshot } from "./model-config/types.js";
+import { createModelFacade } from "./model-config/registry.js";
 import {
   projectEntry,
   WEB_HOST_MESSAGE_KIND,
@@ -191,6 +193,12 @@ export type OpenAgentOptions = {
   readonly enableSubagents?: boolean;
   /** Optional standalone durable token usage ledger (ADR-0007). */
   readonly usageLedger?: UsageLedger;
+  /**
+   * The multi-vendor provider registry. When present it owns the model pool entirely: the agent
+   * wraps it in a swappable facade and re-arms failover, selection and role resolution on every
+   * routing/provider rebuild instead of building a static pool from the environment.
+   */
+  readonly modelConfig?: ModelConfigApi;
 };
 
 /**
@@ -319,59 +327,126 @@ export async function openAgent(
   const workspace = join(config.dataDir, "workspace");
   await mkdir(workspace, { recursive: true });
 
-  const fallbacks = config.failover?.fallbacks ?? [];
-  if (!models) {
-    // Read exactly as the running service reads it, so the startup validation and this build cannot
-    // disagree about which providers exist.
-    const providerPaths = resolveProviderConfigPath();
-    const declared = await readProviderConfig(
-      providerPaths.providerConfigPath,
-      providerPaths.providerConfigExplicit,
-      PROVIDER_IDS,
-    );
-    if (declared.error !== undefined) throw new ConfigurationError(declared.error);
-    models = createModelPool(config.provider, fallbacks, declared.providers);
-    // A declared provider may list its models from its own endpoint. That fetch happens once here,
-    // before the first request, because MODEL_ID and every MODEL_FALLBACKS model are checked against it.
-    await refreshProviderCatalogs(models, config.provider, fallbacks, declared.providers, {
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-    });
-  }
-  // Both the real and the injected (offline test) registries must know every configured model, and a
-  // chain that cannot safely take over fails here rather than on the first outage.
-  const chain = resolveModelChain(models, { provider: config.provider, modelId: config.model }, fallbacks);
-  let switchStore: ModelSwitchState | undefined;
-  if (config.failover !== undefined) {
-    for (const member of chain.slice(1)) {
-      if (chain[0]!.input.includes("image") && !member.input.includes("image")) {
-        console.error(
-          `Model failover: ${modelLabel(member)} is text-only; a request carrying images will not switch to it`,
-        );
-      }
+  const modelConfigService = options.modelConfig;
+  let modelService: ModelSelectionService;
+  let modelCommands: ((text: string) => string | undefined) | undefined;
+  let unsubscribeModelReload: (() => void) | undefined;
+
+  if (modelConfigService === undefined) {
+    const fallbacks = config.failover?.fallbacks ?? [];
+    if (!models) {
+      // Read exactly as the running service reads it, so the startup validation and this build
+      // cannot disagree about which providers exist.
+      const providerPaths = resolveProviderConfigPath();
+      const declared = await readProviderConfig(
+        providerPaths.providerConfigPath,
+        providerPaths.providerConfigExplicit,
+        PROVIDER_IDS,
+      );
+      if (declared.error !== undefined) throw new ConfigurationError(declared.error);
+      models = createModelPool(config.provider, fallbacks, declared.providers);
+      // A declared provider may list its models from its own endpoint. That fetch happens once here,
+      // before the first request, because MODEL_ID and every MODEL_FALLBACKS model are checked against it.
+      await refreshProviderCatalogs(models, config.provider, fallbacks, declared.providers, {
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      });
     }
-    // A successful switch is sticky across requests and across restarts: the selection lives in the
-    // data directory, not in the wrapper alone. A manual `$model` switch uses the same file.
-    switchStore = createModelSwitchStore(join(config.dataDir, "model-selection.json"), {
+    // Both the real and the injected (offline test) registries must know every configured model, and a
+    // chain that cannot safely take over fails here rather than on the first outage.
+    const chain = resolveModelChain(models, { provider: config.provider, modelId: config.model }, fallbacks);
+    let switchStore: ModelSwitchState | undefined;
+    if (config.failover !== undefined) {
+      for (const member of chain.slice(1)) {
+        if (chain[0]!.input.includes("image") && !member.input.includes("image")) {
+          console.error(
+            `Model failover: ${modelLabel(member)} is text-only; a request carrying images will not switch to it`,
+          );
+        }
+      }
+      // A successful switch is sticky across requests and across restarts: the selection lives in the
+      // data directory, not in the wrapper alone. A manual `$model` switch uses the same file.
+      switchStore = createModelSwitchStore(join(config.dataDir, "model-selection.json"), {
+        ...(options.onModelSelectionChanged === undefined ? {} : { onChange: options.onModelSelectionChanged }),
+      });
+      models = createModelFailover(models, chain, {
+        state: switchStore,
+        ...(options.onModelUsed === undefined ? {} : { onModelUsed: options.onModelUsed }),
+      });
+    }
+    // One service for the text command and the HTTP routes. Without a failover store it is read-only
+    // (`canSelect: false`), which is exactly what the UI has to render.
+    modelService = createModelSelectionService({
+      provider: config.provider,
+      models,
+      chain,
+      ...(switchStore === undefined ? {} : { state: switchStore }),
+    });
+    // The command is host-side on purpose: it must answer even when the active model is unavailable.
+    // Without failover there is no selection store, so `$model` stays ordinary chat text.
+    modelCommands = switchStore === undefined
+      ? undefined
+      : createModelCommandHandler({ provider: config.provider, models, chain, state: switchStore, service: modelService });
+  } else {
+    // The registry owns the live pool. Everything downstream (harness, sub-agents, compaction,
+    // dreaming, the model routes) holds the swappable facade, so a routing/provider rebuild is
+    // armed by swapping the wrapped snapshot rather than reopening anything.
+    const svc = modelConfigService;
+    const switchState = createModelSwitchStore(join(config.dataDir, "model-selection.json"), {
       ...(options.onModelSelectionChanged === undefined ? {} : { onChange: options.onModelSelectionChanged }),
     });
-    models = createModelFailover(models, chain, {
-      state: switchStore,
-      ...(options.onModelUsed === undefined ? {} : { onModelUsed: options.onModelUsed }),
+    const buildWrapped = (snap: ModelConfigSnapshot): Models =>
+      (snap.chatChain.length >= 2 || svc.dynamicProviderIds().size > 0)
+        ? createModelFailover(svc.models, snap.chatChain, {
+            state: switchState,
+            ...(options.onModelUsed === undefined ? {} : { onModelUsed: options.onModelUsed }),
+            extraSelectableProviders: svc.dynamicProviderIds(),
+          })
+        : svc.models;
+    const initialSnap = svc.snapshot();
+    const hot = createModelFacade(buildWrapped(initialSnap));
+    models = hot.models;
+    const buildService = (snap: ModelConfigSnapshot): ModelSelectionService =>
+      createModelSelectionService({
+        provider: snap.resolved.chat.provider,
+        models: hot.models,
+        chain: [...snap.chatChain],
+        state: switchState,
+        dynamicProviderIds: svc.dynamicProviderIds(),
+        providerLabel: (id) => {
+          try {
+            return svc.getProvider(id).label;
+          } catch {
+            return id;
+          }
+        },
+      });
+    let currentService = buildService(initialSnap);
+    // The object identity the host and the HTTP routes hold is stable across rebuilds; its
+    // methods delegate to the latest snapshot's service.
+    modelService = {
+      catalog: () => currentService.catalog(),
+      selectable: () => currentService.selectable(),
+      byAlias: (target) => currentService.byAlias(target),
+      select: (modelId, provider) => currentService.select(modelId, provider),
+      primary: () => currentService.primary(),
+      current: () => currentService.current(),
+    };
+    const buildCommands = (snap: ModelConfigSnapshot): ((text: string) => string | undefined) =>
+      createModelCommandHandler({
+        provider: snap.resolved.chat.provider,
+        models: hot.models,
+        chain: [...snap.chatChain],
+        state: switchState,
+        service: modelService,
+      });
+    let currentCommands = buildCommands(initialSnap);
+    modelCommands = (text) => currentCommands(text);
+    unsubscribeModelReload = svc.subscribeReload((snap) => {
+      hot.swap(buildWrapped(snap));
+      currentService = buildService(snap);
+      currentCommands = buildCommands(snap);
     });
   }
-  // One service for the text command and the HTTP routes. Without a failover store it is read-only
-  // (`canSelect: false`), which is exactly what the UI has to render.
-  const modelService = createModelSelectionService({
-    provider: config.provider,
-    models,
-    chain,
-    ...(switchStore === undefined ? {} : { state: switchStore }),
-  });
-  // The command is host-side on purpose: it must answer even when the active model is unavailable.
-  // Without failover there is no selection store, so `$model` stays ordinary chat text.
-  const modelCommands = switchStore === undefined
-    ? undefined
-    : createModelCommandHandler({ provider: config.provider, models, chain, state: switchStore, service: modelService });
 
   const workingDirectory = workspace;
   // Core memory: rendered once before the starting prompt is built. The base prompt is unchanged;
@@ -521,7 +596,10 @@ export async function openAgent(
     const conversation = await harness.createConversation({
       ownership: { kind: "ownerless" },
       agent: {
-        model: { provider: config.provider, modelId: config.model },
+        // The dreaming role resolves when the run starts, so a routing change reached here.
+        model: modelConfigService === undefined
+          ? { provider: config.provider, modelId: config.model }
+          : modelConfigService.resolveRole("dreaming"),
         cwd: input.cwd,
         instructions: input.instructions,
         maxTurns: 40,
@@ -562,8 +640,14 @@ export async function openAgent(
     ? createMemoryIntegration({
         root: config.dataDir,
         instructions,
-        model: { provider: config.provider, modelId: config.model },
-        contextWindow: models.getModel(config.provider, config.model)?.contextWindow,
+        // With the registry present the compaction role and its window resolve per use;
+        // without it the configured primary is fixed, exactly as before.
+        model: modelConfigService === undefined
+          ? { provider: config.provider, modelId: config.model }
+          : () => modelConfigService.resolveRole("compaction"),
+        contextWindow: modelConfigService === undefined
+          ? models.getModel(config.provider, config.model)?.contextWindow
+          : () => modelConfigService.resolveModel(modelConfigService.resolveRole("compaction"))?.contextWindow,
         budget: memoryConfig.budget,
         reserveTokens: memoryConfig.reserveTokens,
         timezone: memoryConfig.timezone,
@@ -666,7 +750,10 @@ export async function openAgent(
         dataDir: config.dataDir,
         workspace: workingDirectory,
         models,
-        defaultModel: { provider: config.provider, modelId: config.model },
+        // The sub-agent role resolves per spawn; `models` is the swappable facade either way.
+        defaultModel: modelConfigService === undefined
+          ? { provider: config.provider, modelId: config.model }
+          : () => modelConfigService.resolveRole("subagent"),
         extensions: () => subagentExtensions,
         ...(approvals === undefined ? {} : { approvals }),
         ...(options.hub === undefined ? {} : { hub: options.hub }),
@@ -695,6 +782,7 @@ export async function openAgent(
       env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? workspace }),
     }, context);
   } catch (error) {
+    unsubscribeModelReload?.();
     unsubscribeMcp();
     await mcp.close().catch(() => {});
     throw error;
@@ -738,7 +826,9 @@ export async function openAgent(
     }
     syncCatalog = true;
     await root.configure({
-      model: { provider: config.provider, modelId: config.model },
+      model: modelConfigService === undefined
+        ? { provider: config.provider, modelId: config.model }
+        : modelConfigService.resolveRole("chat"),
       cwd: workingDirectory,
       instructions,
     }, context);
@@ -759,7 +849,10 @@ export async function openAgent(
       const conversation = await harness.createConversation({
         ownership: { kind: "ownerless" },
         agent: {
-          model: { provider: config.provider, modelId: config.model },
+          // Routine runs ride the chat role: their model follows the routing, not the env pair.
+          model: modelConfigService === undefined
+            ? { provider: config.provider, modelId: config.model }
+            : modelConfigService.resolveRole("chat"),
           cwd,
           compaction: { enabled: true, backgroundTokens: 0 },
           instructions: buildRoutineInstructions({
@@ -1290,6 +1383,8 @@ export async function openAgent(
         usageLedger?.resetMainContext();
       },
       async close() {
+        // Drop the registry subscription first so a late rebuild cannot touch a closed harness.
+        unsubscribeModelReload?.();
         // Stop new memory work first; durable memory tasks keep their records and resume after a
         // reopen. Closing the harness first cancels tool contexts, so MCP shutdown is not
         // recorded as tool failure.
@@ -1308,6 +1403,7 @@ export async function openAgent(
     };
   } catch (error) {
     // A rejecting harness close must not leave MCP children running; they keep the process alive.
+    unsubscribeModelReload?.();
     await liveBridge?.stop().catch(() => undefined);
     try {
       await harness.close(context);

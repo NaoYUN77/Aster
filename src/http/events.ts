@@ -17,6 +17,7 @@ export type SseEventName =
   | "request.steered"
   | "steer.done"
   | "model.changed"
+  | "providers.changed"
   | "host.message"
   | "connector.changed"
   | "mcp.changed"

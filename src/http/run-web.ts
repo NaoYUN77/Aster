@@ -6,7 +6,10 @@ import { ApprovalService } from "../approvals/index.js";
 import { UsageLedger } from "../usage/index.js";
 import { openConnectors, type OpenConnectorsResult } from "../connectors/index.js";
 import { createConnectorExtension } from "../connectors/tools.js";
-import { ConfigurationError, type readConfig, type WebConfig } from "../config.js";
+import { ConfigurationError, resolveProviderConfigPath, type readConfig, type WebConfig } from "../config.js";
+import { readProviderConfig } from "../provider-config.js";
+import { PROVIDER_IDS } from "../providers.js";
+import { ModelConfigService } from "../model-config/index.js";
 import { ReminderScheduler, ReminderStore } from "../reminders.js";
 import { ensureMemoryFs } from "../memory-fs.js";
 import { createRoutines, type RoutinesRuntime } from "../routines/runtime.js";
@@ -183,6 +186,28 @@ export async function runWebMode(
     // Core memory is initialized before the agent opens, exactly as the Telegram/Slack entry does:
     // an unusable directory is a startup error, and MEMORY_FS_ENABLED=0 creates nothing.
     memoryFs = await ensureMemoryFs(config.memoryFs);
+    // The multi-vendor registry reads the same provider declaration openAgent reads, so the two
+    // can never disagree about which providers exist.
+    const providerPaths = resolveProviderConfigPath();
+    const declaredProviders = await readProviderConfig(
+      providerPaths.providerConfigPath,
+      providerPaths.providerConfigExplicit,
+      PROVIDER_IDS,
+    );
+    if (declaredProviders.error !== undefined) throw new ConfigurationError(declaredProviders.error);
+    const modelConfig = await ModelConfigService.create({
+      dataDir: config.dataDir,
+      env: process.env,
+      customProviders: declaredProviders.providers,
+      defaults: {
+        primary: { provider: config.provider, modelId: config.model },
+        fallbacks: [...(config.failover?.fallbacks ?? [])],
+      },
+    });
+    // Provider lifecycle events reach every client; a pool/routing rebuild re-announces the
+    // model state through the same `model.changed` broadcast a manual switch uses.
+    modelConfig.subscribeProvidersChanged((event) => hub.broadcast("providers.changed", event));
+    modelConfig.subscribeReload(() => runtime?.notifyModelChanged());
     agent = await openAgent(config, undefined, undefined, buildAgentOptions(config, {
       ...(memoryFs === undefined ? {} : { memoryFs }),
       ...(reminders === undefined ? {} : { reminderStore: reminders }),
@@ -194,6 +219,7 @@ export async function runWebMode(
       approvals,
       hub,
       usageLedger,
+      modelConfig,
       enableSubagents: true,
       onModelUsed: (event) => {
         usage.last = event;
@@ -230,6 +256,7 @@ export async function runWebMode(
       worker,
       agent,
       modelService,
+      modelConfig,
       modelVersion: () => modelVersion,
       ...(connectors === undefined ? {} : { connectors: connectors.service }),
       mcpOAuth: agent.mcpOAuth,

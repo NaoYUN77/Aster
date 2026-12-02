@@ -101,7 +101,8 @@ export type ModelConfigErrorCode =
   | "INVALID_BASE_URL"
   | "INVALID_PROVIDER_CONFIG"
   | "MODEL_NOT_FOUND"
-  | "FALLBACK_CONTEXT_TOO_SMALL";
+  | "FALLBACK_CONTEXT_TOO_SMALL"
+  | "PROVIDER_TEST_FAILED";
 
 export type ProviderCreateInput = {
   id: string; // /^[a-z][a-z0-9-]{0,23}$/

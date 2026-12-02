@@ -128,6 +128,12 @@ export type CompactionCommitter = Pick<Session, "commit">;
 /** A summary model reference, resolved through `api.models` at call time. */
 export type SummaryModelRef = { readonly provider: string; readonly modelId: string };
 
+/**
+ * The extension option accepts a late-bound getter so the summary model follows routing
+ * changes: it is resolved once per compaction run, never captured at extension build time.
+ */
+export type SummaryModelSource = SummaryModelRef | (() => SummaryModelRef);
+
 /** Identifiers-and-codes-only observation of one settled hook outcome; never memory prose. */
 export type CompactionObservation = {
   readonly taskId: TaskId;
@@ -149,7 +155,7 @@ export type CompactionUsageObservation = {
 
 export type CompactionExtensionOptions = {
   readonly commit: CompactionCommitter;
-  readonly model: SummaryModelRef;
+  readonly model: SummaryModelSource;
   readonly budget?: MemoryBudget;
   readonly facts?: SnapshotFacts | (() => SnapshotFacts | Promise<SnapshotFacts>);
   readonly maxAttempts?: number;
@@ -658,7 +664,8 @@ export function createCompactionExtension(options: CompactionExtensionOptions): 
   if (options.commit === undefined || typeof options.commit.commit !== "function") {
     throw new MemoryError("invalid-input", "createCompactionExtension requires a host commit");
   }
-  if (options.model.provider.length === 0 || options.model.modelId.length === 0) {
+  const initialModel = typeof options.model === "function" ? options.model() : options.model;
+  if (initialModel.provider.length === 0 || initialModel.modelId.length === 0) {
     throw new MemoryError("invalid-input", "createCompactionExtension requires a summary model ref");
   }
   const budget = options.budget ?? MEMORY_BUDGET_DEFAULTS;
@@ -730,7 +737,7 @@ type BeforeCompactInput = Parameters<CompactionHooks["beforeCompact"]>[0];
 async function runCompaction(
   config: {
     readonly commit: CompactionCommitter;
-    readonly model: SummaryModelRef;
+    readonly model: SummaryModelSource;
     readonly budget: MemoryBudget;
     readonly facts: CompactionExtensionOptions["facts"];
     readonly maxAttempts: number;
@@ -742,6 +749,9 @@ async function runCompaction(
   facts: SnapshotFacts,
 ): Promise<HookOutcome> {
   const { conversationId } = api;
+  // The summary model is resolved once per run: one compaction either reuses or produces a
+  // summary for exactly the model the routing names at this moment.
+  const modelRef = typeof config.model === "function" ? config.model() : config.model;
   const entries = compaction.entries;
   const through = entries.length === 0 ? null : entries[entries.length - 1]!.id;
 
@@ -760,7 +770,7 @@ async function runCompaction(
         const failure = error instanceof MemoryError ? error : new MemoryError("corrupt-state", "Previous snapshot is unreadable");
         const key = deriveCompactionKey({
           conversationId, firstKept: compaction.firstKept, through, anchor: lastAnchor(entries),
-          previousCycleId: null, previousThrough: null, facts, model: config.model, budget: config.budget,
+          previousCycleId: null, previousThrough: null, facts, model: modelRef, budget: config.budget,
         });
         await persistFailure(config, conversationId, key, compaction.firstKept, through, 0, failure, ctx);
         return { kind: "declined", key, attempts: 0, error: failure };
@@ -775,7 +785,7 @@ async function runCompaction(
   const anchor = lastAnchor(entries);
   const key = deriveCompactionKey({
     conversationId, firstKept: compaction.firstKept, through, anchor,
-    previousCycleId: previous?.cycleId ?? null, previousThrough, facts, model: config.model, budget: config.budget,
+    previousCycleId: previous?.cycleId ?? null, previousThrough, facts, model: modelRef, budget: config.budget,
   });
   const saved = await readCompactionSummary(api, conversationId, key, ctx).catch(() => undefined);
   if (saved !== undefined && saved.status === "succeeded" && saved.rendered !== null && saved.narrative !== null) {
@@ -826,9 +836,9 @@ async function runCompaction(
   }
 
   // --- The summary call: attempts, usage, cancellation (§12.5) ------------------------------
-  const model = api.models.getModel(config.model.provider, config.model.modelId);
+  const model = api.models.getModel(modelRef.provider, modelRef.modelId);
   if (model === undefined) {
-    const failure = new MemoryError("model-failure", `Summary model ${config.model.provider}/${config.model.modelId} is not available`);
+    const failure = new MemoryError("model-failure", `Summary model ${modelRef.provider}/${modelRef.modelId} is not available`);
     await persistFailure(config, conversationId, key, compaction.firstKept, through, 0, failure, ctx);
     return { kind: "declined", key, attempts: 0, error: failure };
   }
@@ -857,8 +867,8 @@ async function runCompaction(
         try {
           config.onUsage({
             conversationId,
-            provider: config.model.provider,
-            modelId: config.model.modelId,
+            provider: modelRef.provider,
+            modelId: modelRef.modelId,
             usage: message.usage,
             stopReason: message.stopReason,
             durationMs: Math.max(0, Date.now() - now),
@@ -918,8 +928,8 @@ async function runCompaction(
     cycleId,
     narrative,
     rendered,
-    provider: config.model.provider,
-    modelId: config.model.modelId,
+    provider: modelRef.provider,
+    modelId: modelRef.modelId,
     attempts,
     errorCode: null,
     errorMessage: null,
@@ -946,7 +956,7 @@ function validateSaved(saved: CompactionSummaryRecord, firstKept: EntryId, throu
 }
 
 async function persistFailure(
-  config: { readonly commit: CompactionCommitter; readonly model: SummaryModelRef },
+  config: { readonly commit: CompactionCommitter; readonly model: SummaryModelSource },
   conversationId: ConversationId,
   key: string,
   firstKept: EntryId,
@@ -955,6 +965,7 @@ async function persistFailure(
   error: MemoryError,
   ctx: Context,
 ): Promise<void> {
+  const model = typeof config.model === "function" ? config.model() : config.model;
   // Best effort: the decline itself is the contract; a failed failure-record must not turn a
   // decline into a thrown hook error (which would fall back to the default summary).
   await persistSummaryRecord(config.commit, conversationId, {
@@ -964,8 +975,8 @@ async function persistFailure(
     cycleId: null,
     narrative: null,
     rendered: null,
-    provider: config.model.provider,
-    modelId: config.model.modelId,
+    provider: model.provider,
+    modelId: model.modelId,
     attempts,
     errorCode: error.code,
     errorMessage: error.message.slice(0, 500),
