@@ -283,6 +283,134 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/provider-presets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List built-in provider presets */
+        get: operations["listProviderPresets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List configured env and dynamic model providers (credentials masked) */
+        get: operations["listProviders"];
+        put?: never;
+        /** Register a dynamic model provider endpoint */
+        post: operations["createProvider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Dry-run connectivity probe and automatic model discovery (not persisted) */
+        post: operations["testProviderDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete an unused dynamic model provider */
+        delete: operations["deleteProvider"];
+        options?: never;
+        head?: never;
+        /** Update a dynamic model provider and hot-reload the model pool */
+        patch: operations["updateProvider"];
+        trace?: never;
+    };
+    "/api/v1/providers/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Probe a saved provider using its server-side credential and discover models */
+        post: operations["testSavedProvider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/{id}/models/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Fetch remote catalog models and merge into a dynamic provider */
+        post: operations["refreshProviderModels"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-routing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get role-based model routing and resolved targets */
+        get: operations["getModelRouting"];
+        /** Validate, persist and hot-apply role-based model routing */
+        put: operations["updateModelRouting"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/connectors": {
         parameters: {
             query?: never;
@@ -610,6 +738,177 @@ export interface components {
             kind: components["schemas"]["ModelSelectionKind"];
             /** @description True only when a manual selection was unavailable and another model answered. */
             degraded: boolean;
+        };
+        /** @enum {string} */
+        SupportedApi: "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai";
+        /** @enum {string} */
+        ModelModality: "text" | "image";
+        ModelCost: {
+            input: number;
+            output: number;
+            cacheRead: number;
+            cacheWrite: number;
+        };
+        DynamicModelEntry: {
+            id: string;
+            name?: string;
+            api: components["schemas"]["SupportedApi"];
+            contextWindow: number;
+            maxTokens: number;
+            reasoning?: boolean;
+            input?: components["schemas"]["ModelModality"][];
+        };
+        ConfiguredModel: {
+            id: string;
+            name?: string;
+            api: components["schemas"]["SupportedApi"];
+            contextWindow: number;
+            maxTokens: number;
+            reasoning?: boolean;
+            input?: components["schemas"]["ModelModality"][];
+            cost?: components["schemas"]["ModelCost"];
+            compat?: {
+                [key: string]: unknown;
+            };
+            /** @enum {string} */
+            origin?: "preset" | "catalog" | "manual";
+        };
+        ProviderAuthInput: {
+            /** @constant */
+            type: "api_key";
+            apiKey: string;
+        } | {
+            /** @constant */
+            type: "api_key";
+            envVar: string;
+        } | {
+            /** @constant */
+            type: "none";
+        };
+        ProviderAuthView: {
+            /** @constant */
+            type: "api_key";
+            /** @constant */
+            mode: "stored";
+            /** @constant */
+            hasCredential: true;
+            hint: string;
+        } | {
+            /** @constant */
+            type: "api_key";
+            /** @constant */
+            mode: "env";
+            envVar: string;
+            hasCredential: boolean;
+        } | {
+            /** @constant */
+            type: "none";
+            /** @constant */
+            hasCredential: true;
+        };
+        ProviderPreset: {
+            presetId: string;
+            label: string;
+            /** @enum {string} */
+            category: "official" | "gateway" | "local";
+            defaultApi: components["schemas"]["SupportedApi"];
+            supportedApis: components["schemas"]["SupportedApi"][];
+            defaultBaseUrl: string;
+            /** @enum {string} */
+            defaultAuthType: "api_key" | "none";
+            supportsCatalogFetch: boolean;
+            defaultCatalogPath?: string;
+            defaultModels: components["schemas"]["ConfiguredModel"][];
+        };
+        ProviderCatalogOption: {
+            path: string;
+            timeoutMs?: number;
+        };
+        ProviderRecordView: {
+            id: string;
+            presetId: string | null;
+            label: string;
+            /** @enum {string} */
+            source: "env" | "dynamic";
+            enabled: boolean;
+            baseUrl: string;
+            apiBaseUrls?: {
+                [key: string]: string;
+            };
+            defaultApi: components["schemas"]["SupportedApi"];
+            auth: components["schemas"]["ProviderAuthView"];
+            catalog?: components["schemas"]["ProviderCatalogOption"];
+            models: components["schemas"]["ConfiguredModel"][];
+            updatedAt: string;
+        };
+        ProviderCreateInput: {
+            id: string;
+            presetId?: string | null;
+            label?: string;
+            baseUrl: string;
+            apiBaseUrls?: {
+                [key: string]: string;
+            };
+            defaultApi?: components["schemas"]["SupportedApi"];
+            auth: components["schemas"]["ProviderAuthInput"];
+            enabled?: boolean;
+            catalog?: components["schemas"]["ProviderCatalogOption"];
+            models?: components["schemas"]["ConfiguredModel"][];
+        };
+        ProviderUpdateInput: {
+            presetId?: string | null;
+            label?: string;
+            baseUrl?: string;
+            apiBaseUrls?: {
+                [key: string]: string;
+            };
+            defaultApi?: components["schemas"]["SupportedApi"];
+            auth?: components["schemas"]["ProviderAuthInput"];
+            enabled?: boolean;
+            catalog?: components["schemas"]["ProviderCatalogOption"];
+            models?: components["schemas"]["ConfiguredModel"][];
+        };
+        ProviderTestInput: {
+            baseUrl: string;
+            defaultApi: components["schemas"]["SupportedApi"];
+            auth: components["schemas"]["ProviderAuthInput"];
+            testModelId?: string;
+            catalogPath?: string;
+        };
+        ProviderTestResult: {
+            ok: boolean;
+            latencyMs: number;
+            discoveredModels?: number;
+            sampleModels?: string[];
+            models?: components["schemas"]["DynamicModelEntry"][];
+            errorCode?: string;
+            message?: string;
+        };
+        ProviderModelRef: {
+            provider: string;
+            modelId: string;
+        };
+        ModelRoutingConfig: {
+            chat: {
+                primary: components["schemas"]["ProviderModelRef"];
+                fallbacks: components["schemas"]["ProviderModelRef"][];
+            };
+            subagent: components["schemas"]["ProviderModelRef"] | null;
+            dreaming: components["schemas"]["ProviderModelRef"] | null;
+            compaction: components["schemas"]["ProviderModelRef"] | null;
+        };
+        ModelRoutingUpdate: {
+            routing: components["schemas"]["ModelRoutingConfig"];
+            resolved: {
+                chat: components["schemas"]["ProviderModelRef"];
+                subagent: components["schemas"]["ProviderModelRef"];
+                dreaming: components["schemas"]["ProviderModelRef"];
+                compaction: components["schemas"]["ProviderModelRef"];
+            };
+        };
+        ModelRoutingSaveResult: components["schemas"]["ModelRoutingUpdate"] & {
+            /** @enum {string} */
+            effective?: "immediate" | "next_request";
         };
         /** @enum {string} */
         ConnectorProvider: "github" | "gmail" | "outlook" | "linear" | "notion" | "google_calendar" | "google_drive" | "mcp_stdio";
@@ -1231,6 +1530,408 @@ export interface operations {
             };
             /** @description The selection file could not be written. */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listProviderPresets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Preset catalog for quick protocol/endpoint setup. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        presets: components["schemas"]["ProviderPreset"][];
+                    };
+                };
+            };
+            /** @description Model configuration service is disabled. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listProviders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Merged env (read-only) and dynamic providers. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["ProviderRecordView"][];
+                    };
+                };
+            };
+            /** @description Model configuration service is disabled. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    createProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProviderCreateInput"];
+            };
+        };
+        responses: {
+            /** @description Dynamic provider created and hot-loaded into the model pool. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        provider: components["schemas"]["ProviderRecordView"];
+                    };
+                };
+            };
+            /** @description Invalid provider config or base URL. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Provider id conflict. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    testProviderDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProviderTestInput"];
+            };
+        };
+        responses: {
+            /** @description Probe outcome including discovered models up to the safety cap (200). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderTestResult"];
+                };
+            };
+            /** @description Invalid base URL, catalogPath, protocol, or auth shape. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deleteProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Provider deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Provider not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Provider is read-only (env) or in use by model routing. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    updateProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProviderUpdateInput"];
+            };
+        };
+        responses: {
+            /** @description Updated provider view. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        provider: components["schemas"]["ProviderRecordView"];
+                    };
+                };
+            };
+            /** @description Invalid update payload. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Provider not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Provider is read-only (env) or referenced by active routing. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    testSavedProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    modelId?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Probe outcome including discovered models. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderTestResult"];
+                };
+            };
+            /** @description Provider not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    refreshProviderModels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Refreshed provider and counts. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        provider: components["schemas"]["ProviderRecordView"];
+                        added: number;
+                        skipped: number;
+                    };
+                };
+            };
+            /** @description Provider not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Provider is read-only. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Remote catalog fetch failed. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getModelRouting: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current routing config and resolved role refs. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelRoutingUpdate"];
+                };
+            };
+            /** @description Model configuration service is disabled. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    updateModelRouting: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelRoutingConfig"];
+            };
+        };
+        responses: {
+            /** @description Saved routing, resolved refs, and effective timing. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelRoutingSaveResult"];
+                };
+            };
+            /** @description Invalid routing structure or duplicate fallbacks. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Referenced provider or model not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Fallback context window is smaller than chat.primary. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -6,7 +6,7 @@ import type { CapacitorConfig } from "@capacitor/cli";
  */
 const config: CapacitorConfig = {
   appId: "com.aster.mobile",
-  appName: "Aster",
+  appName: "Piko",
   webDir: "dist",
   server: {
     androidScheme: "https",

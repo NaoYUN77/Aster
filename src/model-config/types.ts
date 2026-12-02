@@ -128,10 +128,22 @@ export type ProviderTestInput = {
   catalogPath?: string;
 };
 
+export type DynamicModelEntry = {
+  id: string;
+  name?: string;
+  api: SupportedApi;
+  contextWindow: number;
+  maxTokens: number;
+  reasoning?: boolean;
+  input?: ModelModality[];
+};
+
 export type ProviderTestResult = {
   ok: boolean;
   latencyMs: number;
   discoveredModels?: number;
+  sampleModels?: string[];
+  models?: DynamicModelEntry[];
   errorCode?: string;
   message?: string;
 };

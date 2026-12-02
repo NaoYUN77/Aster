@@ -761,9 +761,10 @@ export class ModelConfigService implements ModelConfigApi {
       : preset !== undefined && preset.supportsCatalogFetch && preset.defaultCatalogPath !== undefined
         ? { path: preset.defaultCatalogPath }
         : undefined;
-    // Caller-supplied models are manual entries; preset models arrive with their own origin tag.
+    // Caller-supplied models preserve explicit origin (e.g. "catalog" from discovery); tagless
+    // entries default to manual, and preset models arrive with their own origin tag.
     const models = input.models !== undefined
-      ? validateConfiguredModels(input.models, "models").map((model) => ({ ...model, origin: "manual" as const }))
+      ? validateConfiguredModels(input.models, "models").map((model) => ({ ...model, origin: model.origin ?? "manual" }))
       : preset !== undefined
         ? preset.defaultModels.map((model) => ({ ...model }))
         : [];

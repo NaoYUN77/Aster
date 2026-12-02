@@ -935,3 +935,185 @@ test("PATCH models preserves an entry's explicit origin instead of stamping manu
     await server.close();
   }
 });
+
+test("POST /providers/test returns full discovered models (capped at 200) and sampleModels across protocols", async () => {
+  const requests: RecordedRequest[] = [];
+  const hugeOpenAI = Array.from({ length: 240 }, (_, index) => ({
+    id: `model-${index + 1}`,
+    display_name: `Model ${index + 1}`,
+    context_window: 200_000,
+    max_output_tokens: 16_384,
+    reasoning: index === 0,
+    modalities: ["text", "image"],
+  }));
+  // Include a duplicate and an invalid whitespace id to ensure deduplication and validation.
+  hugeOpenAI.unshift({ ...hugeOpenAI[0]! });
+  hugeOpenAI.unshift({
+    id: "bad model id",
+    display_name: "Invalid",
+    context_window: 128_000,
+    max_output_tokens: 4_096,
+    reasoning: false,
+    modalities: ["text"],
+  });
+
+  const server = await startServer({
+    fetchImpl: fetchReturning(200, {
+      data: hugeOpenAI,
+      models: [
+        {
+          name: "models/gemini-2.5-pro",
+          displayName: "Gemini 2.5 Pro",
+          inputTokenLimit: 1_048_576,
+          outputTokenLimit: 65_536,
+          supportedGenerationMethods: ["generateContent", "countTokens"],
+        },
+        {
+          name: "models/text-embedding-004",
+          displayName: "Text Embedding",
+          inputTokenLimit: 2_048,
+          outputTokenLimit: 1,
+          supportedGenerationMethods: ["embedContent"],
+        },
+        {
+          name: "models/gemini-2.5-flash",
+          displayName: "Gemini 2.5 Flash",
+          inputTokenLimit: 1_048_576,
+          outputTokenLimit: 65_536,
+          supportedGenerationMethods: ["generateContent"],
+        },
+      ],
+    }, requests),
+  });
+  try {
+    const oai = await server.app.inject({
+      method: "POST", url: "/api/v1/providers/test", headers: CLIENT,
+      payload: {
+        baseUrl: "https://gw.example.com/v1",
+        defaultApi: "openai-responses",
+        auth: { type: "api_key", apiKey: "test-key-disc-1" },
+      },
+    });
+    assert.equal(oai.statusCode, 200);
+    const oaiBody = oai.json<{
+      ok: boolean;
+      discoveredModels?: number;
+      sampleModels?: string[];
+      models?: Array<{
+        id: string;
+        name?: string;
+        api: string;
+        contextWindow: number;
+        maxTokens: number;
+        reasoning?: boolean;
+        input?: string[];
+      }>;
+    }>();
+    assert.equal(oaiBody.ok, true);
+    assert.equal(oaiBody.discoveredModels, 242);
+    assert.equal(oaiBody.models?.length, 200);
+    assert.deepEqual(oaiBody.sampleModels, ["model-1", "model-2", "model-3", "model-4", "model-5"]);
+    assert.deepEqual(oaiBody.models?.[0], {
+      id: "model-1",
+      name: "Model 1",
+      api: "openai-responses",
+      contextWindow: 200_000,
+      maxTokens: 16_384,
+      reasoning: true,
+      input: ["text", "image"],
+    });
+
+    const gemini = await server.app.inject({
+      method: "POST", url: "/api/v1/providers/test", headers: CLIENT,
+      payload: {
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+        defaultApi: "google-generative-ai",
+        auth: { type: "api_key", apiKey: "test-key-disc-2" },
+      },
+    });
+    assert.equal(gemini.statusCode, 200);
+    const geminiBody = gemini.json<{
+      ok: boolean;
+      sampleModels?: string[];
+      models?: Array<{ id: string; name?: string; api: string; contextWindow: number; maxTokens: number }>;
+    }>();
+    assert.equal(geminiBody.ok, true);
+    assert.deepEqual(geminiBody.sampleModels, ["gemini-2.5-pro", "gemini-2.5-flash"]);
+    assert.deepEqual(geminiBody.models, [
+      {
+        id: "gemini-2.5-pro",
+        name: "Gemini 2.5 Pro",
+        api: "google-generative-ai",
+        contextWindow: 1_048_576,
+        maxTokens: 65_536,
+      },
+      {
+        id: "gemini-2.5-flash",
+        name: "Gemini 2.5 Flash",
+        api: "google-generative-ai",
+        contextWindow: 1_048_576,
+        maxTokens: 65_536,
+      },
+    ]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("protocol-first endpoint slots support hot switching across all four protocols without restart", async () => {
+  const server = await startServer();
+  try {
+    const slots = [
+      { id: "endpoint-completions", api: "openai-completions", modelId: "deepseek-chat", url: "https://api.deepseek.com/v1" },
+      { id: "endpoint-responses", api: "openai-responses", modelId: "gpt-5.4-mini", url: "https://api.openai.com/v1" },
+      { id: "endpoint-anthropic", api: "anthropic-messages", modelId: "claude-sonnet-4-6", url: "https://api.anthropic.com/v1" },
+      { id: "endpoint-gemini", api: "google-generative-ai", modelId: "gemini-2.5-pro", url: "https://generativelanguage.googleapis.com/v1beta" },
+    ] as const;
+
+    for (const slot of slots) {
+      const created = await server.app.inject({
+        method: "POST", url: "/api/v1/providers", headers: CLIENT,
+        payload: {
+          id: slot.id,
+          label: slot.id,
+          baseUrl: slot.url,
+          defaultApi: slot.api,
+          auth: { type: "none" },
+          models: [
+            { id: slot.modelId, api: slot.api, contextWindow: 200_000, maxTokens: 16_384, origin: "catalog" },
+          ],
+        },
+      });
+      assert.equal(created.statusCode, 201, slot.id);
+      assert.equal(
+        created.json<{ provider: { models: Array<{ origin?: string }> } }>().provider.models[0]?.origin,
+        "catalog",
+      );
+    }
+
+    const routed = await server.app.inject({
+      method: "PUT", url: "/api/v1/model-routing", headers: CLIENT,
+      payload: {
+        chat: {
+          primary: { provider: "endpoint-anthropic", modelId: "claude-sonnet-4-6" },
+          fallbacks: [{ provider: "endpoint-responses", modelId: "gpt-5.4-mini" }],
+        },
+        subagent: { provider: "endpoint-completions", modelId: "deepseek-chat" },
+        dreaming: { provider: "endpoint-gemini", modelId: "gemini-2.5-pro" },
+        compaction: null,
+      },
+    });
+    assert.equal(routed.statusCode, 200);
+    const body = routed.json<{
+      effective: string;
+      resolved: Record<string, { provider: string; modelId: string }>;
+    }>();
+    assert.equal(body.effective, "immediate");
+    assert.deepEqual(body.resolved.chat, { provider: "endpoint-anthropic", modelId: "claude-sonnet-4-6" });
+    assert.deepEqual(body.resolved.subagent, { provider: "endpoint-completions", modelId: "deepseek-chat" });
+    assert.deepEqual(body.resolved.dreaming, { provider: "endpoint-gemini", modelId: "gemini-2.5-pro" });
+    assert.deepEqual(body.resolved.compaction, { provider: "endpoint-anthropic", modelId: "claude-sonnet-4-6" });
+  } finally {
+    await server.close();
+  }
+});

@@ -220,3 +220,26 @@ describe("mockSetRouting 与后端校验对齐", () => {
     expect(store.mockSetRouting(routing).ok).toBe(true);
   });
 });
+
+describe("mockTestProviderDraft 自动识别模型", () => {
+  it("按四种协议返回完整 models 与 sampleModels", () => {
+    const cases = [
+      { api: "openai-completions", url: "https://api.deepseek.com/v1", expectId: "deepseek-chat" },
+      { api: "openai-responses", url: "https://api.openai.com/v1", expectId: "gpt-5.4" },
+      { api: "anthropic-messages", url: "https://api.anthropic.com/v1", expectId: "claude-sonnet-4-6" },
+      { api: "google-generative-ai", url: "https://generativelanguage.googleapis.com/v1beta", expectId: "gemini-2.5-pro" },
+    ] as const;
+
+    for (const item of cases) {
+      const result = store.mockTestProviderDraft({
+        baseUrl: item.url,
+        defaultApi: item.api,
+        auth: { type: "none" },
+      });
+      expect(result.ok).toBe(true);
+      expect(result.models?.some((model) => model.id === item.expectId && model.api === item.api)).toBe(true);
+      expect(result.sampleModels?.length).toBeGreaterThan(0);
+      expect(result.discoveredModels).toBe(result.models?.length);
+    }
+  });
+});

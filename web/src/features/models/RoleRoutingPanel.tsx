@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   Plus,
   Route,
-  Save,
   Trash2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -14,16 +13,33 @@ import { Spinner } from "@/components/ui/spinner";
 import { toApiError } from "@/api/errors";
 import {
   providerErrorText,
+  type ConfiguredModel,
   type ModelRole,
   type ModelRoutingConfig,
   type ProviderModelRef,
+  type ProviderRecordView,
 } from "@/api/providers";
 import { cn, formatContextWindow } from "@/lib/utils";
 import { useModelRouting, useProviders, useUpdateModelRouting } from "./use-providers";
 
 /* ------------------------------------------------------------------ */
-/* 选项：按厂商分组的模型清单（来自 GET /providers）                      */
+/* 选项：按已配置/刚识别的接口分组的模型池                                */
 /* ------------------------------------------------------------------ */
+
+export type DraftEndpointPool = {
+  /** 目标动态厂商 ID（例如 endpoint-completions 或已有动态厂商 ID）。 */
+  providerId: string;
+  /** 下拉分组展示名称（例如 Completions / Responses API / Anthropic / Gemini）。 */
+  label: string;
+  /** 当前协议下已识别或手动添加的模型池。 */
+  models: ConfiguredModel[];
+  /** 是否存在尚未落库的端点变更（用于「保存并生效」自动先存接口再存路由）。 */
+  hasUnsavedChanges: boolean;
+  /** 是否满足保存前提（有效 Base URL + 至少一个模型）。 */
+  canSave: boolean;
+  /** 保存当前草稿接口并返回落库后的 ProviderRecordView；失败时抛错或返回 null。 */
+  ensureSaved: () => Promise<ProviderRecordView | null>;
+};
 
 type OptionGroup = {
   providerId: string;
@@ -41,26 +57,31 @@ function decodeRef(value: string): ProviderModelRef | null {
   return { provider: value.slice(0, sep), modelId: value.slice(sep + 2) };
 }
 
-function sameRef(a: ProviderModelRef | null | undefined, b: ProviderModelRef | null | undefined): boolean {
+function sameRef(
+  a: ProviderModelRef | null | undefined,
+  b: ProviderModelRef | null | undefined,
+): boolean {
   if (!a || !b) return a === b;
   return a.provider === b.provider && a.modelId === b.modelId;
 }
 
 const selectClass =
-  "h-8 w-full min-w-0 rounded-lg border border-border bg-shell px-2.5 text-xs text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-50";
+  "h-9 w-full min-w-0 rounded-xl border border-border bg-shell px-3 text-xs text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-50";
 
 function ModelRefSelect({
   value,
   groups,
   onChange,
-  placeholder = "选择模型",
+  emptyLabel,
   ariaLabel,
+  disabled = false,
 }: {
   value: ProviderModelRef | null;
   groups: OptionGroup[];
   onChange: (ref: ProviderModelRef | null) => void;
-  placeholder?: string;
+  emptyLabel: string;
   ariaLabel: string;
+  disabled?: boolean;
 }) {
   return (
     <select
@@ -68,8 +89,9 @@ function ModelRefSelect({
       value={value ? encodeRef(value) : ""}
       onChange={(event) => onChange(decodeRef(event.target.value))}
       aria-label={ariaLabel}
+      disabled={disabled}
     >
-      <option value="">{placeholder}</option>
+      <option value="">{emptyLabel}</option>
       {groups.map((group) => (
         <optgroup key={group.providerId} label={group.label}>
           {group.options.map((option) => (
@@ -84,19 +106,29 @@ function ModelRefSelect({
   );
 }
 
-const ROLE_META: Array<{ role: Exclude<ModelRole, "chat">; label: string; hint: string }> = [
-  { role: "subagent", label: "后台子代理", hint: "工具调用与分派任务的默认模型" },
-  { role: "dreaming", label: "记忆整理（Dreaming）", hint: "空闲时的记忆整理与摘要" },
-  { role: "compaction", label: "上下文压缩", hint: "长会话压缩用的模型" },
+const SECONDARY_ROLES: Array<{
+  role: Exclude<ModelRole, "chat">;
+  label: string;
+  hint: string;
+}> = [
+  { role: "subagent", label: "子代理", hint: "并行子任务与工具执行" },
+  { role: "dreaming", label: "记忆整合", hint: "空闲期记忆梳理与提炼" },
+  { role: "compaction", label: "上下文压缩", hint: "长对话自动摘要压缩" },
 ];
 
-export function RoleRoutingPanel() {
+export function RoleRoutingPanel({
+  draftEndpoint,
+}: {
+  draftEndpoint?: DraftEndpointPool | null;
+} = {}) {
   const routingQuery = useModelRouting();
   const providersQuery = useProviders();
   const updateMutation = useUpdateModelRouting();
 
   const [draft, setDraft] = useState<ModelRoutingConfig | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [savingAll, setSavingAll] = useState(false);
+  const [preflightError, setPreflightError] = useState<string | null>(null);
 
   // 服务端数据到达且本地未编辑时同步；编辑中不被后台失效覆盖。
   useEffect(() => {
@@ -106,23 +138,45 @@ export function RoleRoutingPanel() {
     }
   }, [dirty, routingQuery.data, updateMutation]);
 
-  // 编辑前（或 SSR 场景 effect 尚未执行）直接以查询数据为底稿。
   const view = draft ?? routingQuery.data?.routing ?? null;
 
+  // 将上方草稿识别出的可用模型池实时合入下拉选项（同 providerId 以最新草稿覆盖）。
   const groups = useMemo<OptionGroup[]>(() => {
     const items = providersQuery.data?.items ?? [];
-    return items
-      .filter((provider) => provider.enabled && provider.models.length > 0)
-      .map((provider) => ({
+    const byId = new Map<string, OptionGroup>();
+
+    for (const provider of items) {
+      if (!provider.enabled || provider.models.length === 0) continue;
+      byId.set(provider.id, {
         providerId: provider.id,
-        label: `${provider.label}${provider.source === "env" ? "（环境变量）" : ""}`,
+        label:
+          provider.source === "env"
+            ? `${provider.label}（环境变量）`
+            : provider.label,
         options: provider.models.map((model) => ({
           ref: { provider: provider.id, modelId: model.id },
           label: model.name?.trim() || model.id,
           contextWindow: model.contextWindow,
         })),
-      }));
-  }, [providersQuery.data]);
+      });
+    }
+
+    if (draftEndpoint && draftEndpoint.models.length > 0) {
+      byId.set(draftEndpoint.providerId, {
+        providerId: draftEndpoint.providerId,
+        label: draftEndpoint.hasUnsavedChanges
+          ? `${draftEndpoint.label}（刚识别）`
+          : draftEndpoint.label,
+        options: draftEndpoint.models.map((model) => ({
+          ref: { provider: draftEndpoint.providerId, modelId: model.id },
+          label: model.name?.trim() || model.id,
+          contextWindow: model.contextWindow,
+        })),
+      });
+    }
+
+    return [...byId.values()];
+  }, [providersQuery.data, draftEndpoint]);
 
   const setDraftField = (updater: (prev: ModelRoutingConfig) => ModelRoutingConfig) => {
     setDraft((prev) => {
@@ -130,10 +184,10 @@ export function RoleRoutingPanel() {
       return base ? updater(base) : prev;
     });
     setDirty(true);
+    setPreflightError(null);
     if (updateMutation.isError) updateMutation.reset();
   };
 
-  /** 非 chat 角色赋值：显式分支，避免联合计算键的类型噪音。 */
   const setRoleRef = (
     role: Exclude<ModelRole, "chat">,
     value: ProviderModelRef | null,
@@ -158,20 +212,42 @@ export function RoleRoutingPanel() {
     });
   };
 
-  const save = () => {
+  const save = async () => {
     if (!view || view.chat.primary.provider === "" || view.chat.primary.modelId === "") return;
-    updateMutation.mutate(view, {
-      onSuccess: () => setDirty(false),
-    });
+    setPreflightError(null);
+    setSavingAll(true);
+    try {
+      // 如果上方协议接口有刚识别尚未保存的配置，先静默落库再写角色路由。
+      if (draftEndpoint?.hasUnsavedChanges && draftEndpoint.canSave) {
+        const saved = await draftEndpoint.ensureSaved();
+        if (!saved) return;
+      }
+      if (!dirty) return;
+      await new Promise<void>((resolve) => {
+        updateMutation.mutate(view, {
+          onSuccess: () => {
+            setDirty(false);
+            resolve();
+          },
+          onError: () => resolve(),
+        });
+      });
+    } catch (error) {
+      const apiError = toApiError(error);
+      setPreflightError(providerErrorText(apiError.code, apiError.message));
+    } finally {
+      setSavingAll(false);
+    }
   };
 
-  // 保存失败内联展示（FALLBACK_CONTEXT_TOO_SMALL 等），随下一次编辑或成功清除。
-  const saveError = updateMutation.isError
-    ? (() => {
-        const apiError = toApiError(updateMutation.error);
-        return providerErrorText(apiError.code, apiError.message);
-      })()
-    : null;
+  const saveError =
+    preflightError ??
+    (updateMutation.isError
+      ? (() => {
+          const apiError = toApiError(updateMutation.error);
+          return providerErrorText(apiError.code, apiError.message);
+        })()
+      : null);
 
   const resolved = routingQuery.data?.resolved;
   const resolvedText = (role: ModelRole): string | null => {
@@ -184,12 +260,15 @@ export function RoleRoutingPanel() {
       <section className="rounded-2xl border border-border bg-card p-4 sm:p-5">
         <div className="mb-4 flex items-center gap-2">
           <Route className="size-4 text-text-muted" />
-          <h2 className="text-sm font-semibold tracking-tight text-foreground">角色路由</h2>
+          <h2 className="text-sm font-semibold tracking-tight text-foreground">
+            角色模型动态分配
+          </h2>
         </div>
         <div className="space-y-3">
-          <Skeleton className="h-9 w-full rounded-lg" />
-          <Skeleton className="h-9 w-2/3 rounded-lg" />
-          <Skeleton className="h-9 w-full rounded-lg" />
+          <Skeleton className="h-10 w-full rounded-xl" />
+          <Skeleton className="h-10 w-full rounded-xl" />
+          <Skeleton className="h-10 w-full rounded-xl" />
+          <Skeleton className="h-10 w-full rounded-xl" />
         </div>
       </section>
     );
@@ -200,7 +279,9 @@ export function RoleRoutingPanel() {
       <section className="rounded-2xl border border-border bg-card p-4 sm:p-5">
         <div className="mb-3 flex items-center gap-2">
           <Route className="size-4 text-text-muted" />
-          <h2 className="text-sm font-semibold tracking-tight text-foreground">角色路由</h2>
+          <h2 className="text-sm font-semibold tracking-tight text-foreground">
+            角色模型动态分配
+          </h2>
         </div>
         <div className="flex items-start justify-between gap-3 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           <span>路由配置加载失败：{toApiError(routingQuery.error).message}</span>
@@ -220,78 +301,73 @@ export function RoleRoutingPanel() {
   if (!view) return null;
 
   const noModels = groups.every((group) => group.options.length === 0);
+  const canSubmit =
+    !noModels &&
+    !savingAll &&
+    !updateMutation.isPending &&
+    (dirty || Boolean(draftEndpoint?.hasUnsavedChanges && draftEndpoint.canSave));
 
   return (
     <section className="flex min-w-0 flex-col rounded-2xl border border-border bg-card p-4 sm:p-5">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <h2 className="flex min-w-0 items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
           <Route className="size-4 shrink-0 text-text-muted" />
-          <span>角色路由</span>
-          <span className="shrink-0 rounded-full border border-hairline bg-shell px-2 py-0.5 text-[10.5px] font-normal text-text-muted">
-            跨厂商兜底链
-          </span>
+          <span>角色模型动态分配</span>
         </h2>
-        <Button
-          type="button"
-          size="sm"
-          className="h-8 rounded-full px-3.5 text-xs"
-          onClick={save}
-          disabled={!dirty || updateMutation.isPending || noModels}
-        >
-          {updateMutation.isPending ? (
-            <Spinner className="size-3.5" />
-          ) : (
-            <Save className="size-3.5" />
-          )}
-          保存路由
-        </Button>
+        {resolvedText("chat") && (
+          <span className="max-w-full truncate font-mono text-[11px] text-text-muted">
+            当前主模型：{resolvedText("chat")}
+          </span>
+        )}
       </div>
 
       {noModels && (
-        <p className="mb-3 rounded-xl border border-attention-border bg-attention-bg px-3 py-2 text-xs text-attention">
-          还没有可用模型：先在上方添加或启用一个厂商。
+        <p className="mb-4 rounded-xl border border-attention-border bg-attention-bg px-3 py-2 text-xs text-attention">
+          还没有可用模型：请在上方填写 Base URL 自动识别可用模型，或手动补充模型 ID。
         </p>
       )}
 
-      <div className="space-y-4">
-        {/* 主对话 */}
-        <div className="rounded-xl border border-hairline bg-shell p-3.5">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+      {/* 4 行清晰分配：主对话（含可选降级备选链） + 子代理 / 记忆整合 / 上下文压缩 */}
+      <div className="divide-y divide-hairline">
+        {/* 行 1：主对话 + 降级备选链 */}
+        <div className="pb-4">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
             <div className="min-w-0">
               <p className="text-[13px] font-medium text-foreground">主对话</p>
-              <p className="mt-0.5 text-[11px] text-text-muted">
-                默认回复使用的模型；失败时按下方备选链依次降级
+              <p className="mt-0.5 text-[11.5px] text-text-muted">
+                日常回复默认使用的主模型
               </p>
             </div>
-            {resolvedText("chat") && (
-              <span className="shrink-0 font-mono text-[10.5px] text-text-muted">
-                生效：{resolvedText("chat")}
-              </span>
-            )}
+            <div className="w-full min-w-0 sm:w-72 sm:shrink-0">
+              <ModelRefSelect
+                value={view.chat.primary}
+                groups={groups}
+                onChange={(ref) => {
+                  if (ref) {
+                    setDraftField((prev) => ({
+                      ...prev,
+                      chat: { ...prev.chat, primary: ref },
+                    }));
+                  }
+                }}
+                emptyLabel="选择主对话模型"
+                ariaLabel="主对话模型"
+                disabled={noModels}
+              />
+            </div>
           </div>
 
-          <ModelRefSelect
-            value={view.chat.primary}
-            groups={groups}
-            onChange={(ref) => {
-              if (ref) {
-                setDraftField((prev) => ({ ...prev, chat: { ...prev.chat, primary: ref } }));
-              }
-            }}
-            placeholder="选择主模型"
-            ariaLabel="主对话模型"
-          />
-
-          <div className="mt-3">
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <span className="text-[11.5px] font-medium text-text-muted">
-                降级备选（按顺序尝试，可为空）
+          {/* 降级备选链（可选） */}
+          <div className="mt-3 rounded-xl border border-hairline bg-shell/70 px-3 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-text-muted">
+                降级备选链（可选，主模型不可用时按顺序切换）
               </span>
               <Button
                 type="button"
-                variant="outline"
+                variant="ghost"
                 size="sm"
-                className="h-7 rounded-full border-border bg-card px-2.5 text-[11px]"
+                className="h-6 rounded-full px-2 text-[11px] text-text-secondary hover:text-foreground"
                 onClick={() =>
                   setDraftField((prev) => ({
                     ...prev,
@@ -308,22 +384,24 @@ export function RoleRoutingPanel() {
               </Button>
             </div>
 
-            {view.chat.fallbacks.length === 0 ? (
-              <p className="text-[11px] text-text-muted">未配置备选，主模型不可用时直接报错。</p>
-            ) : (
-              <ol className="space-y-1.5">
+            {view.chat.fallbacks.length > 0 && (
+              <ol className="mt-2 space-y-1.5">
                 {view.chat.fallbacks.map((fallback, index) => {
                   const isEmpty = fallback.provider === "" || fallback.modelId === "";
                   const duplicate =
                     !isEmpty &&
                     (sameRef(fallback, view.chat.primary) ||
-                      view.chat.fallbacks.some((other, i) => i !== index && sameRef(other, fallback)));
+                      view.chat.fallbacks.some(
+                        (other, i) => i !== index && sameRef(other, fallback),
+                      ));
                   return (
                     <li
                       key={index}
                       className={cn(
                         "flex items-center gap-1.5 rounded-lg border px-2 py-1.5",
-                        duplicate ? "border-attention-border bg-attention-bg" : "border-border bg-card",
+                        duplicate
+                          ? "border-attention-border bg-attention-bg"
+                          : "border-border bg-card",
                       )}
                     >
                       <span className="w-4 shrink-0 text-center font-mono text-[10px] text-text-muted">
@@ -344,7 +422,7 @@ export function RoleRoutingPanel() {
                               },
                             }))
                           }
-                          placeholder="选择备选模型"
+                          emptyLabel="选择备选模型"
                           ariaLabel={`备选模型 ${index + 1}`}
                         />
                         {duplicate && (
@@ -397,63 +475,67 @@ export function RoleRoutingPanel() {
           </div>
         </div>
 
-        {/* 其余角色：继承主对话或单独指定 */}
-        <div className="grid gap-3 sm:grid-cols-3">
-          {ROLE_META.map(({ role, label, hint }) => {
-            const ref = view[role];
-            const inherit = ref === null;
-            return (
-              <div key={role} className="min-w-0 rounded-xl border border-hairline bg-shell p-3">
-                <p className="text-[12.5px] font-medium text-foreground">{label}</p>
-                <p className="mt-0.5 text-[11px] leading-relaxed text-text-muted">{hint}</p>
-                <label className="mt-2.5 flex items-center gap-2 text-[11.5px] text-text-secondary">
-                  <input
-                    type="checkbox"
-                    checked={inherit}
-                    onChange={(event) =>
-                      setRoleRef(
-                        role,
-                        event.target.checked ? null : { ...view.chat.primary },
-                      )
-                    }
-                    className="size-3.5 accent-current"
-                  />
-                  继承主对话
-                </label>
-                <div className="mt-2">
-                  {inherit ? (
-                    <p className="truncate font-mono text-[10.5px] text-text-muted">
-                      {resolvedText(role) ? `→ ${resolvedText(role)}` : "跟随主对话模型"}
-                    </p>
-                  ) : (
-                    <ModelRefSelect
-                      value={ref}
-                      groups={groups}
-                      onChange={(next) =>
-                        setRoleRef(role, next ?? { ...view.chat.primary })
-                      }
-                      placeholder={`选择${label}模型`}
-                      ariaLabel={label}
-                    />
-                  )}
-                </div>
+        {/* 行 2-4：子代理 / 记忆整合 / 上下文压缩 */}
+        {SECONDARY_ROLES.map(({ role, label, hint }) => {
+          const ref = view[role];
+          const effective = resolvedText(role);
+          return (
+            <div
+              key={role}
+              className="flex flex-col gap-2 py-3.5 last:pb-0 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+            >
+              <div className="min-w-0">
+                <p className="text-[13px] font-medium text-foreground">{label}</p>
+                <p className="mt-0.5 truncate text-[11.5px] text-text-muted">
+                  {ref === null && effective ? `${hint} · 跟随 ${effective}` : hint}
+                </p>
               </div>
-            );
-          })}
-        </div>
+              <div className="w-full min-w-0 sm:w-72 sm:shrink-0">
+                <ModelRefSelect
+                  value={ref}
+                  groups={groups}
+                  onChange={(next) => setRoleRef(role, next)}
+                  emptyLabel="继承主对话"
+                  ariaLabel={label}
+                  disabled={noModels}
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
 
-        {saveError && (
-          <p className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            {saveError}
-          </p>
-        )}
+      {saveError && (
+        <p className="mt-4 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          {saveError}
+        </p>
+      )}
 
-        {updateMutation.isSuccess && !dirty && (
-          <p className="flex items-center gap-1.5 text-[11px] text-online">
-            <CheckCircle2 className="size-3.5" />
-            路由已保存并即时生效
-          </p>
-        )}
+      {/* 极简底部栏：无重启热生效提示 + 纯白主按钮 */}
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-hairline pt-4">
+        <p className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-text-muted">
+          {updateMutation.isSuccess && !dirty ? (
+            <>
+              <CheckCircle2 className="size-3.5 shrink-0 text-online" />
+              <span className="text-online">已保存并立即热生效</span>
+            </>
+          ) : (
+            <span>保存后无重启立即热生效</span>
+          )}
+        </p>
+
+        <Button
+          type="button"
+          size="sm"
+          className="h-9 rounded-full bg-primary px-5 text-xs font-medium text-primary-foreground hover:opacity-90"
+          onClick={() => void save()}
+          disabled={!canSubmit}
+        >
+          {savingAll || updateMutation.isPending ? (
+            <Spinner className="size-3.5" />
+          ) : null}
+          保存并生效
+        </Button>
       </div>
     </section>
   );

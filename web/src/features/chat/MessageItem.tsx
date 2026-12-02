@@ -107,7 +107,7 @@ export function MessageItem({
     const pending = message.status === "sending" || message.status === "queued";
     return (
       <div className="flex flex-col items-end gap-1 animate-fade-up">
-        <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-[20px] border border-hairline bg-bubble-user px-4 py-2.5 text-[14.5px] leading-relaxed text-bubble-user-foreground sm:max-w-[74%]">
+        <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-[20px] border border-hairline bg-bubble-user px-4 py-2.5 text-[14.5px] leading-[1.68] text-bubble-user-foreground sm:max-w-[74%]">
           {message.text}
         </div>
         <div className="flex flex-wrap items-center justify-end gap-1.5 pr-1 text-[11px] text-text-muted">

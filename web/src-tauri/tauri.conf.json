@@ -1,6 +1,6 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "Aster",
+  "productName": "Piko",
   "version": "0.1.0",
   "identifier": "com.aster.desktop",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Aster",
+        "title": "Piko",
         "width": 1100,
         "height": 760,
         "minWidth": 380,

@@ -8,19 +8,7 @@ import {
   type ProviderModelRef,
   type ProviderRecordView,
 } from "@/api/providers";
-import { RoleRoutingPanel } from "./RoleRoutingPanel";
-
-/**
- * WS-4 contract test for WS-3's RoleRoutingPanel.
- *
- * WS-3 落地的是 hooks 容器（useModelRouting/useProviders/useUpdateModelRouting，
- * 与 ModelPicker 同构），无受控 props；因此这里 mock ./use-providers 直接注入
- * 查询/突变状态，用 renderToStaticMarkup 做静态断言（本仓库 vitest 跑在 node
- * 环境，无 DOM、无 testing-library）。
- *
- * 交互契约（编辑 → PUT body）由 api/providers.test.ts 的 updateModelRouting
- * 测试兜底：PUT /api/v1/model-routing 的 body 是裸 ModelRoutingConfig。
- */
+import { RoleRoutingPanel, type DraftEndpointPool } from "./RoleRoutingPanel";
 
 const hooks = vi.hoisted(() => ({
   useModelRouting: vi.fn(),
@@ -37,7 +25,7 @@ function provider(overrides: Partial<ProviderRecordView> = {}): ProviderRecordVi
   return {
     id: "gw",
     presetId: "custom-openai",
-    label: "网关 Alpha",
+    label: "Completions",
     source: "dynamic",
     enabled: true,
     baseUrl: "http://127.0.0.1:9100/v1",
@@ -109,6 +97,7 @@ type SetupOptions = {
   routingPending?: boolean;
   routingError?: Error;
   providersPending?: boolean;
+  draftEndpoint?: DraftEndpointPool | null;
 };
 
 function renderPanel(opts: SetupOptions = {}): { html: string; mutation: MutationStub } {
@@ -131,7 +120,10 @@ function renderPanel(opts: SetupOptions = {}): { html: string; mutation: Mutatio
     error: null,
   });
   hooks.useUpdateModelRouting.mockReturnValue(mut);
-  return { html: renderToStaticMarkup(<RoleRoutingPanel />), mutation: mut };
+  return {
+    html: renderToStaticMarkup(<RoleRoutingPanel draftEndpoint={opts.draftEndpoint} />),
+    mutation: mut,
+  };
 }
 
 function countOccurrences(haystack: string, needle: string): number {
@@ -143,28 +135,52 @@ beforeEach(() => {
 });
 
 describe("RoleRoutingPanel 渲染契约", () => {
-  it("渲染四个角色：chat 主模型 + subagent/dreaming/compaction", () => {
+  it("渲染四个角色行（主对话 / 子代理 / 记忆整合 / 上下文压缩）与底部热生效提示", () => {
     const { html } = renderPanel();
-    // 主对话模型的可选值里应包含 provider::modelId 编码。
+    expect(html).toContain("角色模型动态分配");
+    expect(html).toContain("主对话");
+    expect(html).toContain("子代理");
+    expect(html).toContain("记忆整合");
+    expect(html).toContain("上下文压缩");
+    expect(html).toContain("保存后无重启立即热生效");
+    expect(html).toContain("保存并生效");
     expect(html).toContain("gpt-4o-mini");
-    expect(html).toMatch(/主对话|主模型/i);
-    expect(html).toMatch(/子代理|subagent/i);
-    expect(html).toMatch(/上下文压缩|compaction/i);
+    expect(countOccurrences(html, "<select")).toBe(4);
   });
 
-  it("subagent 为 null 时显示「继承主对话」；设置后渲染独立 select", () => {
+  it("subagent 为 null 时默认继承主对话；指定后选中目标模型", () => {
     const { html: inherited } = renderPanel({ routing: routing({ subagent: null }) });
     expect(inherited).toContain("继承主对话");
-    // 全部继承：只有主对话一个 select；chat「生效」+ 3 处角色 resolved 文案。
-    expect(countOccurrences(inherited, "<select")).toBe(1);
     expect(countOccurrences(inherited, "openai / gpt-4o-mini")).toBe(4);
 
     const { html: own } = renderPanel({ routing: routing({ subagent: GW_MODEL }) });
-    expect(own).toContain("m1");
-    expect(own).toContain("网关 Alpha");
-    // subagent 独立指定后多出一个 select，resolved 文案少一处。
-    expect(countOccurrences(own, "<select")).toBe(2);
+    expect(own).toContain("gw::m1");
     expect(countOccurrences(own, "openai / gpt-4o-mini")).toBe(3);
+  });
+
+  it("上方草稿自动识别出的模型实时合入四个角色下拉池", () => {
+    const { html } = renderPanel({
+      draftEndpoint: {
+        providerId: "endpoint-gemini",
+        label: "Gemini",
+        models: [
+          {
+            id: "gemini-2.5-pro",
+            name: "Gemini 2.5 Pro",
+            api: "google-generative-ai",
+            contextWindow: 1_048_576,
+            maxTokens: 65_536,
+            origin: "catalog",
+          },
+        ],
+        hasUnsavedChanges: true,
+        canSave: true,
+        ensureSaved: vi.fn().mockResolvedValue(null),
+      },
+    });
+    expect(html).toContain("Gemini（刚识别）");
+    expect(html).toContain("endpoint-gemini::gemini-2.5-pro");
+    expect(html).toContain("Gemini 2.5 Pro");
   });
 
   it("保存失败内联展示：FALLBACK_CONTEXT_TOO_SMALL 文案可读", () => {
@@ -182,27 +198,45 @@ describe("RoleRoutingPanel 渲染契约", () => {
     const { html } = renderPanel({
       providers: [...PROVIDERS, provider({ id: "off", label: "停用网关", enabled: false })],
     });
-    // enabled:false 的厂商不能被路由引用，整组 optgroup 不应出现。
     expect(html).not.toContain("停用网关");
   });
 
   it("加载中渲染骨架而非空表单；路由查询失败时展示重试", () => {
     const { html: pendingHtml } = renderPanel({ routingPending: true });
-    expect(pendingHtml).toContain("角色路由");
-    expect(pendingHtml).not.toContain("保存路由");
+    expect(pendingHtml).toContain("角色模型动态分配");
+    expect(pendingHtml).not.toContain("保存并生效");
 
     const { html: errorHtml } = renderPanel({ routingError: new ApiError("NETWORK_ERROR", "x", 0) });
-    expect(errorHtml).toContain("角色路由");
+    expect(errorHtml).toContain("角色模型动态分配");
     expect(errorHtml).toContain("重试");
   });
 });
 
 describe("RoleRoutingPanel 保存契约", () => {
-  it("保存按钮存在且未编辑时禁用（脏检查保护 PUT）", () => {
+  it("无未保存改动时「保存并生效」禁用；有草稿可保存时启用", () => {
     const { html } = renderPanel();
-    expect(html).toContain("保存路由");
-    // dirty=false 时按钮 disabled，避免无意义 PUT。
-    const saveButton = html.match(/<button[^>]*>[^]*?保存路由[^]*?<\/button>/)?.[0] ?? "";
-    expect(saveButton).toContain("disabled");
+    const saveButton = html.match(/<button[^>]*>保存并生效<\/button>/)?.[0] ?? "";
+    expect(saveButton).toContain('disabled=""');
+
+    const { html: withDraft } = renderPanel({
+      draftEndpoint: {
+        providerId: "endpoint-responses",
+        label: "Responses API",
+        models: [
+          {
+            id: "gpt-5.4",
+            api: "openai-responses",
+            contextWindow: 400_000,
+            maxTokens: 128_000,
+            origin: "catalog",
+          },
+        ],
+        hasUnsavedChanges: true,
+        canSave: true,
+        ensureSaved: vi.fn().mockResolvedValue(null),
+      },
+    });
+    const activeButton = withDraft.match(/<button[^>]*>保存并生效<\/button>/)?.[0] ?? "";
+    expect(activeButton).not.toContain('disabled=""');
   });
 });

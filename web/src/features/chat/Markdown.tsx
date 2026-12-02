@@ -90,17 +90,17 @@ const components: Components = {
       return <code className={cn("font-mono", className)}>{children}</code>;
     }
     return (
-      <code className="rounded bg-code-bg px-1.5 py-0.5 font-mono text-[0.86em] text-foreground/90 ring-1 ring-border/60">
+      <code className="mx-[0.08em] inline-block rounded-md border border-chip-border/80 bg-chip px-1.5 py-[0.08em] align-baseline font-mono text-[0.84em] leading-[1.45] text-foreground/95">
         {children}
       </code>
     );
   },
   a: ({ href, children }) => <SafeLink href={href}>{children}</SafeLink>,
   img: () => null,
-  p: ({ children }) => <p className="my-2 leading-relaxed first:mt-0 last:mb-0">{children}</p>,
-  ul: ({ children }) => <ul className="my-2 list-disc space-y-1 pl-5">{children}</ul>,
-  ol: ({ children }) => <ol className="my-2 list-decimal space-y-1 pl-5">{children}</ol>,
-  li: ({ children }) => <li className="leading-relaxed">{children}</li>,
+  p: ({ children }) => <p className="my-2.5 leading-[1.7] first:mt-0 last:mb-0">{children}</p>,
+  ul: ({ children }) => <ul className="my-2 list-disc space-y-1.5 pl-5">{children}</ul>,
+  ol: ({ children }) => <ol className="my-2 list-decimal space-y-1.5 pl-5">{children}</ol>,
+  li: ({ children }) => <li className="leading-[1.7]">{children}</li>,
   h1: ({ children }) => <h1 className="mb-2 mt-4 text-xl font-semibold first:mt-0">{children}</h1>,
   h2: ({ children }) => <h2 className="mb-2 mt-4 text-lg font-semibold first:mt-0">{children}</h2>,
   h3: ({ children }) => <h3 className="mb-1.5 mt-3 text-base font-semibold first:mt-0">{children}</h3>,
@@ -133,7 +133,7 @@ const components: Components = {
 
 export function Markdown({ text }: { text: string }) {
   return (
-    <div className="text-[15px] text-foreground/95 [overflow-wrap:anywhere]">
+    <div className="text-[14.5px] leading-[1.7] text-foreground/95 [overflow-wrap:anywhere]">
       <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={components}>
         {text}
       </ReactMarkdown>

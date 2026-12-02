@@ -437,6 +437,313 @@ paths:
                 writeFailed:
                   value:
                     error: { code: SELECTION_WRITE_FAILED, message: 模型选择保存失败 }
+  /api/v1/provider-presets:
+    get:
+      tags: [models]
+      operationId: listProviderPresets
+      summary: List built-in provider presets
+      responses:
+        "200":
+          description: Preset catalog for quick protocol/endpoint setup.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [presets]
+                properties:
+                  presets:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ProviderPreset"
+        "503":
+          description: Model configuration service is disabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/providers:
+    get:
+      tags: [models]
+      operationId: listProviders
+      summary: List configured env and dynamic model providers (credentials masked)
+      responses:
+        "200":
+          description: Merged env (read-only) and dynamic providers.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ProviderRecordView"
+        "503":
+          description: Model configuration service is disabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      tags: [models]
+      operationId: createProvider
+      summary: Register a dynamic model provider endpoint
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProviderCreateInput"
+      responses:
+        "201":
+          description: Dynamic provider created and hot-loaded into the model pool.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [provider]
+                properties:
+                  provider:
+                    $ref: "#/components/schemas/ProviderRecordView"
+        "400":
+          description: Invalid provider config or base URL.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Provider id conflict.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/providers/test:
+    post:
+      tags: [models]
+      operationId: testProviderDraft
+      summary: Dry-run connectivity probe and automatic model discovery (not persisted)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProviderTestInput"
+      responses:
+        "200":
+          description: Probe outcome including discovered models up to the safety cap (200).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderTestResult"
+        "400":
+          description: Invalid base URL, catalogPath, protocol, or auth shape.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/providers/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: "^[a-z][a-z0-9-]{0,23}$"
+    patch:
+      tags: [models]
+      operationId: updateProvider
+      summary: Update a dynamic model provider and hot-reload the model pool
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProviderUpdateInput"
+      responses:
+        "200":
+          description: Updated provider view.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [provider]
+                properties:
+                  provider:
+                    $ref: "#/components/schemas/ProviderRecordView"
+        "400":
+          description: Invalid update payload.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Provider not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Provider is read-only (env) or referenced by active routing.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [models]
+      operationId: deleteProvider
+      summary: Delete an unused dynamic model provider
+      responses:
+        "204":
+          description: Provider deleted.
+        "404":
+          description: Provider not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Provider is read-only (env) or in use by model routing.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/providers/{id}/test:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      tags: [models]
+      operationId: testSavedProvider
+      summary: Probe a saved provider using its server-side credential and discover models
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                modelId:
+                  type: string
+      responses:
+        "200":
+          description: Probe outcome including discovered models.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderTestResult"
+        "404":
+          description: Provider not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/providers/{id}/models/refresh:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      tags: [models]
+      operationId: refreshProviderModels
+      summary: Fetch remote catalog models and merge into a dynamic provider
+      responses:
+        "200":
+          description: Refreshed provider and counts.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [provider, added, skipped]
+                properties:
+                  provider:
+                    $ref: "#/components/schemas/ProviderRecordView"
+                  added:
+                    type: integer
+                  skipped:
+                    type: integer
+        "404":
+          description: Provider not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Provider is read-only.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Remote catalog fetch failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/model-routing:
+    get:
+      tags: [models]
+      operationId: getModelRouting
+      summary: Get role-based model routing and resolved targets
+      responses:
+        "200":
+          description: Current routing config and resolved role refs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelRoutingUpdate"
+        "503":
+          description: Model configuration service is disabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      tags: [models]
+      operationId: updateModelRouting
+      summary: Validate, persist and hot-apply role-based model routing
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ModelRoutingConfig"
+      responses:
+        "200":
+          description: Saved routing, resolved refs, and effective timing.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelRoutingSaveResult"
+        "400":
+          description: Invalid routing structure or duplicate fallbacks.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Referenced provider or model not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Fallback context window is smaller than chat.primary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /api/v1/connectors:
     get:
       tags: [connectors]
@@ -1096,6 +1403,335 @@ components:
         degraded:
           type: boolean
           description: True only when a manual selection was unavailable and another model answered.
+    SupportedApi:
+      type: string
+      enum:
+        - openai-completions
+        - openai-responses
+        - anthropic-messages
+        - google-generative-ai
+    ModelModality:
+      type: string
+      enum: [text, image]
+    ModelCost:
+      type: object
+      additionalProperties: false
+      required: [input, output, cacheRead, cacheWrite]
+      properties:
+        input: { type: number }
+        output: { type: number }
+        cacheRead: { type: number }
+        cacheWrite: { type: number }
+    DynamicModelEntry:
+      type: object
+      additionalProperties: false
+      required: [id, api, contextWindow, maxTokens]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        api:
+          $ref: "#/components/schemas/SupportedApi"
+        contextWindow: { type: integer }
+        maxTokens: { type: integer }
+        reasoning: { type: boolean }
+        input:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelModality"
+    ConfiguredModel:
+      type: object
+      additionalProperties: false
+      required: [id, api, contextWindow, maxTokens]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        api:
+          $ref: "#/components/schemas/SupportedApi"
+        contextWindow: { type: integer }
+        maxTokens: { type: integer }
+        reasoning: { type: boolean }
+        input:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelModality"
+        cost:
+          $ref: "#/components/schemas/ModelCost"
+        compat:
+          type: object
+          additionalProperties: true
+        origin:
+          type: string
+          enum: [preset, catalog, manual]
+    ProviderAuthInput:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type, apiKey]
+          properties:
+            type: { type: string, const: api_key }
+            apiKey: { type: string, minLength: 1 }
+        - type: object
+          additionalProperties: false
+          required: [type, envVar]
+          properties:
+            type: { type: string, const: api_key }
+            envVar: { type: string, minLength: 1 }
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: { type: string, const: none }
+    ProviderAuthView:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type, mode, hasCredential, hint]
+          properties:
+            type: { type: string, const: api_key }
+            mode: { type: string, const: stored }
+            hasCredential: { type: boolean, const: true }
+            hint: { type: string }
+        - type: object
+          additionalProperties: false
+          required: [type, mode, envVar, hasCredential]
+          properties:
+            type: { type: string, const: api_key }
+            mode: { type: string, const: env }
+            envVar: { type: string }
+            hasCredential: { type: boolean }
+        - type: object
+          additionalProperties: false
+          required: [type, hasCredential]
+          properties:
+            type: { type: string, const: none }
+            hasCredential: { type: boolean, const: true }
+    ProviderPreset:
+      type: object
+      additionalProperties: false
+      required:
+        - presetId
+        - label
+        - category
+        - defaultApi
+        - supportedApis
+        - defaultBaseUrl
+        - defaultAuthType
+        - supportsCatalogFetch
+        - defaultModels
+      properties:
+        presetId: { type: string }
+        label: { type: string }
+        category:
+          type: string
+          enum: [official, gateway, local]
+        defaultApi:
+          $ref: "#/components/schemas/SupportedApi"
+        supportedApis:
+          type: array
+          items:
+            $ref: "#/components/schemas/SupportedApi"
+        defaultBaseUrl: { type: string }
+        defaultAuthType:
+          type: string
+          enum: [api_key, none]
+        supportsCatalogFetch: { type: boolean }
+        defaultCatalogPath: { type: string }
+        defaultModels:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConfiguredModel"
+    ProviderCatalogOption:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path: { type: string }
+        timeoutMs: { type: integer }
+    ProviderRecordView:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - presetId
+        - label
+        - source
+        - enabled
+        - baseUrl
+        - defaultApi
+        - auth
+        - models
+        - updatedAt
+      properties:
+        id:
+          type: string
+          pattern: "^[a-z][a-z0-9-]{0,23}$"
+        presetId:
+          type: [string, "null"]
+        label: { type: string }
+        source:
+          type: string
+          enum: [env, dynamic]
+        enabled: { type: boolean }
+        baseUrl: { type: string }
+        apiBaseUrls:
+          type: object
+          additionalProperties:
+            type: string
+        defaultApi:
+          $ref: "#/components/schemas/SupportedApi"
+        auth:
+          $ref: "#/components/schemas/ProviderAuthView"
+        catalog:
+          $ref: "#/components/schemas/ProviderCatalogOption"
+        models:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConfiguredModel"
+        updatedAt: { type: string }
+    ProviderCreateInput:
+      type: object
+      additionalProperties: false
+      required: [id, baseUrl, auth]
+      properties:
+        id:
+          type: string
+          pattern: "^[a-z][a-z0-9-]{0,23}$"
+        presetId:
+          type: [string, "null"]
+        label: { type: string }
+        baseUrl: { type: string }
+        apiBaseUrls:
+          type: object
+          additionalProperties:
+            type: string
+        defaultApi:
+          $ref: "#/components/schemas/SupportedApi"
+        auth:
+          $ref: "#/components/schemas/ProviderAuthInput"
+        enabled: { type: boolean }
+        catalog:
+          $ref: "#/components/schemas/ProviderCatalogOption"
+        models:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConfiguredModel"
+    ProviderUpdateInput:
+      type: object
+      additionalProperties: false
+      properties:
+        presetId:
+          type: [string, "null"]
+        label: { type: string }
+        baseUrl: { type: string }
+        apiBaseUrls:
+          type: object
+          additionalProperties:
+            type: string
+        defaultApi:
+          $ref: "#/components/schemas/SupportedApi"
+        auth:
+          $ref: "#/components/schemas/ProviderAuthInput"
+        enabled: { type: boolean }
+        catalog:
+          $ref: "#/components/schemas/ProviderCatalogOption"
+        models:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConfiguredModel"
+    ProviderTestInput:
+      type: object
+      additionalProperties: false
+      required: [baseUrl, defaultApi, auth]
+      properties:
+        baseUrl: { type: string }
+        defaultApi:
+          $ref: "#/components/schemas/SupportedApi"
+        auth:
+          $ref: "#/components/schemas/ProviderAuthInput"
+        testModelId: { type: string }
+        catalogPath: { type: string }
+    ProviderTestResult:
+      type: object
+      additionalProperties: false
+      required: [ok, latencyMs]
+      properties:
+        ok: { type: boolean }
+        latencyMs: { type: integer }
+        discoveredModels: { type: integer }
+        sampleModels:
+          type: array
+          items: { type: string }
+        models:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/DynamicModelEntry"
+        errorCode: { type: string }
+        message: { type: string }
+    ProviderModelRef:
+      type: object
+      additionalProperties: false
+      required: [provider, modelId]
+      properties:
+        provider: { type: string }
+        modelId: { type: string }
+    ModelRoutingConfig:
+      type: object
+      additionalProperties: false
+      required: [chat, subagent, dreaming, compaction]
+      properties:
+        chat:
+          type: object
+          additionalProperties: false
+          required: [primary, fallbacks]
+          properties:
+            primary:
+              $ref: "#/components/schemas/ProviderModelRef"
+            fallbacks:
+              type: array
+              items:
+                $ref: "#/components/schemas/ProviderModelRef"
+        subagent:
+          oneOf:
+            - $ref: "#/components/schemas/ProviderModelRef"
+            - type: "null"
+        dreaming:
+          oneOf:
+            - $ref: "#/components/schemas/ProviderModelRef"
+            - type: "null"
+        compaction:
+          oneOf:
+            - $ref: "#/components/schemas/ProviderModelRef"
+            - type: "null"
+    ModelRoutingUpdate:
+      type: object
+      additionalProperties: false
+      required: [routing, resolved]
+      properties:
+        routing:
+          $ref: "#/components/schemas/ModelRoutingConfig"
+        resolved:
+          type: object
+          additionalProperties: false
+          required: [chat, subagent, dreaming, compaction]
+          properties:
+            chat:
+              $ref: "#/components/schemas/ProviderModelRef"
+            subagent:
+              $ref: "#/components/schemas/ProviderModelRef"
+            dreaming:
+              $ref: "#/components/schemas/ProviderModelRef"
+            compaction:
+              $ref: "#/components/schemas/ProviderModelRef"
+    ModelRoutingSaveResult:
+      allOf:
+        - $ref: "#/components/schemas/ModelRoutingUpdate"
+        - type: object
+          additionalProperties: false
+          properties:
+            effective:
+              type: string
+              enum: [immediate, next_request]
     ConnectorProvider:
       type: string
       enum: [github, gmail, outlook, linear, notion, google_calendar, google_drive, mcp_stdio]

@@ -13,6 +13,7 @@ import type {
 } from "../secrets";
 import type {
   ConfiguredModel,
+  DynamicModelEntry,
   ModelRole,
   ModelRoutingConfig,
   ModelRoutingUpdate,
@@ -27,6 +28,7 @@ import type {
   ProviderTestResult,
   ProviderUpdateInput,
   ProvidersChangedAction,
+  SupportedApi,
 } from "../providers";
 import type {
   McpServerSummary,
@@ -2931,7 +2933,51 @@ export function mockDeleteProvider(id: string): { ok: true } | MockFailure {
   return { ok: true };
 }
 
-/** Dry-run 测试：不校验凭据真伪，只校验 baseUrl 形态。 */
+function mockDiscoveredModels(api: SupportedApi, baseUrl: string): DynamicModelEntry[] {
+  const lower = baseUrl.toLowerCase();
+  if (api === "openai-responses") {
+    return [
+      { id: "gpt-5.4", name: "GPT-5.4", api, contextWindow: 400_000, maxTokens: 128_000, reasoning: true },
+      { id: "gpt-5.4-mini", name: "GPT-5.4 mini", api, contextWindow: 400_000, maxTokens: 128_000 },
+      { id: "o3-mini", name: "o3-mini", api, contextWindow: 200_000, maxTokens: 100_000, reasoning: true },
+    ];
+  }
+  if (api === "anthropic-messages") {
+    return [
+      { id: "claude-opus-4-6", name: "Claude Opus 4.6", api, contextWindow: 200_000, maxTokens: 64_000, reasoning: true },
+      { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", api, contextWindow: 200_000, maxTokens: 64_000 },
+      { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", api, contextWindow: 200_000, maxTokens: 16_000 },
+    ];
+  }
+  if (api === "google-generative-ai") {
+    return [
+      { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", api, contextWindow: 1_048_576, maxTokens: 65_536, reasoning: true },
+      { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", api, contextWindow: 1_048_576, maxTokens: 65_536 },
+      { id: "gemini-2.5-flash-lite", name: "Gemini 2.5 Flash-Lite", api, contextWindow: 1_048_576, maxTokens: 65_536 },
+    ];
+  }
+  if (lower.includes("11434") || lower.includes("ollama")) {
+    return [
+      { id: "qwen3-8b", name: "Qwen3 8B", api, contextWindow: 32_768, maxTokens: 8_192 },
+      { id: "llama3.1-8b", name: "Llama 3.1 8B", api, contextWindow: 131_072, maxTokens: 8_192 },
+      { id: "deepseek-r1:8b", name: "DeepSeek R1 8B", api, contextWindow: 65_536, maxTokens: 8_192, reasoning: true },
+    ];
+  }
+  if (lower.includes("deepseek")) {
+    return [
+      { id: "deepseek-chat", name: "DeepSeek V3", api, contextWindow: 128_000, maxTokens: 8_192 },
+      { id: "deepseek-reasoner", name: "DeepSeek R1", api, contextWindow: 128_000, maxTokens: 8_192, reasoning: true },
+    ];
+  }
+  return [
+    { id: "gpt-4o", name: "GPT-4o", api, contextWindow: 128_000, maxTokens: 16_384 },
+    { id: "gpt-4o-mini", name: "GPT-4o mini", api, contextWindow: 128_000, maxTokens: 16_384 },
+    { id: "deepseek-chat", name: "DeepSeek V3", api, contextWindow: 128_000, maxTokens: 8_192 },
+    { id: "qwen3-32b", name: "Qwen3 32B", api, contextWindow: 131_072, maxTokens: 16_384 },
+  ];
+}
+
+/** Dry-run 测试：不校验凭据真伪，校验 baseUrl 形态并返回模拟自动识别出的完整模型列表。 */
 export function mockTestProviderDraft(input: ProviderTestInput): ProviderTestResult {
   if (!input || !validBaseUrl(input.baseUrl)) {
     return {
@@ -2949,7 +2995,14 @@ export function mockTestProviderDraft(input: ProviderTestInput): ProviderTestRes
       message: "API Key 不能为空",
     };
   }
-  return { ok: true, latencyMs: 87, discoveredModels: 2 };
+  const models = mockDiscoveredModels(input.defaultApi ?? "openai-completions", input.baseUrl);
+  return {
+    ok: true,
+    latencyMs: 84,
+    discoveredModels: models.length,
+    sampleModels: models.slice(0, 5).map((model) => model.id),
+    models,
+  };
 }
 
 export function mockTestSavedProvider(
@@ -2971,9 +3024,27 @@ export function mockTestSavedProvider(
       },
     };
   }
+  const models: DynamicModelEntry[] =
+    provider.models.length > 0
+      ? provider.models.map((model) => ({
+          id: model.id,
+          ...(model.name ? { name: model.name } : {}),
+          api: model.api,
+          contextWindow: model.contextWindow,
+          maxTokens: model.maxTokens,
+          ...(model.reasoning !== undefined ? { reasoning: model.reasoning } : {}),
+          ...(model.input !== undefined ? { input: [...model.input] } : {}),
+        }))
+      : mockDiscoveredModels(provider.defaultApi, provider.baseUrl);
   return {
     ok: true,
-    result: { ok: true, latencyMs: 87, discoveredModels: provider.models.length },
+    result: {
+      ok: true,
+      latencyMs: 76,
+      discoveredModels: models.length,
+      sampleModels: models.slice(0, 5).map((model) => model.id),
+      models,
+    },
   };
 }
 
