@@ -19,8 +19,43 @@ import { ModelSelectionError, type ModelSelectionService } from "../model-contro
 import { ConnectorError, connectorCode, safeConnectorMessage } from "../connectors/errors.js";
 import type { ConnectorService } from "../connectors/service.js";
 import { McpOAuthServiceError, type McpOAuthService } from "../mcp-oauth-service.js";
+import type { BrowserSessionManager, ScreencastFrame } from "../browser/session-manager.js";
+import type { BrowserCursorTelemetry, BrowserHandoffResolveInput, BrowserHandoffView, BrowserInputEvent, BrowserStatusSnapshot } from "../browser/types.js";
+import { acceptWebSocketUpgrade, rejectUpgrade, type WsConnection } from "../browser/ws-stream.js";
+import type { SecretInjectionVault } from "../secrets/injection-vault.js";
 
 import type { EventHub } from "./events.js";
+
+type BrowserScreenshotFn = () => Promise<{
+  readonly mimeType: string;
+  readonly data: string;
+  readonly url: string;
+  readonly title: string;
+  readonly width: number;
+  readonly height: number;
+} | null>;
+type BrowserSessionsLike = Pick<
+  BrowserSessionManager,
+  "status" | "dispatchInput" | "setMode" | "resetSession" | "addViewer" | "subscribe"
+> & Partial<Pick<BrowserSessionManager, "addCursorListener" | "updateViewerWidth" | "navigateAction">>;
+type BrowserHandoffsLike = {
+  pendingHandoff(): BrowserHandoffView | null;
+  resolve(handoffId: string, input: BrowserHandoffResolveInput): BrowserHandoffView;
+  abortAll(reason?: string): void;
+};
+/** Canonical injection shape: the session manager and the handoff service as separate members. */
+type BrowserServiceBundle = {
+  readonly sessions: BrowserSessionsLike;
+  readonly handoffs: BrowserHandoffsLike;
+  readonly screenshot?: BrowserScreenshotFn;
+};
+/** Flat double shape: every member lives on one object (handoff ops optional). */
+type FlatBrowserRuntime = BrowserSessionsLike & {
+  readonly pendingHandoff?: () => BrowserHandoffView | null;
+  readonly resolveHandoff?: (handoffId: string, input: BrowserHandoffResolveInput) => BrowserHandoffView;
+  readonly abort?: () => void;
+  readonly screenshot?: BrowserScreenshotFn;
+};
 import type { WebRequestStore } from "./store.js";
 import type { RequestWorker, WebAgent } from "./worker.js";
 
@@ -61,6 +96,15 @@ export type WebServerOptions = {
     readonly config: WatchersConfig;
   };
   readonly reminders?: ReminderStore;
+  /**
+   * Assembled browser feature; absent when AGENT_BROWSER_CDP is unset. Read routes answer with a
+   * `{configured:false}` snapshot and mutating routes with 503 BROWSER_NOT_CONFIGURED.
+   * The canonical shape is `{sessions, handoffs, screenshot?}`; a flat session-manager-like object
+   * (sessions + handoff methods merged on one surface) is accepted for test doubles.
+   */
+  readonly browser?: BrowserServiceBundle | FlatBrowserRuntime;
+  /** Blind secret injection vault; registered independently of the browser. */
+  readonly secrets?: { readonly vault: SecretInjectionVault };
   readonly log?: (line: string) => void;
 };
 
@@ -634,6 +678,444 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { id: subagentId, status: outcome.status };
   });
 
+  // ------------------------------------------------------------------ browser
+  const unconfiguredBrowserStatus = (): BrowserStatusSnapshot => ({
+    configured: false,
+    connected: false,
+    mode: "idle",
+    url: "",
+    title: "",
+    viewport: { width: 0, height: 0 },
+    activeSubagentId: null,
+    steps: [],
+    pendingHandoff: null,
+    updatedAt: Date.now(),
+  });
+  /** Accepts both the canonical {sessions, handoffs} bundle and a flat session-manager-like double. */
+  const browserBundle = (): BrowserServiceBundle | undefined => {
+    const injected = options.browser;
+    if (injected === undefined) return undefined;
+    if ("sessions" in injected && injected.sessions !== undefined && injected.sessions !== null) {
+      return injected;
+    }
+    const flat = injected as FlatBrowserRuntime;
+    return {
+      sessions: flat,
+      handoffs: {
+        pendingHandoff: () => flat.pendingHandoff?.() ?? null,
+        resolve: (handoffId, input) => {
+          if (flat.resolveHandoff === undefined) {
+            throw Object.assign(new Error(`Unknown or already resolved handoff: ${handoffId}`), { code: "HANDOFF_NOT_FOUND" });
+          }
+          return flat.resolveHandoff(handoffId, input);
+        },
+        abortAll: () => flat.abort?.(),
+      },
+      ...(flat.screenshot === undefined ? {} : { screenshot: flat.screenshot }),
+    };
+  };
+  const browserStatus = (): BrowserStatusSnapshot => {
+    const browser = browserBundle();
+    if (browser === undefined) return unconfiguredBrowserStatus();
+    const status = browser.sessions.status();
+    // The session snapshot carries the handoff mirror; the service is the source of truth when the
+    // mirror has not been wired (e.g. a bare session manager in tests).
+    return { ...status, pendingHandoff: status.pendingHandoff ?? browser.handoffs.pendingHandoff() };
+  };
+  /** Mutating browser routes 503 when AGENT_BROWSER_CDP is unset; reads answer `{configured:false}`. */
+  const browserConfigured = (reply: FastifyReply): boolean => {
+    if (browserBundle() !== undefined) return true;
+    void reply.code(503).send(errorBody("BROWSER_NOT_CONFIGURED", "浏览器未配置"));
+    return false;
+  };
+  /** Human-facing error text never carries secret material; only the code and a safe message leave. */
+  const secretErrorReply = (error: unknown, reply: FastifyReply) => {
+    const code = typeof (error as { code?: unknown })?.code === "string" ? String((error as { code?: unknown }).code) : "SECRET_FAILED";
+    const status = code.endsWith("NOT_FOUND") ? 404
+      : code.includes("EXPIRED") || code.includes("TIMEOUT") ? 410
+      : code.startsWith("INVALID") || code === "VALIDATION_FAILED" ? 400
+      : 409;
+    const message = error instanceof Error ? error.message.replace(/[^\x20-\x7E]/g, "?") : "secret operation failed";
+    return reply.code(status).send(errorBody(code, message));
+  };
+
+  app.get("/api/v1/browser/status", async () => browserStatus());
+
+  app.get("/api/v1/browser/screenshot", async (_request, reply) => {
+    const browser = browserBundle();
+    if (browser === undefined) return { configured: false };
+    if (browser.screenshot === undefined) {
+      return reply.code(503).send(errorBody("BROWSER_NOT_CONNECTED", "浏览器尚未连接"));
+    }
+    const shot = await browser.screenshot().catch(() => null);
+    if (shot === null) {
+      return reply.code(503).send(errorBody("BROWSER_NOT_CONNECTED", "浏览器尚未连接"));
+    }
+    return { ...shot, capturedAt: Date.now() };
+  });
+
+  const parseViewerWidth = (raw: unknown): number | undefined => {
+    if (typeof raw !== "string" || !/^\d+$/.test(raw)) return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 320 && n <= 1920 ? n : undefined;
+  };
+
+  // Live screencast channel (SSE fallback): frames on demand via sessions.addViewer (ref-counted
+  // screencast lifecycle), status updates via sessions.subscribe, cursor telemetry via
+  // sessions.addCursorListener. No large frames ride the main SSE hub.
+  app.get("/api/v1/browser/stream", async (request, reply) => {
+    const browser = browserBundle();
+    if (browser === undefined) {
+      return reply.code(503).send(errorBody("BROWSER_NOT_CONFIGURED", "浏览器未配置"));
+    }
+    const query = request.query as { maxWidth?: unknown } | undefined;
+    const maxWidth = parseViewerWidth(query?.maxWidth);
+    reply.hijack();
+    const res = reply.raw;
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+      ...hijackCorsHeaders(request.headers.origin, config.allowedOrigins),
+    });
+    res.flushHeaders?.();
+    const send = (event: string, data: unknown) => {
+      if (res.writableEnded || res.destroyed) return;
+      try {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      } catch (error) {
+        log(`Browser stream write failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
+    send("status", browserStatus());
+    const removeViewer = browser.sessions.addViewer(
+      (frame: ScreencastFrame) => send("frame", frame),
+      maxWidth === undefined ? {} : { maxWidth },
+    );
+    const unsubscribe = browser.sessions.subscribe((snapshot: BrowserStatusSnapshot) => send("status", snapshot));
+    const unsubscribeCursor = browser.sessions.addCursorListener?.((cursor: BrowserCursorTelemetry) => send("cursor", cursor)) ?? (() => {});
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      try {
+        res.write(`: heartbeat ${Date.now()}\n\n`);
+      } catch {
+        // The client is gone; close cleanup handles it.
+      }
+    }, 15_000);
+    heartbeat.unref?.();
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearInterval(heartbeat);
+      removeViewer();
+      unsubscribe();
+      unsubscribeCursor();
+    };
+    res.on("close", cleanup);
+    res.on("error", cleanup);
+  });
+
+  // High-throughput binary WebSocket screencast endpoint (/api/v1/browser/ws and Upgrade on
+  // /api/v1/browser/stream): sends raw JPEG Buffer frames (opcode 0x2) + JSON status/cursor
+  // messages (opcode 0x1), with same-origin / allowlisted-origin enforcement against CSWSH.
+  const activeWsConnections = new Set<WsConnection>();
+  app.server.on("upgrade", (req, socket, head) => {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+    } catch {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+    if (parsedUrl.pathname !== "/api/v1/browser/ws" && parsedUrl.pathname !== "/api/v1/browser/stream") {
+      rejectUpgrade(socket, 404, "Not Found");
+      return;
+    }
+    // Same-origin / allowlist guard (same trust boundary as mutating HTTP routes).
+    const origin = req.headers.origin;
+    if (origin !== undefined && origin !== "") {
+      let sameOrigin = false;
+      try {
+        const host = req.headers.host ?? "";
+        sameOrigin = host !== "" && new URL(origin).host === host;
+      } catch {
+        sameOrigin = false;
+      }
+      if (!sameOrigin && !config.allowedOrigins.includes(origin)) {
+        rejectUpgrade(socket, 403, "Forbidden");
+        return;
+      }
+    }
+    const browser = browserBundle();
+    if (browser === undefined) {
+      rejectUpgrade(socket, 503, "Service Unavailable");
+      return;
+    }
+    const ws = acceptWebSocketUpgrade(req, socket, head);
+    if (ws === null) {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+    activeWsConnections.add(ws);
+    const initialMaxWidth = parseViewerWidth(parsedUrl.searchParams.get("maxWidth") ?? undefined);
+    ws.sendJson({ type: "status", data: browserStatus() });
+
+    let lastMetaW = 0;
+    let lastMetaH = 0;
+    const onFrame = (frame: ScreencastFrame) => {
+      if (ws.isClosed()) return;
+      if (frame.width !== lastMetaW || frame.height !== lastMetaH) {
+        lastMetaW = frame.width;
+        lastMetaH = frame.height;
+        ws.sendJson({
+          type: "frame_meta",
+          data: { width: frame.width, height: frame.height, mimeType: frame.mimeType, timestamp: frame.timestamp },
+        });
+      }
+      if (frame.data !== "") {
+        ws.sendBinary(Buffer.from(frame.data, "base64"));
+      }
+    };
+    const removeViewer = browser.sessions.addViewer(
+      onFrame,
+      initialMaxWidth === undefined ? {} : { maxWidth: initialMaxWidth },
+    );
+    const unsubscribeStatus = browser.sessions.subscribe((snapshot: BrowserStatusSnapshot) => {
+      ws.sendJson({ type: "status", data: snapshot });
+    });
+    const unsubscribeCursor = browser.sessions.addCursorListener?.((cursor: BrowserCursorTelemetry) => {
+      ws.sendJson({ type: "cursor", data: cursor });
+    }) ?? (() => {});
+
+    ws.onText = (text) => {
+      try {
+        const msg = JSON.parse(text) as { type?: unknown; maxWidth?: unknown };
+        if (msg.type === "ping") {
+          ws.sendJson({ type: "pong", timestamp: Date.now() });
+        } else if (msg.type === "resize" && typeof msg.maxWidth === "number") {
+          browser.sessions.updateViewerWidth?.(onFrame, msg.maxWidth);
+        }
+      } catch {
+        // Ignore malformed control frames.
+      }
+    };
+
+    const heartbeat = setInterval(() => ws.sendPing(), 20_000);
+    heartbeat.unref?.();
+    let cleaned = false;
+    ws.onClose = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearInterval(heartbeat);
+      activeWsConnections.delete(ws);
+      removeViewer();
+      unsubscribeStatus();
+      unsubscribeCursor();
+    };
+  });
+  app.addHook("preClose", async () => {
+    for (const ws of [...activeWsConnections]) ws.close(1001);
+    activeWsConnections.clear();
+  });
+
+  app.post("/api/v1/browser/navigate", async (request, reply) => {
+    if (!browserConfigured(reply)) return;
+    const body = request.body as { action?: unknown } | undefined;
+    const action = body?.action;
+    if (action !== "back" && action !== "forward" && action !== "reload") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "无效的导航操作"));
+    }
+    try {
+      await browserBundle()!.sessions.navigateAction?.(action);
+      return browserStatus();
+    } catch (error) {
+      const code = typeof (error as { code?: unknown })?.code === "string" ? String((error as { code?: unknown }).code) : "BROWSER_NAVIGATE_FAILED";
+      return reply.code(409).send(errorBody(code, error instanceof Error ? error.message : "导航失败"));
+    }
+  });
+
+  app.post("/api/v1/browser/takeover", async (request, reply) => {
+    if (!browserConfigured(reply)) return;
+    const browser = browserBundle()!;
+    const body = request.body as { active?: unknown } | undefined;
+    if (typeof body?.active !== "boolean") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
+    }
+    try {
+      if (body.active) {
+        browser.sessions.setMode("human_takeover");
+      } else {
+        const status = browser.sessions.status();
+        browser.sessions.setMode(
+          status.pendingHandoff !== null
+            ? "awaiting_human"
+            : status.activeSubagentId !== null
+              ? "agent_running"
+              : "idle",
+        );
+      }
+      return browserStatus();
+    } catch (error) {
+      const code = typeof (error as { code?: unknown })?.code === "string" ? String((error as { code?: unknown }).code) : "BROWSER_MODE_FAILED";
+      return reply.code(409).send(errorBody(code, error instanceof Error ? error.message : "无法切换接管状态"));
+    }
+  });
+
+  app.post("/api/v1/browser/input", async (request, reply) => {
+    if (!browserConfigured(reply)) return;
+    const body = request.body as { type?: unknown } | undefined;
+    if (body === undefined || typeof body.type !== "string") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
+    }
+    try {
+      await browserBundle()!.sessions.dispatchInput(body as BrowserInputEvent);
+      return { ok: true };
+    } catch (error) {
+      const code = typeof (error as { code?: unknown })?.code === "string" ? String((error as { code?: unknown }).code) : "BROWSER_INPUT_FAILED";
+      const status = code === "BROWSER_NOT_INTERACTIVE" ? 409 : 400;
+      return reply.code(status).send(errorBody(code, error instanceof Error ? error.message : "输入透传失败"));
+    }
+  });
+
+  app.post("/api/v1/browser/handoffs/:id/resolve", async (request, reply) => {
+    if (!browserConfigured(reply)) return;
+    const { id } = request.params as { id: string };
+    const body = request.body as { action?: unknown; code?: unknown; reason?: unknown } | undefined;
+    const action = body?.action;
+    if (action !== "continue" && action !== "submit_code" && action !== "abort") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "无效的接管动作"));
+    }
+    if (action === "submit_code" && (typeof body?.code !== "string" || body.code === "")) {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "缺少验证码"));
+    }
+    const input: BrowserHandoffResolveInput = action === "submit_code"
+      ? { action, code: body!.code as string }
+      : action === "abort"
+        ? { action, ...(typeof body?.reason === "string" ? { reason: body.reason } : {}) }
+        : { action };
+    try {
+      const handoff = browserBundle()!.handoffs.resolve(id, input);
+      return { handoff };
+    } catch (error) {
+      const code = typeof (error as { code?: unknown })?.code === "string" ? String((error as { code?: unknown }).code) : "HANDOFF_FAILED";
+      const status = code.endsWith("NOT_FOUND") ? 404 : 409;
+      return reply.code(status).send(errorBody(code, error instanceof Error ? error.message : "接管请求处理失败"));
+    }
+  });
+
+  app.post("/api/v1/browser/session/reset", async (_request, reply) => {
+    if (!browserConfigured(reply)) return;
+    const browser = browserBundle()!;
+    const status = browser.sessions.status();
+    if (status.activeSubagentId !== null || status.mode === "agent_running" || status.mode === "awaiting_human") {
+      return reply.code(409).send(errorBody("BROWSER_BUSY", "浏览器任务正在运行，无法重置"));
+    }
+    try {
+      await browser.sessions.resetSession();
+    } catch (error) {
+      const code = typeof (error as { code?: unknown })?.code === "string" ? String((error as { code?: unknown }).code) : "BROWSER_BUSY";
+      return reply.code(409).send(errorBody(code, error instanceof Error ? error.message : "会话重置失败"));
+    }
+    return { ok: true, status: browserStatus() };
+  });
+
+  app.post("/api/v1/browser/abort", async (_request, reply) => {
+    if (!browserConfigured(reply)) return;
+    const browser = browserBundle()!;
+    const status = browser.sessions.status();
+    if (status.activeSubagentId !== null && options.subagents !== undefined) {
+      await options.subagents.cancel(status.activeSubagentId).catch(() => undefined);
+    }
+    browser.handoffs.abortAll("Aborted by owner from the browser console");
+    // setMode tolerates invalid transitions; the lease release restores idle on its own anyway.
+    browser.sessions.setMode("idle");
+    return { ok: true, status: browserStatus() };
+  });
+
+  // ------------------------------------------------------------ secret injections
+  app.get("/api/v1/secret-injections/pending", async (_request, reply) => {
+    if (options.secrets === undefined) {
+      return reply.code(503).send(errorBody("SECRETS_DISABLED", "凭据注入服务未启用"));
+    }
+    return { pending: options.secrets.vault.pendingRequests() };
+  });
+
+  app.post("/api/v1/secret-injections/:id/submit", async (request, reply) => {
+    if (options.secrets === undefined) {
+      return reply.code(503).send(errorBody("SECRETS_DISABLED", "凭据注入服务未启用"));
+    }
+    const { id } = request.params as { id: string };
+    const body = request.body as { values?: unknown; persist?: unknown } | undefined;
+    if (body?.values === null || typeof body?.values !== "object" || Array.isArray(body.values)) {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "缺少 values 字段"));
+    }
+    const values = body.values as Record<string, unknown>;
+    for (const value of Object.values(values)) {
+      if (typeof value !== "string") {
+        return reply.code(400).send(errorBody("INVALID_REQUEST", "values 必须为字符串字段映射"));
+      }
+    }
+    if (body.persist !== undefined && typeof body.persist !== "boolean") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "persist 必须为布尔值"));
+    }
+    try {
+      const secret = options.secrets.vault.submit(id, {
+        values: values as Record<string, string>,
+        ...(body.persist === undefined ? {} : { persist: body.persist }),
+      });
+      // Belt-and-braces with the tool-side broadcast: if the originating tool call was aborted
+      // while parked, this still clears the UI's pending injection card.
+      hub.broadcast("secret.injection.resolved", { requestId: id, status: "submitted" });
+      return { ok: true, secret };
+    } catch (error) {
+      return secretErrorReply(error, reply);
+    }
+  });
+
+  app.post("/api/v1/secret-injections/:id/cancel", async (request, reply) => {
+    if (options.secrets === undefined) {
+      return reply.code(503).send(errorBody("SECRETS_DISABLED", "凭据注入服务未启用"));
+    }
+    const { id } = request.params as { id: string };
+    const body = request.body as { reason?: unknown } | undefined;
+    const reason = body?.reason;
+    if (reason !== undefined && reason !== "denied" && reason !== "cancelled" && reason !== "timeout") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "无效的取消原因"));
+    }
+    try {
+      options.secrets.vault.cancel(id, { ...(reason === undefined ? {} : { reason }) });
+      hub.broadcast("secret.injection.resolved", { requestId: id, status: reason ?? "cancelled" });
+      return { ok: true };
+    } catch (error) {
+      return secretErrorReply(error, reply);
+    }
+  });
+
+  app.get("/api/v1/secrets", async (_request, reply) => {
+    if (options.secrets === undefined) {
+      return reply.code(503).send(errorBody("SECRETS_DISABLED", "凭据注入服务未启用"));
+    }
+    return { secrets: options.secrets.vault.listMetadata() };
+  });
+
+  app.delete("/api/v1/secrets/:id", async (request, reply) => {
+    if (options.secrets === undefined) {
+      return reply.code(503).send(errorBody("SECRETS_DISABLED", "凭据注入服务未启用"));
+    }
+    const { id } = request.params as { id: string };
+    try {
+      const removed = options.secrets.vault.revoke(id);
+      if (!removed) {
+        return reply.code(404).send(errorBody("SECRET_NOT_FOUND", "凭据不存在或已删除"));
+      }
+      return { ok: true, id };
+    } catch (error) {
+      return secretErrorReply(error, reply);
+    }
+  });
+
   // ------------------------------------------------------------------ usage
   const VALID_USAGE_SOURCES = new Set<UsageSource>(["main", "subagent", "dreaming", "routine", "compaction"]);
   app.get("/api/v1/usage", async (request, reply) => {
@@ -880,6 +1362,8 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
         queue: store.listQueued(),
         pendingApprovals: options.approvals?.listPending() ?? [],
         activeSubagents: options.subagents?.listSnapshots() ?? [],
+        browser: browserStatus(),
+        pendingSecretInjections: options.secrets?.vault.pendingRequests() ?? [],
         live: agent.liveSnapshot?.() ?? null,
         latestEventId: hub.latestEventId(),
       },

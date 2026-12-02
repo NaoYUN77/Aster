@@ -12,6 +12,12 @@ export const PERSISTED_SSE_EVENTS = new Set([
   "approval.resolved",
   "credential.request",
   "credential.resolved",
+  // Handoffs and secret injections are owner-actionable pending items: replay them after a
+  // reconnect exactly like approvals. browser.status stays transient (snapshot carries it).
+  "browser.handoff.requested",
+  "browser.handoff.resolved",
+  "secret.injection.requested",
+  "secret.injection.resolved",
 ]);
 
 export type StoredSseEvent = {
