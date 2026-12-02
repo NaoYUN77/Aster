@@ -16,6 +16,7 @@ import { modelsQueryKey } from "@/features/models/use-models";
 import { hostMessageTitle, isAppInForeground, truncateSummary } from "@/lib/notifications";
 import { useAuthStore } from "@/store/auth";
 import { useApprovalStore } from "@/store/approvals";
+import { useBrowserStore } from "@/store/browser";
 import { useChatStore } from "@/store/chat";
 import { useSubagentStore } from "@/store/subagents";
 import { useConnectionStore } from "@/store/connection";
@@ -167,6 +168,14 @@ export function useChatEvents(): void {
             chat.setLiveStream(event.live);
           } else if (!event.activeRequest) {
             chat.clearLiveStream();
+          }
+          if (event.browser !== undefined) {
+            useBrowserStore.getState().setStatus(event.browser);
+          }
+          if (event.pendingSecretInjections !== undefined) {
+            useCredentialStore
+              .getState()
+              .syncPendingInjections(event.pendingSecretInjections);
           }
           if (event.latestEventId !== undefined && cursor === null) {
             // First contact: everything up to the snapshot is already reflected in the
@@ -442,6 +451,49 @@ export function useChatEvents(): void {
               tag: `subagent:${event.subagent.id}`,
             });
           }
+          break;
+        }
+
+        case "browser.status": {
+          useBrowserStore.getState().setStatus(event.status);
+          break;
+        }
+
+        case "browser.handoff.requested": {
+          useBrowserStore.getState().setHandoff(event.handoff);
+          void useNotificationStore.getState().notify({
+            priority: "high",
+            cue: "attention",
+            title: "浏览器需要你介入",
+            body: `${event.handoff.title}（请进入应用完成验证）`,
+            tag: `handoff:${event.handoff.id}`,
+          });
+          break;
+        }
+
+        case "browser.handoff.resolved": {
+          useBrowserStore.getState().resolveHandoff(event.handoffId);
+          break;
+        }
+
+        case "secret.injection.requested": {
+          const credentials = useCredentialStore.getState();
+          const isNew = credentials.pendingInjection?.id !== event.request.id;
+          credentials.setPendingInjection(event.request);
+          if (isNew) {
+            void useNotificationStore.getState().notify({
+              priority: "high",
+              cue: "attention",
+              title: "需要安全注入凭据",
+              body: `${event.request.purpose} · ${event.request.targetDomains.join(", ")}`,
+              tag: `secret:${event.request.id}`,
+            });
+          }
+          break;
+        }
+
+        case "secret.injection.resolved": {
+          useCredentialStore.getState().clear(event.requestId);
           break;
         }
 

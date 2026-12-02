@@ -1,8 +1,19 @@
 import { HttpResponse, delay, http } from "msw";
+import type { BrowserHandoffResolveInput } from "../browser";
 import {
   mockAbort,
   mockActiveRequest,
+  mockBrowserAbort,
+  mockBrowserCursor,
+  mockBrowserFrame,
+  mockBrowserInputOk,
+  mockBrowserNavigate,
+  mockBrowserReset,
+  mockBrowserScreenshot,
+  mockBrowserStatus,
+  mockBrowserTakeover,
   mockCancelReminder,
+  mockCancelSecretInjection,
   mockCancelSubagent,
   mockCompleteMcpOAuth,
   mockConnectors,
@@ -12,10 +23,14 @@ import {
   mockFlushWatchDigest,
   mockGetAutomations,
   mockListMcpServers,
+  mockListPendingInjections,
+  mockListSecrets,
   mockMessages,
   mockModels,
   mockRequestCredential,
   mockResolveApproval,
+  mockResolveBrowserHandoff,
+  mockRevokeSecret,
   mockRunRoutineNow,
   mockSelectModel,
   mockSendMessage,
@@ -24,6 +39,7 @@ import {
   mockStartConnectorOAuth,
   mockStartMcpOAuth,
   mockStopWatcher,
+  mockSubmitSecretInjection,
   mockUpdateDailyTokenBudget,
   mockUsageSummary,
   subscribeMockEvents,
@@ -304,6 +320,184 @@ export const handlers = [
     const res = mockCancelReminder(Number(params.id));
     if (!res.ok) return apiError(res.code, res.message, res.status);
     return HttpResponse.json({ reminder: res.reminder });
+  }),
+
+  /* ------------------ Browser Sub-Agent ------------------ */
+
+  http.get(`${API}/browser/status`, async () => {
+    await delay(120);
+    return HttpResponse.json(mockBrowserStatus());
+  }),
+
+  http.get(`${API}/browser/screenshot`, async () => {
+    await delay(180);
+    const status = mockBrowserStatus();
+    if (!status.connected) {
+      return apiError("BROWSER_NOT_CONNECTED", "浏览器会话未连接", 409);
+    }
+    return HttpResponse.json(mockBrowserScreenshot());
+  }),
+
+  http.post(`${API}/browser/input`, async () => {
+    await delay(20);
+    const result = mockBrowserInputOk();
+    if (!result.ok) {
+      return apiError(result.code ?? "BROWSER_NOT_INTERACTIVE", "当前不可交互", result.status);
+    }
+    return HttpResponse.json({ ok: true });
+  }),
+
+  http.post(`${API}/browser/takeover`, async ({ request }) => {
+    await delay(160);
+    const body = (await request.json().catch(() => null)) as { active?: unknown } | null;
+    return HttpResponse.json(mockBrowserTakeover(body?.active === true));
+  }),
+
+  http.post(`${API}/browser/navigate`, async ({ request }) => {
+    await delay(120);
+    const body = (await request.json().catch(() => null)) as { action?: unknown } | null;
+    const action = body?.action;
+    if (action !== "back" && action !== "forward" && action !== "reload") {
+      return apiError("INVALID_REQUEST", "action 必须是 back / forward / reload", 400);
+    }
+    return HttpResponse.json(mockBrowserNavigate(action));
+  }),
+
+  http.post(`${API}/browser/session/reset`, async () => {
+    await delay(260);
+    return HttpResponse.json(mockBrowserReset());
+  }),
+
+  http.post(`${API}/browser/abort`, async () => {
+    await delay(160);
+    return HttpResponse.json(mockBrowserAbort());
+  }),
+
+  http.post(`${API}/browser/handoffs/:id/resolve`, async ({ request, params }) => {
+    await delay(180);
+    const body = (await request.json().catch(() => null)) as
+      | { action?: unknown; code?: unknown; reason?: unknown }
+      | null;
+    const action = body?.action;
+    if (action !== "continue" && action !== "submit_code" && action !== "abort") {
+      return apiError("INVALID_REQUEST", "action 必须是 continue / submit_code / abort", 400);
+    }
+    let input: BrowserHandoffResolveInput;
+    if (action === "submit_code") {
+      if (typeof body?.code !== "string" || body.code.trim() === "") {
+        return apiError("INVALID_REQUEST", "验证码不能为空", 400);
+      }
+      input = { action, code: body.code };
+    } else if (action === "abort") {
+      input = {
+        action,
+        ...(typeof body?.reason === "string" ? { reason: body.reason } : {}),
+      };
+    } else {
+      input = { action };
+    }
+    const result = mockResolveBrowserHandoff(String(params.id), input);
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json({ handoff: result.handoff });
+  }),
+
+  /** 浏览器实时推帧：status 事件走全局事件总线，frame 定时推送。 */
+  http.get(`${API}/browser/stream`, async () => {
+    let unsubscribe: (() => void) | undefined;
+    let frameTimer: number | undefined;
+    let closed = false;
+
+    const cleanup = () => {
+      closed = true;
+      unsubscribe?.();
+      if (frameTimer !== undefined) window.clearInterval(frameTimer);
+    };
+
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (event: string, data: unknown) => {
+          if (closed) return;
+          try {
+            controller.enqueue(
+              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+            );
+          } catch {
+            cleanup();
+          }
+        };
+
+        send("status", mockBrowserStatus());
+        if (mockBrowserStatus().connected) {
+          send("frame", mockBrowserFrame());
+          send("cursor", mockBrowserCursor());
+        }
+        unsubscribe = subscribeMockEvents(({ event, data }) => {
+          if (event === "browser.status") send("status", data);
+        });
+
+        // mock 推帧与 AI 光标遥测：连接期间定时更新画面与光标轨迹。
+        frameTimer = window.setInterval(() => {
+          if (mockBrowserStatus().connected) {
+            send("frame", mockBrowserFrame());
+            send("cursor", mockBrowserCursor());
+          }
+        }, 1_000);
+      },
+      cancel() {
+        cleanup();
+      },
+    });
+
+    return new HttpResponse(stream, {
+      headers: {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+      },
+    });
+  }),
+
+  /* ------------------ 安全盲注 / 凭据管理 ------------------ */
+
+  http.get(`${API}/secrets`, async () => {
+    await delay(140);
+    return HttpResponse.json(mockListSecrets());
+  }),
+
+  http.delete(`${API}/secrets/:id`, async ({ params }) => {
+    await delay(180);
+    const result = mockRevokeSecret(String(params.id));
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json({ ok: true, id: result.id });
+  }),
+
+  http.get(`${API}/secret-injections/pending`, async () => {
+    await delay(100);
+    return HttpResponse.json(mockListPendingInjections());
+  }),
+
+  http.post(`${API}/secret-injections/:id/submit`, async ({ request, params }) => {
+    await delay(220);
+    const body = (await request.json().catch(() => null)) as
+      | { values?: Record<string, string>; persist?: boolean }
+      | null;
+    const result = mockSubmitSecretInjection(String(params.id), {
+      values: body?.values ?? {},
+      persist: body?.persist === true,
+    });
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json({ ok: true, secret: result.secret });
+  }),
+
+  http.post(`${API}/secret-injections/:id/cancel`, async ({ request, params }) => {
+    await delay(120);
+    const body = (await request.json().catch(() => null)) as { reason?: unknown } | null;
+    const reason =
+      body?.reason === "denied" || body?.reason === "timeout" ? body.reason : "cancelled";
+    const result = mockCancelSecretInjection(String(params.id), reason);
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json({ ok: true });
   }),
 
   http.get(`${API}/events`, async ({ request }) => {

@@ -15,6 +15,7 @@ import { ConnectorCard } from "./ConnectorCard";
 import { ConnectorDetail } from "./ConnectorDetail";
 import { McpOAuthDialog } from "./McpOAuthDialog";
 import { McpServerCard } from "./McpServerCard";
+import { SavedSecretsSection } from "./SavedSecretsSection";
 import {
   useCancelConnectorAuthorization,
   useConnectConnector,
@@ -268,6 +269,8 @@ export function ConnectorsPage() {
                       ))}
                 </div>
               )}
+
+              <SavedSecretsSection />
             </>
           ) : (
             <>

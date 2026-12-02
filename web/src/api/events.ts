@@ -1,6 +1,8 @@
 import { z } from "zod";
 import type { ApprovalRequestView } from "./approvals";
+import type { BrowserHandoffView, BrowserStatusSnapshot } from "./browser";
 import type { CredentialRequest } from "./connectors";
+import type { SecretInjectionRequestView } from "./secrets";
 import type { SubagentSnapshot } from "./subagents";
 import type {
   ModelKind,
@@ -144,6 +146,71 @@ const liveStreamSchema = z.object({
   compacting: z.boolean().default(false),
 });
 
+/** Browser Sub-Agent 步骤流条目（src/browser/types.ts BrowserStepItem）。 */
+const browserStepSchema = z.object({
+  id: z.string(),
+  index: z.number(),
+  tool: z.string(),
+  summary: z.string(),
+  status: z.enum(["running", "done", "failed", "waiting_human"]),
+  startedAt: z.number(),
+  finishedAt: z.number().nullable(),
+  durationMs: z.number().optional(),
+});
+
+/** 人工接管视图（扫码/验证码/滑块），payload 内不含敏感明文。 */
+const browserHandoffSchema = z.object({
+  id: z.string(),
+  subagentId: z.string().nullable(),
+  kind: z.enum(["qr_scan", "verification_code", "captcha_interactive", "manual_login"]),
+  title: z.string(),
+  message: z.string(),
+  url: z.string(),
+  codeHint: z.string().optional(),
+  snapshotDataUrl: z.string().nullable(),
+  createdAt: z.string(),
+  status: z.enum(["pending", "resolved", "aborted"]),
+});
+
+const browserStatusSchema = z.object({
+  configured: z.boolean(),
+  connected: z.boolean(),
+  mode: z.enum(["idle", "agent_running", "awaiting_human", "human_takeover"]),
+  url: z.string(),
+  title: z.string(),
+  viewport: z.object({ width: z.number(), height: z.number() }),
+  activeSubagentId: z.string().nullable(),
+  steps: z.array(browserStepSchema),
+  pendingHandoff: browserHandoffSchema.nullable(),
+  updatedAt: z.number(),
+});
+
+/** 安全盲注请求（src/secrets/types.ts SecretInjectionRequestView）。 */
+const secretFieldSpecSchema = z.object({
+  key: z.string(),
+  label: z.string(),
+  secret: z.boolean(),
+  placeholder: z.string().optional(),
+  required: z.boolean().optional(),
+});
+
+const secretInjectionRequestSchema = z.object({
+  id: z.string(),
+  purpose: z.string(),
+  targetDomains: z.array(z.string()),
+  usage: z.enum(["browser", "http", "both"]),
+  fields: z.array(secretFieldSpecSchema),
+  requestedBy: z.string(),
+  createdAt: z.string(),
+  expiresAt: z.number(),
+  allowPersist: z.boolean(),
+});
+
+const secretInjectionResolvedSchema = z.object({
+  requestId: z.string(),
+  status: z.enum(["submitted", "denied", "cancelled", "timeout"]),
+});
+
 const snapshotSchema = z.object({
   activeRequest: z
     .object({
@@ -158,6 +225,8 @@ const snapshotSchema = z.object({
   activeSubagents: z.array(subagentSnapshotSchema).optional(),
   latestEventId: z.number().optional(),
   live: liveStreamSchema.optional(),
+  browser: browserStatusSchema.optional(),
+  pendingSecretInjections: z.array(secretInjectionRequestSchema).optional(),
 });
 
 const queueChangedSchema = z.object({
@@ -250,6 +319,8 @@ export type ParsedServerEvent =
       activeSubagents?: SubagentSnapshot[];
       latestEventId?: number;
       live?: LiveStreamSnapshot;
+      browser?: BrowserStatusSnapshot;
+      pendingSecretInjections?: SecretInjectionRequestView[];
     }
   | { type: "queue.changed"; items: QueuedRequest[] }
   | { type: "request.queued"; requestId: string; clientMessageId: string }
@@ -275,6 +346,15 @@ export type ParsedServerEvent =
   | { type: "approval.requested"; approval: ApprovalRequestView }
   | { type: "approval.resolved"; approval: ApprovalRequestView }
   | { type: "subagent.updated"; subagent: SubagentSnapshot }
+  | { type: "browser.status"; status: BrowserStatusSnapshot }
+  | { type: "browser.handoff.requested"; handoff: BrowserHandoffView }
+  | { type: "browser.handoff.resolved"; handoffId: string; action: string }
+  | { type: "secret.injection.requested"; request: SecretInjectionRequestView }
+  | {
+      type: "secret.injection.resolved";
+      requestId: string;
+      status: "submitted" | "denied" | "cancelled" | "timeout";
+    }
   | { type: "ignored"; event: string };
 
 function fallbackUsage(message: UiMessage): ModelUsage {
@@ -313,6 +393,15 @@ export function parseServerEvent(event: string, data: unknown): ParsedServerEven
           ? { latestEventId: parsed.data.latestEventId }
           : {}),
         ...(parsed.data.live !== undefined ? { live: parsed.data.live } : {}),
+        ...(parsed.data.browser !== undefined
+          ? { browser: parsed.data.browser as BrowserStatusSnapshot }
+          : {}),
+        ...(parsed.data.pendingSecretInjections !== undefined
+          ? {
+              pendingSecretInjections:
+                parsed.data.pendingSecretInjections as SecretInjectionRequestView[],
+            }
+          : {}),
       };
     }
     case "queue.changed": {
@@ -443,6 +532,43 @@ export function parseServerEvent(event: string, data: unknown): ParsedServerEven
       const parsed = subagentSnapshotSchema.safeParse(data);
       if (!parsed.success) return { type: "ignored", event };
       return { type: "subagent.updated", subagent: parsed.data as SubagentSnapshot };
+    }
+    case "browser.status": {
+      const parsed = browserStatusSchema.safeParse(data);
+      if (!parsed.success) return { type: "ignored", event };
+      return { type: "browser.status", status: parsed.data as BrowserStatusSnapshot };
+    }
+    case "browser.handoff.requested": {
+      const parsed = z
+        .object({ handoff: browserHandoffSchema })
+        .safeParse(data);
+      if (!parsed.success) return { type: "ignored", event };
+      return {
+        type: "browser.handoff.requested",
+        handoff: parsed.data.handoff as BrowserHandoffView,
+      };
+    }
+    case "browser.handoff.resolved": {
+      const parsed = z
+        .object({ handoffId: z.string(), action: z.string() })
+        .safeParse(data);
+      if (!parsed.success) return { type: "ignored", event };
+      return { type: "browser.handoff.resolved", ...parsed.data };
+    }
+    case "secret.injection.requested": {
+      const parsed = z
+        .object({ request: secretInjectionRequestSchema })
+        .safeParse(data);
+      if (!parsed.success) return { type: "ignored", event };
+      return {
+        type: "secret.injection.requested",
+        request: parsed.data.request as SecretInjectionRequestView,
+      };
+    }
+    case "secret.injection.resolved": {
+      const parsed = secretInjectionResolvedSchema.safeParse(data);
+      if (!parsed.success) return { type: "ignored", event };
+      return { type: "secret.injection.resolved", ...parsed.data };
     }
     default:
       return { type: "ignored", event };
