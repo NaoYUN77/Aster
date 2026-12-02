@@ -25,7 +25,7 @@ vi .env
 chmod 600 .env
 ```
 
-必填项：`MODEL_PROVIDER`（`src/providers.ts` 注册表内的 id）、`MODEL_ID`（该提供商在 pi-ai 1.5.0 模型目录中的 id）、当前提供商对应的 API key 变量（如 `ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`，其他提供商的 key 留空）。入口固定为 web/http，没有渠道二选一；`WEB_OWNER_ID`、`WEB_PORT` 等 `WEB_*` 全部可选，默认值见 `.env.example`。web 启动前还必须在数据目录里设置一次所有者密码（`npm run web:set-password`，`DATA_DIR` 与部署一致）；这属于 web 入口的上线步骤，本手册尚未定稿，原因和数据目录迁移检查见 [ADR 0002](../../docs/adr/0002-web-is-the-only-entry.md)。**本分支不能按本手册直接部署**：现有生产仍运行旧的 Slack DM 入口。旧版本的 `CHANNEL`、`TELEGRAM_*`、`SLACK_*`、`STYLE_LEARNING` 不再被读取，启动时只打印一次变量名提示。
+必填项：`MODEL_PROVIDER`（`src/providers.ts` 注册表内的 id）、`MODEL_ID`（该提供商在 pi-ai 1.7.0 模型目录中的 id）、当前提供商对应的 API key 变量（如 `ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`，其他提供商的 key 留空）。入口固定为 web/http，没有渠道二选一；`WEB_OWNER_ID`、`WEB_PORT` 等 `WEB_*` 全部可选，默认值见 `.env.example`。web 启动前还必须在数据目录里设置一次所有者密码（`npm run web:set-password`，`DATA_DIR` 与部署一致）；这属于 web 入口的上线步骤，本手册尚未定稿，原因和数据目录迁移检查见 [ADR 0002](../../docs/adr/0002-web-is-the-only-entry.md)。**本分支不能按本手册直接部署**：现有生产仍运行旧的 Slack DM 入口。旧版本的 `CHANNEL`、`TELEGRAM_*`、`SLACK_*`、`STYLE_LEARNING` 不再被读取，启动时只打印一次变量名提示。
 
 只检查键是否存在，不要在终端或日志中回显值：
 

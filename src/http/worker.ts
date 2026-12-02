@@ -1,5 +1,6 @@
 import type { HistoryPage, UiMessage } from "./projection.js";
 import type { EventHub } from "./events.js";
+import type { LiveStreamSnapshot } from "./live-stream.js";
 import type { AgentGate } from "./agent-gate.js";
 import type { ModelSelectionService } from "../model-control.js";
 import type { TextRequest } from "../messages.js";
@@ -32,6 +33,7 @@ export type WebAgent = {
   }>;
   abort(): Promise<void>;
   history(options?: { readonly before?: string; readonly limit?: number }): Promise<HistoryPage>;
+  liveSnapshot?(): LiveStreamSnapshot | null;
   modelService: ModelSelectionService;
 };
 

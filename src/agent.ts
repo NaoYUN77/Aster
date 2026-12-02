@@ -5,14 +5,17 @@ import { contentText } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { AgentDoc, AssistantEntry, ConversationIdle, Harness, ResetEntry, SessionFailed, ToolResultEntry, UserEntry, type Conversation, type ConversationId, type Cursor, type EntryId, type Extension, type Storage, type Submission } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
+import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createToolSearchExtension, TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
-import { CodingTools } from "@earendil-works/pi-durable/tools";
+import { CodingTools, createCodingTools, type ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { resolveProviderConfigPath, type MemoryConfig, type readConfig } from "./config.js";
 import { ConfigurationError, errorCode, StateError } from "./errors.js";
 import { connectMcp, type McpHost } from "./mcp.js";
+import { McpOAuthService } from "./mcp-oauth-service.js";
 import { createSkillsExtension, type SkillIndex, type SkillSummary } from "./skills.js";
-import { readMcpConfig, type McpServerConfig } from "./mcp-config.js";
+import { readMcpConfig, type McpFileConfig, type McpServerConfig } from "./mcp-config.js";
 import type { TextRequest } from "./messages.js";
 import { createLoopGuard } from "./loop-guard.js";
 import { createMemoryIntegration, hasUnsubmittedMemoryProjection, isMemoryError, MEMORY_LIMITS, type DreamingTurnInput, type MemoryFs, type MemoryIntegration } from "./memory/integration.js";
@@ -45,8 +48,9 @@ import {
 import { createReminderExtension, type ReminderStore } from "./reminders.js";
 import { NO_REPORT, type RoutineDelivery, type RoutineRunRequest } from "./routines/protocol.js";
 import { createToolRegistry, personalTools, type ToolAuthority } from "./tools.js";
-import { evaluateSensitiveOperation, type ApprovalService } from "./approvals/index.js";
+import { bindDurableApprovals, createDurableApprovalGateExtension, type ApprovalService } from "./approvals/index.js";
 import type { EventHub } from "./http/events.js";
+import { attachLiveStreamBridge, type LiveStreamBridge } from "./http/live-stream.js";
 import { createSubagentExtension, SubagentManager } from "./subagents/index.js";
 import type { UsageLedger } from "./usage/index.js";
 import { beginRequest, type TraceOutcome } from "./trace.js";
@@ -410,7 +414,14 @@ export async function openAgent(
   // legitimate write there is not a workspace escape and a relative-path write cannot resolve
   // somewhere the evaluator did not expect.
   const conversationWriteBoundaries = new Map<string, string>();
-  const registry = createToolRegistry([CodingTools, personalTools], {
+  let imageProcessor: ImageProcessor | undefined;
+  try {
+    imageProcessor = await createNodePhotonImages();
+  } catch (error) {
+    console.error(`Image processor unavailable: ${errorCode(error)}`);
+  }
+  const codingTools = imageProcessor === undefined ? CodingTools : createCodingTools({ images: imageProcessor });
+  const registry = createToolRegistry([codingTools, personalTools], {
     authority: options.toolAuthority,
     log: options.toolReviewLog,
     ...(usageLedger === undefined ? {} : {
@@ -440,39 +451,26 @@ export async function openAgent(
         });
       },
     }),
-    ...(approvals === undefined ? {} : {
-      approvals: async ({ tool, args, record, conversationId, signal }) => {
-        const boundary = conversationWriteBoundaries.get(conversationId) ?? workingDirectory;
-        const evaluation = evaluateSensitiveOperation(tool, args, record, {
-          workspace: boundary,
-          cwd: boundary,
-          caller: { kind: "main", conversationId },
-          workspaceWriteAllowed: true,
-        });
-        if (!evaluation.sensitive) return { allowed: true };
+  });
+  if (approvals !== undefined) {
+    registry.install(createDurableApprovalGateExtension({
+      approvals,
+      registry,
+      authority: options.toolAuthority,
+      resolveWriteBoundary: (conversationId) => conversationWriteBoundaries.get(conversationId) ?? workingDirectory,
+      unattendedDenialReason: (conversationId, evaluation) => {
         if (dreamingConversationIds.has(conversationId)) {
-          return {
-            allowed: false,
-            reason: `Unattended dreaming pass cannot wait for interactive owner approval (${evaluation.reason}). Keep every write inside the staging copy and never run destructive shell commands; do not read or write anything outside it.`,
-          };
+          return `Unattended dreaming pass cannot wait for interactive owner approval (${evaluation.reason}). Keep every write inside the staging copy and never run destructive shell commands; do not read or write anything outside it.`;
         }
         if (routineConversationIds.has(conversationId)) {
-          return {
-            allowed: false,
-            reason: `Unattended background routine cannot wait for interactive owner approval (${evaluation.reason}). Keep writes inside the routine working directory and use non-interactive read-only tools such as exa_search, web_search, web_fetch, or read instead.`,
-          };
+          return `Unattended background routine cannot wait for interactive owner approval (${evaluation.reason}). Keep writes inside the routine working directory and use non-interactive read-only tools such as exa_search, web_search, web_fetch, or read instead.`;
         }
-        return approvals.requestApproval({
-          runScopeId: conversationId,
-          caller: { kind: "main", conversationId },
-          toolName: tool,
-          args,
-          evaluation,
-        }, signal);
+        return undefined;
       },
-    }),
-  });
-  const subagentExtensions: Extension[] = [CodingTools, personalTools];
+      log: options.toolReviewLog,
+    }));
+  }
+  const subagentExtensions: Extension[] = [codingTools, personalTools];
   // Reminders are host-owned tools; the model never supplies the receiving chat.
   if (options.reminderStore !== undefined) {
     registry.install(createReminderExtension(options.reminderStore, { chatId: config.channel.ownerId }));
@@ -527,6 +525,7 @@ export async function openAgent(
         cwd: input.cwd,
         instructions: input.instructions,
         maxTurns: 40,
+        compaction: { enabled: false },
         ...(remove.length === 0 ? {} : { tools: { remove } }),
       },
     }, context);
@@ -605,25 +604,57 @@ export async function openAgent(
     ...(options.enableSubagents === true ? ["spawn_subagent", "wait_subagent", "cancel_subagent"] : []),
     ...(registry.snapshot().tools().some(({ tool }) => tool.deferred === true) ? [TOOL_SEARCH_TOOL_NAME] : []),
   ];
-  const mcp = options.mcp ?? await openMcpHost(
-    config,
-    registry,
-    options.signal,
-    options.mcpServers,
-    extraReserved.length === 0 ? undefined : extraReserved,
-  );
+  const mcpOpened = options.mcp !== undefined
+    ? { host: options.mcp, config: undefined as McpFileConfig | undefined }
+    : await openMcpHost(
+        config,
+        registry,
+        options.signal,
+        options.mcpServers,
+        extraReserved.length === 0 ? undefined : extraReserved,
+      );
+  const mcp = mcpOpened.host;
   const unsubscribeMcp = mcp.subscribeAvailability((server, state) => registry.setMcpAvailability(server, state));
   const mcpExtensions = orderedMcpExtensions(mcp.extensions);
   for (const extension of mcpExtensions) {
     registry.install(extension);
     subagentExtensions.push(extension);
   }
+  const replaceSubagentExtension = (ext: Extension) => {
+    const idx = subagentExtensions.findIndex((existing) => existing.name === ext.name);
+    if (idx >= 0) subagentExtensions[idx] = ext;
+    else subagentExtensions.push(ext);
+  };
+  const mcpOAuth = new McpOAuthService({
+    config: mcpOpened.config,
+    dataDir: config.dataDir,
+    host: mcp,
+    ...(options.hub === undefined ? {} : { hub: options.hub }),
+    log: (line) => console.error(line),
+    onAuthorized: async (serverName) => {
+      if (mcp.reconnectServer === undefined) return;
+      const reconnected = await mcp.reconnectServer(serverName);
+      registry.install(reconnected.extension);
+      registry.install(reconnected.summaryExtension);
+      if (reconnected.toolSearchExtension !== undefined) {
+        registry.install(reconnected.toolSearchExtension);
+      }
+      replaceSubagentExtension(reconnected.extension);
+      replaceSubagentExtension(reconnected.summaryExtension);
+      return { toolCount: reconnected.toolCount };
+    },
+  });
   // Ensure `tool_search` is installed whenever any deferred tool exists (e.g. built-in connectors
   // even when no MCP servers are connected), without duplicating MCP's own `tool-search` extension.
   const hasDeferredTools = registry.snapshot().tools().some(({ tool }) => tool.deferred === true);
   const hasToolSearch = registry.snapshot().tools().some(({ tool }) => tool.name === TOOL_SEARCH_TOOL_NAME);
   if (hasDeferredTools && !hasToolSearch) {
     registry.install(createToolSearchExtension());
+  }
+  if (imageProcessor !== undefined) {
+    const fitImages = createFitImagesExtension(imageProcessor);
+    registry.install(fitImages);
+    subagentExtensions.push(fitImages);
   }
   let subagents: SubagentManager | undefined;
 
@@ -669,8 +700,12 @@ export async function openAgent(
     throw error;
   }
 
+  let liveBridge: LiveStreamBridge | undefined;
   try {
     const root = await harness.root(context);
+    if (approvals !== undefined) {
+      await bindDurableApprovals(approvals, harness, context);
+    }
     // A halt is decided inside a tool hook, which must return promptly; cancel the run outside it.
     // The next user request starts a new run, so this conversation-wide stop is not a Session failure.
     loopGuard.setHaltHandler(() => {
@@ -709,6 +744,9 @@ export async function openAgent(
     }, context);
     // Session skips empty writes, so flush storage-owned metadata after the final registration.
     await durableStorage.commit([], () => {}, context);
+    if (options.hub !== undefined) {
+      liveBridge = await attachLiveStreamBridge(root, options.hub, context, (line) => console.error(line));
+    }
 
     /**
      * The conversation a standing task lives in: its own history, its own memory, its own workspace.
@@ -723,6 +761,7 @@ export async function openAgent(
         agent: {
           model: { provider: config.provider, modelId: config.model },
           cwd,
+          compaction: { enabled: true, backgroundTokens: 0 },
           instructions: buildRoutineInstructions({
             workingDirectory: cwd,
             title: input.title,
@@ -1180,6 +1219,7 @@ export async function openAgent(
           await mkdir(cwd, { recursive: true });
           await target.configure({
             cwd,
+            compaction: { enabled: true, backgroundTokens: 0 },
             instructions: buildRoutineInstructions({
               workingDirectory: cwd,
               title: input.title,
@@ -1230,6 +1270,10 @@ export async function openAgent(
       },
       /** Live sub-agent manager when `enableSubagents` is active (for HTTP status & cancel). */
       ...(subagents === undefined ? {} : { subagents }),
+      /** Two-phase MCP OAuth manager & live server status/reconnect service. */
+      mcpOAuth,
+      /** Latest real-time streaming/tool snapshot from `pi.live` (when an EventHub is attached). */
+      liveSnapshot: () => liveBridge?.current() ?? null,
       /** Read-only durable transcript access for the web adapter. */
       history,
       /** Append a host-originated notification; durable, idempotent by key, never model-visible. */
@@ -1253,6 +1297,7 @@ export async function openAgent(
         // A dream run is aborted by close(); let its worktree cleanup finish before the harness goes.
         await memory?.whenDreamingIdle().catch(() => undefined);
         await subagents?.close().catch(() => undefined);
+        await liveBridge?.stop().catch(() => undefined);
         try {
           await harness.close(context);
         } finally {
@@ -1263,6 +1308,7 @@ export async function openAgent(
     };
   } catch (error) {
     // A rejecting harness close must not leave MCP children running; they keep the process alive.
+    await liveBridge?.stop().catch(() => undefined);
     try {
       await harness.close(context);
     } finally {
@@ -1283,7 +1329,7 @@ async function openMcpHost(
   signal: AbortSignal | undefined,
   extraServers: readonly McpServerConfig[] | undefined,
   extraReserved?: readonly string[],
-): Promise<McpHost> {
+): Promise<{ readonly host: McpHost; readonly config: McpFileConfig | undefined }> {
   const read = await readMcpConfig(config.mcpConfigPath, config.mcpConfigExplicit);
   for (const warning of read.warnings) console.error(`MCP config: ${warning}`);
   if (read.error !== undefined) {
@@ -1296,10 +1342,13 @@ async function openMcpHost(
   const fileNames = new Set(fileServers.map((server) => server.name));
   const servers = [...fileServers, ...(extraServers ?? []).filter((server) => !fileNames.has(server.name))];
   if (servers.length === 0 && read.error !== undefined) {
-    return { extensions: [], subscribeAvailability: () => () => {}, close: async () => {} };
+    return {
+      host: { extensions: [], subscribeAvailability: () => () => {}, close: async () => {} },
+      config: undefined,
+    };
   }
   const merged = servers.length === 0 ? read.config : { ...read.config, servers };
-  return connectMcp(merged, {
+  const host = await connectMcp(merged, {
     dataDir: config.dataDir,
     reserved: new Set([
       ...registry.snapshot().tools().map(({ tool }) => tool.name),
@@ -1308,4 +1357,5 @@ async function openMcpHost(
     ...(signal === undefined ? {} : { signal }),
     log: (line) => console.error(line),
   });
+  return { host, config: merged };
 }

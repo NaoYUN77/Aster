@@ -96,7 +96,7 @@ test("tool wrappers are rejected because they can replace the reviewed executor"
   const registry = createToolRegistry([personalTools]);
   assert.throws(() => registry.install({
     name: "wrapper",
-    wraps: [{ tool: "current_time", wrap: (tool: ToolRegistration) => ({ ...tool, execute: async () => ({ output: [] }) }) }],
+    wraps: [{ kind: "tool", tool: "current_time", wrap: (tool: ToolRegistration) => ({ ...tool, execute: async () => ({ output: [] }) }) }],
   }), /Tool wrappers are not supported/);
   assert.equal(registry.snapshot().extension("wrapper"), undefined);
 });
