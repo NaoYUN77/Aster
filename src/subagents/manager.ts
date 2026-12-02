@@ -148,6 +148,49 @@ export type SubagentSpawnInput = {
   readonly unattended?: boolean;
 };
 
+/**
+ * A service whose pending human waits pause sub-agent timeouts. `ApprovalService`,
+ * `BrowserHandoffService` and `SecretInjectionVault` all satisfy this contract.
+ */
+export type WaitSource = {
+  readonly pendingCount: number;
+  subscribeWaitActive(cb: (waiting: boolean) => void): () => void;
+};
+
+/** Tool names bound per sub-agent run by a run provider (e.g. browser_* behind a lease). */
+export type SubagentProvidedTools = {
+  readonly extension: string;
+  readonly tools: readonly string[];
+  /** True when every listed tool is safe for read-only (kind='readonly') sub-agents. */
+  readonly readOnly?: boolean;
+};
+
+export type SubagentRunContext = {
+  readonly id: string;
+  readonly kind: SubagentKind;
+  readonly task: string;
+  /** Tool names the run was actually granted (defaults, extras or the lock-cage allowlist). */
+  readonly residentToolNames: ReadonlySet<string>;
+  /** The run's abort signal; providers queueing on resources (browser lease) must honor it. */
+  readonly signal: AbortSignal;
+};
+
+export type SubagentRunContribution = {
+  /** Extra extensions installed only for this run (run-scoped tools such as browser_*). */
+  readonly extensions?: readonly Extension[];
+  /** Called once when the run ends (completed/failed/cancelled) — release leases and state here. */
+  readonly dispose?: () => void | Promise<void>;
+};
+
+/**
+ * Called when a queued run actually starts. May supply run-scoped extensions and a dispose hook;
+ * returning undefined contributes nothing. May await (e.g. an exclusive resource lease) — the run
+ * simply starts once all providers resolve.
+ */
+export type SubagentRunProvider = (
+  ctx: SubagentRunContext,
+) => Promise<SubagentRunContribution | undefined> | SubagentRunContribution | undefined;
+
 export type SubagentManagerOptions = {
   readonly dataDir: string;
   readonly workspace: string;
@@ -164,6 +207,18 @@ export type SubagentManagerOptions = {
    */
   readonly extensions?: readonly Extension[] | (() => readonly Extension[]);
   readonly approvals?: ApprovalService;
+  /**
+   * Additional wait sources whose pending work pauses sub-agent timeouts (browser handoffs,
+   * secret injection). Any waiting source pauses; the timeout resumes only when all are idle.
+   */
+  readonly waitSources?: readonly WaitSource[];
+  /**
+   * Tool names resolved per run by `runProviders` instead of the shared extension pool. They are
+   * valid for `tools`/`extraTools` and advertised in spawn_subagent's description.
+   */
+  readonly providedTools?: readonly SubagentProvidedTools[];
+  /** Per-run extension/disposal providers (run-scoped capabilities such as the browser lease). */
+  readonly runProviders?: readonly SubagentRunProvider[];
   /** Optional SSE hub for broadcasting `subagent.updated` live status events. */
   readonly hub?: EventHub;
   /** Optional standalone token usage ledger (ADR-0007). */
@@ -182,6 +237,7 @@ type PendingTicket = {
   readonly kind: SubagentKind;
   readonly systemPrompt: string;
   readonly extensions: readonly Extension[];
+  readonly residentToolNames: ReadonlySet<string>;
   readonly runCwd: string;
   readonly timeoutMs: number;
   readonly unattended: boolean;
@@ -205,6 +261,7 @@ function buildDefaultSubagentPrompt(
   workingDirectory: string,
   hasToolSearch: boolean,
   unattended = false,
+  hasBrowserTools = false,
 ): string {
   return [
     "You are a bounded sub-agent executing a delegated task for the main agent.",
@@ -216,19 +273,23 @@ function buildDefaultSubagentPrompt(
     ...(hasToolSearch
       ? ["Additional connected tools (connectors, MCP servers, etc.) are loaded on demand: call tool_search with a task description or tool name when you need a tool not in your initial list."]
       : []),
+    ...(hasBrowserTools
+      ? ["Browser rules: the browser_* tools drive the host-managed Chromium directly (no shell CLI is needed). Prefer browser_snapshot for page structure and browser_screenshot for vision, and take a fresh snapshot after every navigation or DOM change. Fill credentials only through {{secret:...}} handles with browser_type (after request_secret_injection or list_available_secrets) — never type plaintext passwords, and never assemble credentials in bash. On QR-scan logins, SMS/email verification codes or CAPTCHA/slider challenges call browser_request_human_help and wait; never attempt to solve them yourself."]
+      : []),
     "When finished, return a concise, factual summary of what you observed, changed, and verified. If any source or tool failed, state the failure clearly instead of assuming no updates exist.",
   ].join("\n");
 }
 
 function createPauseableTimeout(
   timeoutMs: number,
-  approvals: ApprovalService | undefined,
+  waitSources: readonly WaitSource[],
   onTimeout: () => void,
 ): { dispose: () => void } {
   let remaining = Math.max(1, timeoutMs);
   let startedAt = Date.now();
   let timer: NodeJS.Timeout | undefined;
-  let paused = (approvals?.pendingCount ?? 0) > 0;
+  const waiting = waitSources.map((source) => source.pendingCount > 0);
+  let paused = waiting.some(Boolean);
   let disposed = false;
 
   const arm = () => {
@@ -257,10 +318,16 @@ function createPauseableTimeout(
     arm();
   };
 
-  const unsubscribe = approvals?.subscribeWaitActive((waiting) => {
-    if (waiting) pause();
+  const sync = () => {
+    if (waiting.some(Boolean)) pause();
     else resume();
-  });
+  };
+
+  const unsubscribes = waitSources.map((source, index) =>
+    source.subscribeWaitActive((isWaiting) => {
+      waiting[index] = isWaiting;
+      sync();
+    }));
 
   arm();
 
@@ -269,7 +336,7 @@ function createPauseableTimeout(
       disposed = true;
       if (timer !== undefined) clearTimeout(timer);
       timer = undefined;
-      unsubscribe?.();
+      for (const unsubscribe of unsubscribes) unsubscribe();
     },
   };
 }
@@ -309,6 +376,10 @@ export class SubagentManager {
     | (() => { readonly provider: string; readonly modelId: string });
   private readonly extensionsProvider: readonly Extension[] | (() => readonly Extension[]);
   private readonly approvals: ApprovalService | undefined;
+  /** approvals plus every extra wait source, in the order they pause the timeouts. */
+  private readonly waitSources: readonly WaitSource[];
+  private readonly providedTools: readonly SubagentProvidedTools[];
+  private readonly runProviders: readonly SubagentRunProvider[];
   private readonly hub: EventHub | undefined;
   private readonly usageLedger: UsageLedger | undefined;
   private readonly authority: ToolAuthority;
@@ -330,6 +401,12 @@ export class SubagentManager {
     this.defaultModel = options.defaultModel;
     this.extensionsProvider = options.extensions ?? [CodingTools, personalTools];
     this.approvals = options.approvals;
+    this.waitSources = [
+      ...(options.approvals === undefined ? [] : [options.approvals as WaitSource]),
+      ...(options.waitSources ?? []),
+    ];
+    this.providedTools = options.providedTools ?? [];
+    this.runProviders = options.runProviders ?? [];
     this.hub = options.hub;
     this.usageLedger = options.usageLedger;
     this.authority = options.authority ?? "owner";
@@ -381,6 +458,11 @@ export class SubagentManager {
       }
     }
 
+    for (const group of this.providedTools) {
+      available.push(...group.tools);
+      onDemandCategories.push({ extension: group.extension, count: group.tools.length });
+    }
+
     const hasDeferred = available.some((name) => !DEFAULT_RESIDENT_TOOLS.has(name));
     if (hasDeferred) {
       defaultTools.push(TOOL_SEARCH_TOOL_NAME);
@@ -415,6 +497,12 @@ export class SubagentManager {
     const hasPoolDeferred = [...poolToolNames].some((name) => !DEFAULT_RESIDENT_TOOLS.has(name));
     const validToolNames = new Set<string>(poolToolNames);
     if (hasPoolDeferred) validToolNames.add(TOOL_SEARCH_TOOL_NAME);
+    // Run-provider names (e.g. browser_*) are valid grant targets even though no pool extension
+    // carries them; read-only runs still see only the groups flagged readOnly.
+    for (const group of this.providedTools) {
+      if (readonlyOnly && group.readOnly !== true) continue;
+      for (const name of group.tools) validToolNames.add(name);
+    }
 
     // Fail-fast validation (Q4): reject unknown or blocked tool names before spinning up a sub-agent.
     const requestedExplicit = input.tools ?? [];
@@ -626,12 +714,14 @@ export class SubagentManager {
       resolveTicket = res;
     });
 
+    const hasBrowserTools = [...toolPlan.residentSet].some((name) => name.startsWith("browser_"));
     const ticket: PendingTicket = {
       id,
       task,
       kind,
-      systemPrompt: input.systemPrompt?.trim() || buildDefaultSubagentPrompt(runCwd, toolPlan.hasToolSearch, unattended),
+      systemPrompt: input.systemPrompt?.trim() || buildDefaultSubagentPrompt(runCwd, toolPlan.hasToolSearch, unattended, hasBrowserTools),
       extensions: toolPlan.extensions,
+      residentToolNames: toolPlan.residentSet,
       runCwd,
       timeoutMs,
       unattended,
@@ -694,6 +784,7 @@ export class SubagentManager {
       task,
       systemPrompt: ticket.systemPrompt,
       extensions: ticket.extensions,
+      residentToolNames: ticket.residentToolNames,
       runCwd: ticket.runCwd,
       holdsWriteLock: ticket.kind === "write",
       timeoutMs: ticket.timeoutMs,
@@ -824,7 +915,7 @@ export class SubagentManager {
         options.signal?.addEventListener("abort", onCallerAbort, { once: true });
 
         if (options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
-          pauseableTimeout = createPauseableTimeout(options.timeoutMs, this.approvals, () => {
+          pauseableTimeout = createPauseableTimeout(options.timeoutMs, this.waitSources, () => {
             if (settled) return;
             settled = true;
             cleanup();
@@ -950,6 +1041,7 @@ export class SubagentManager {
     readonly task: string;
     readonly systemPrompt: string;
     readonly extensions: readonly Extension[];
+    readonly residentToolNames: ReadonlySet<string>;
     readonly runCwd: string;
     readonly holdsWriteLock: boolean;
     readonly timeoutMs: number;
@@ -958,7 +1050,7 @@ export class SubagentManager {
     readonly kind: SubagentKind;
     readonly model?: { readonly provider: string; readonly modelId: string };
   }): Promise<SubagentResult> {
-    const { id, task, systemPrompt, extensions, runCwd, holdsWriteLock, timeoutMs, unattended, controller, kind, model } = params;
+    const { id, task, systemPrompt, extensions, residentToolNames, runCwd, holdsWriteLock, timeoutMs, unattended, controller, kind, model } = params;
     const effectiveModel = model ?? (typeof this.defaultModel === "function" ? this.defaultModel() : this.defaultModel);
     const startedAt = Date.now();
     const dbPath = join(this.subagentsDir, `${id}.sqlite`);
@@ -966,18 +1058,34 @@ export class SubagentManager {
     let harness: Awaited<ReturnType<typeof Harness.open>> | undefined;
     let timedOut = false;
 
-    const pauseableTimeout = createPauseableTimeout(timeoutMs, this.approvals, () => {
+    const pauseableTimeout = createPauseableTimeout(timeoutMs, this.waitSources, () => {
       timedOut = true;
       controller.abort(Object.assign(new Error("Sub-agent timed out"), { code: "SUBAGENT_TIMEOUT", name: "AbortError" }));
     });
 
+    // Run-scoped contributions (e.g. the exclusive browser lease): providers may await before the
+    // run's registry is built, and their dispose hooks run in the finally below.
+    const contributions: SubagentRunContribution[] = [];
     try {
+      for (const provider of this.runProviders) {
+        try {
+          const contribution = await provider({ id, kind, task, residentToolNames, signal: controller.signal });
+          if (contribution !== undefined) contributions.push(contribution);
+        } catch (error) {
+          this.log(`Sub-agent run provider failed for ${id}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      const runExtensions = [
+        ...extensions,
+        ...contributions.flatMap((contribution) => contribution.extensions ?? []),
+      ];
+
       await mkdir(this.subagentsDir, { recursive: true });
       await mkdir(runCwd, { recursive: true });
 
       const approvals = this.approvals;
       const usageLedger = this.usageLedger;
-      const registry = createToolRegistry(extensions, {
+      const registry = createToolRegistry(runExtensions, {
         authority: this.authority,
         log: this.log,
         ...(usageLedger === undefined ? {} : {
@@ -1137,6 +1245,11 @@ export class SubagentManager {
     } finally {
       pauseableTimeout.dispose();
       this.approvals?.clearRunScope(id);
+      for (const contribution of [...contributions].reverse()) {
+        await Promise.resolve(contribution.dispose?.()).catch((error: unknown) => {
+          this.log(`Sub-agent run dispose failed for ${id}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
       if (this.workspaceWriterId === id) {
         this.workspaceWriterId = undefined;
       }

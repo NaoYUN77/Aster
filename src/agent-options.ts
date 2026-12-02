@@ -36,6 +36,9 @@ type AgentRuntimeOptions = Pick<
   | "approvals"
   | "hub"
   | "enableSubagents"
+  | "waitSources"
+  | "subagentProvidedTools"
+  | "subagentRunProviders"
   | "usageLedger"
 >;
 

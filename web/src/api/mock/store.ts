@@ -1,6 +1,17 @@
 import type { ModelRef, ModelUsage, ModelsResponse, SelectableModel, UiMessage } from "../types";
 import type { LiveStreamSnapshot } from "../events";
 import type {
+  BrowserHandoffResolveInput,
+  BrowserHandoffView,
+  BrowserStatusSnapshot,
+  BrowserStepItem,
+} from "../browser";
+import type {
+  SavedSecretMetadata,
+  SecretInjectionRequestView,
+  SecretInjectionCancelReason,
+} from "../secrets";
+import type {
   ConfiguredModel,
   DynamicModelEntry,
   ModelRole,
@@ -519,6 +530,7 @@ export function mockReset(): void {
   for (const list of timers.values()) list.forEach((timer) => window.clearTimeout(timer));
   timers.clear();
   state = freshState();
+  resetMockBrowser();
   persist();
 }
 
@@ -758,6 +770,24 @@ function nextReply(text: string): { text: string; tool?: { name: string; status:
     mockTriggerApprovalDemo();
     return { text: "已触发一次敏感操作审批演示弹窗。" };
   }
+  if (command === "$demo browser") {
+    mockTriggerBrowserDemo();
+    return {
+      text: "已启动浏览器子任务演示：导航栏「浏览器」会出现绿点，聊天页右下角出现 PiP 小窗。点进 /browser 可看实时画面与步骤流。",
+    };
+  }
+  if (command === "$demo handoff") {
+    mockTriggerHandoffDemo();
+    return {
+      text: "已触发浏览器人工接管演示（验证码）：聊天流中会出现琥珀色接管卡片，导航点变为 amber 脉冲。",
+    };
+  }
+  if (command === "$demo secret") {
+    mockTriggerSecretInjectionDemo();
+    return {
+      text: "已触发安全盲注演示弹窗：多字段表单（用户名 + 密码 + 可选验证码），可勾选加密保存后到「连接」页吊销。",
+    };
+  }
 
   const reply = REPLY_POOL[replyIndex % REPLY_POOL.length]!;
   replyIndex += 1;
@@ -970,11 +1000,15 @@ export function mockSnapshot(): {
   activeRequest: unknown;
   modelVersion: number;
   live: LiveStreamSnapshot;
+  browser: BrowserStatusSnapshot;
+  pendingSecretInjections: SecretInjectionRequestView[];
 } {
   return {
     activeRequest: mockActiveRequest(),
     modelVersion: state.modelVersion,
     live: currentLiveStream,
+    browser: browserSnapshot(),
+    pendingSecretInjections: [...mockPendingInjections.values()],
   };
 }
 
@@ -2148,6 +2182,580 @@ export function mockCompleteMcpOAuth(
       toolCount: server.toolCount,
     },
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* Browser Sub-Agent & 安全盲注（Mock）                                  */
+/* ------------------------------------------------------------------ */
+
+function toBase64Utf8(text: string): string {
+  try {
+    const bytes = new TextEncoder().encode(text);
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary);
+  } catch {
+    return "";
+  }
+}
+
+/** 生成 1280×800 逼真模拟网页画面 SVG（支持采购平台订单页与滑块拼图验证态）。 */
+function renderMockBrowserSvg(mode: BrowserStatusSnapshot["mode"], url: string): string {
+  const safeUrl = url.replace(/[<>&"]/g, "");
+  if (mode === "awaiting_human") {
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800" viewBox="0 0 1280 800">
+      <rect width="1280" height="800" fill="#FFFFFF"/>
+      <rect width="1280" height="58" fill="#F7F7F9"/>
+      <line x1="0" y1="58" x2="1280" y2="58" stroke="#E4E4E7"/>
+      <rect x="32" y="16" width="28" height="28" rx="6" fill="#2563EB"/>
+      <text x="72" y="36" fill="#111113" font-family="sans-serif" font-size="16" font-weight="600">Example Portal · 企业采购协同平台</text>
+      <text x="1140" y="36" fill="#62626B" font-family="monospace" font-size="13">SSO 安全登录</text>
+      <rect width="1280" height="742" y="58" fill="#0F172A" opacity="0.42"/>
+      <g transform="translate(454, 190)">
+        <rect width="372" height="390" rx="16" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.5"/>
+        <text x="20" y="34" fill="#111113" font-family="sans-serif" font-size="15" font-weight="600">安全验证</text>
+        <line x1="0" y1="52" x2="372" y2="52" stroke="#E4E4E7"/>
+        <rect x="20" y="68" width="332" height="196" rx="10" fill="#DBEAFE" stroke="#CBD5E1"/>
+        <circle cx="82" cy="112" r="20" fill="#FCD34D" opacity="0.9"/>
+        <path d="M20 218 L104 156 L178 198 L254 138 L316 184 L352 162 L352 264 L20 264 Z" fill="#818CF8" opacity="0.58"/>
+        <rect x="64" y="168" width="42" height="96" rx="3" fill="#4F46E5" opacity="0.8"/>
+        <rect x="242" y="154" width="46" height="110" rx="3" fill="#3B82F6" opacity="0.82"/>
+        <rect x="250" y="138" width="52" height="52" rx="8" fill="#0F172A" opacity="0.55" stroke="#FFFFFF" stroke-width="2"/>
+        <rect x="108" y="138" width="52" height="52" rx="8" fill="#3B82F6" stroke="#FFFFFF" stroke-width="2.5"/>
+        <rect x="20" y="290" width="332" height="44" rx="22" fill="#F1F5F9" stroke="#E2E8F0"/>
+        <rect x="20" y="290" width="112" height="44" rx="22" fill="#DBEAFE"/>
+        <rect x="86" y="294" width="44" height="36" rx="18" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.5"/>
+        <text x="103" y="317" fill="#2563EB" font-family="monospace" font-size="16">→</text>
+        <text x="150" y="317" fill="#52525B" font-family="sans-serif" font-size="13">向右拖动滑块完成拼图</text>
+        <text x="20" y="366" fill="#71717A" font-family="monospace" font-size="11">${safeUrl}</text>
+      </g>
+    </svg>`;
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800" viewBox="0 0 1280 800">
+    <rect width="1280" height="800" fill="#FFFFFF"/>
+    <rect width="1280" height="58" fill="#F7F7F9"/>
+    <line x1="0" y1="58" x2="1280" y2="58" stroke="#E4E4E7"/>
+    <rect x="32" y="15" width="28" height="28" rx="6" fill="#2563EB"/>
+    <text x="72" y="35" fill="#111113" font-family="sans-serif" font-size="16" font-weight="600">Example Portal · 采购协同</text>
+    <text x="310" y="35" fill="#2563EB" font-family="sans-serif" font-size="14" font-weight="500">订单中心</text>
+    <text x="394" y="35" fill="#52525B" font-family="sans-serif" font-size="14">供应商目录</text>
+    <text x="492" y="35" fill="#52525B" font-family="sans-serif" font-size="14">对账单</text>
+    <text x="1110" y="35" fill="#62626B" font-family="monospace" font-size="12">ops-buyer@corp</text>
+    <text x="36" y="106" fill="#111113" font-family="sans-serif" font-size="20" font-weight="600">待发货采购订单</text>
+    <text x="36" y="130" fill="#52525B" font-family="sans-serif" font-size="13">实时同步仓储出库状态与供应商履约进度</text>
+    <rect x="36" y="156" width="1208" height="72" rx="12" fill="#F7F7F9" stroke="#E4E4E7"/>
+    <rect x="54" y="172" width="760" height="40" rx="8" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <text x="70" y="197" fill="#111113" font-family="monospace" font-size="13">ORD-20261202-884</text>
+    <rect x="832" y="172" width="220" height="40" rx="8" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <text x="848" y="197" fill="#52525B" font-family="sans-serif" font-size="13">今日待发货 ▾</text>
+    <rect x="1072" y="172" width="152" height="40" rx="8" fill="#2563EB"/>
+    <text x="1116" y="197" fill="#FFFFFF" font-family="sans-serif" font-size="14" font-weight="500">查询订单</text>
+    <rect x="36" y="252" width="1208" height="492" rx="12" fill="#FFFFFF" stroke="#E4E4E7"/>
+    <rect x="36" y="252" width="1208" height="44" rx="12" fill="#F7F7F9"/>
+    <text x="60" y="280" fill="#52525B" font-family="sans-serif" font-size="12" font-weight="600">订单编号</text>
+    <text x="320" y="280" fill="#52525B" font-family="sans-serif" font-size="12" font-weight="600">供应商</text>
+    <text x="580" y="280" fill="#52525B" font-family="sans-serif" font-size="12" font-weight="600">品类 / 件数</text>
+    <text x="860" y="280" fill="#52525B" font-family="sans-serif" font-size="12" font-weight="600">金额</text>
+    <text x="1080" y="280" fill="#52525B" font-family="sans-serif" font-size="12" font-weight="600">状态</text>
+    <text x="60" y="340" fill="#2563EB" font-family="monospace" font-size="13">ORD-20261202-884</text>
+    <text x="320" y="340" fill="#111113" font-family="sans-serif" font-size="13">华东精密组件</text>
+    <text x="580" y="340" fill="#52525B" font-family="sans-serif" font-size="13">传感器模组 · 120 件</text>
+    <text x="860" y="340" fill="#111113" font-family="monospace" font-size="13">¥ 24,800</text>
+    <text x="1080" y="340" fill="#15803D" font-family="sans-serif" font-size="12">● 待出库</text>
+    <line x1="36" y1="368" x2="1244" y2="368" stroke="#F4F4F6"/>
+    <text x="60" y="408" fill="#2563EB" font-family="monospace" font-size="13">ORD-20261202-879</text>
+    <text x="320" y="408" fill="#111113" font-family="sans-serif" font-size="13">苏州云仓物流</text>
+    <text x="580" y="408" fill="#52525B" font-family="sans-serif" font-size="13">标准包装箱 · 640 件</text>
+    <text x="860" y="408" fill="#111113" font-family="monospace" font-size="13">¥ 9,420</text>
+    <text x="1080" y="408" fill="#B45309" font-family="sans-serif" font-size="12">● 待复核</text>
+    <text x="60" y="724" fill="#A1A1AA" font-family="monospace" font-size="11">${safeUrl}</text>
+  </svg>`;
+}
+
+const MOCK_BROWSER_VIEWPORT = { width: 1280, height: 800 } as const;
+
+type MockBrowserRuntime = {
+  configured: boolean;
+  connected: boolean;
+  mode: BrowserStatusSnapshot["mode"];
+  url: string;
+  title: string;
+  steps: BrowserStepItem[];
+  pendingHandoff: BrowserHandoffView | null;
+};
+
+function freshMockBrowser(): MockBrowserRuntime {
+  return {
+    configured: true,
+    connected: false,
+    mode: "idle",
+    url: "about:blank",
+    title: "",
+    steps: [],
+    pendingHandoff: null,
+  };
+}
+
+let mockBrowser: MockBrowserRuntime = freshMockBrowser();
+let mockBrowserStepIndex = 0;
+const mockSavedSecrets: SavedSecretMetadata[] = [];
+const mockPendingInjections = new Map<string, SecretInjectionRequestView>();
+
+function resetMockBrowser(): void {
+  mockBrowser = freshMockBrowser();
+  mockBrowserStepIndex = 0;
+  mockSavedSecrets.length = 0;
+  mockPendingInjections.clear();
+}
+
+function browserSnapshot(): BrowserStatusSnapshot {
+  const interactive = mockBrowser.mode === "human_takeover" || mockBrowser.mode === "awaiting_human";
+  return {
+    configured: mockBrowser.configured,
+    connected: mockBrowser.connected,
+    mode: mockBrowser.mode,
+    url: mockBrowser.url,
+    title: mockBrowser.title,
+    viewport: { ...MOCK_BROWSER_VIEWPORT },
+    activeSubagentId: mockBrowser.mode === "idle" ? null : "sub_browser_demo",
+    steps: mockBrowser.steps.map((step) => ({ ...step })),
+    pendingHandoff: mockBrowser.pendingHandoff ? { ...mockBrowser.pendingHandoff } : null,
+    targetFps: interactive ? 30 : 15,
+    tabs: [
+      {
+        id: "tab_active",
+        url: mockBrowser.url,
+        title: mockBrowser.title || "采购平台 — 订单中心",
+        active: true,
+      },
+      {
+        id: "tab_secondary",
+        url: "https://github.com/aster",
+        title: "GitHub · Aster",
+        active: false,
+      },
+    ],
+    updatedAt: Date.now(),
+  };
+}
+
+function emitBrowserStatus(): void {
+  emit("browser.status", browserSnapshot());
+}
+
+function pushBrowserStep(
+  tool: string,
+  summary: string,
+  status: BrowserStepItem["status"],
+): BrowserStepItem {
+  const step: BrowserStepItem = {
+    id: makeId("step"),
+    index: ++mockBrowserStepIndex,
+    tool,
+    summary,
+    status,
+    startedAt: Date.now(),
+    finishedAt: status === "running" || status === "waiting_human" ? null : Date.now(),
+    ...(status === "done" ? { durationMs: 800 } : {}),
+  };
+  mockBrowser.steps.push(step);
+  return step;
+}
+
+function settleRunningStep(status: "done" | "failed"): void {
+  const index = mockBrowser.steps.findLastIndex(
+    (step) => step.status === "running" || step.status === "waiting_human",
+  );
+  if (index >= 0) {
+    const running = mockBrowser.steps[index]!;
+    const finishedAt = Date.now();
+    mockBrowser.steps[index] = {
+      ...running,
+      status,
+      finishedAt,
+      durationMs: finishedAt - running.startedAt,
+    };
+  }
+}
+
+export function mockBrowserStatus(): BrowserStatusSnapshot {
+  return browserSnapshot();
+}
+
+export function mockBrowserScreenshot() {
+  const data = toBase64Utf8(renderMockBrowserSvg(mockBrowser.mode, mockBrowser.url));
+  return {
+    mimeType: "image/svg+xml",
+    data,
+    url: mockBrowser.url,
+    title: mockBrowser.title,
+    width: MOCK_BROWSER_VIEWPORT.width,
+    height: MOCK_BROWSER_VIEWPORT.height,
+    capturedAt: Date.now(),
+  };
+}
+
+/** /browser/stream 的单帧 payload（与 BrowserStreamFrame 同形）。 */
+export function mockBrowserFrame() {
+  const data = toBase64Utf8(renderMockBrowserSvg(mockBrowser.mode, mockBrowser.url));
+  return {
+    mimeType: "image/svg+xml",
+    data,
+    width: MOCK_BROWSER_VIEWPORT.width,
+    height: MOCK_BROWSER_VIEWPORT.height,
+    timestamp: Date.now(),
+  };
+}
+
+let mockCursorStep = 0;
+const MOCK_CURSOR_WAYPOINTS = [
+  { x: 0.32, y: 0.24, clicking: false },
+  { x: 0.68, y: 0.24, clicking: false },
+  { x: 0.89, y: 0.24, clicking: true },
+  { x: 0.22, y: 0.43, clicking: false },
+] as const;
+
+export function mockBrowserCursor() {
+  if (!mockBrowser.connected || mockBrowser.mode !== "agent_running") {
+    return { x: 0.5, y: 0.5, px: 640, py: 400, clicking: false, visible: false, timestamp: Date.now() };
+  }
+  const wp = MOCK_CURSOR_WAYPOINTS[mockCursorStep++ % MOCK_CURSOR_WAYPOINTS.length]!;
+  return {
+    x: wp.x,
+    y: wp.y,
+    px: Math.round(wp.x * MOCK_BROWSER_VIEWPORT.width),
+    py: Math.round(wp.y * MOCK_BROWSER_VIEWPORT.height),
+    clicking: wp.clicking,
+    visible: true,
+    timestamp: Date.now(),
+  };
+}
+
+export function mockBrowserNavigate(action: "back" | "forward" | "reload"): BrowserStatusSnapshot {
+  if (!mockBrowser.connected) mockBrowser.connected = true;
+  if (action === "back") {
+    mockBrowser.url = "https://portal.example.com/orders";
+    mockBrowser.title = "采购平台 — 订单中心";
+  } else if (action === "forward") {
+    mockBrowser.url = "https://portal.example.com/orders/verify";
+    mockBrowser.title = "采购平台 — 订单校验";
+  }
+  emitBrowserStatus();
+  return browserSnapshot();
+}
+
+export function mockBrowserTakeover(active: boolean): BrowserStatusSnapshot {
+  if (!mockBrowser.connected) mockBrowser.connected = true;
+  mockBrowser.mode = active
+    ? "human_takeover"
+    : mockBrowser.pendingHandoff
+      ? "awaiting_human"
+      : mockBrowser.steps.some((step) => step.status === "running")
+        ? "agent_running"
+        : "idle";
+  emitBrowserStatus();
+  return browserSnapshot();
+}
+
+export function mockBrowserInputOk(): { ok: true } | { ok: false; status: number; code: string } {
+  if (mockBrowser.mode !== "human_takeover" && mockBrowser.mode !== "awaiting_human") {
+    return { ok: false, status: 409, code: "BROWSER_NOT_INTERACTIVE" };
+  }
+  return { ok: true };
+}
+
+export function mockBrowserReset(): { ok: true; status: BrowserStatusSnapshot } {
+  mockBrowser = { ...freshMockBrowser(), connected: true };
+  mockBrowserStepIndex = 0;
+  emitBrowserStatus();
+  return { ok: true, status: browserSnapshot() };
+}
+
+export function mockBrowserAbort(): { ok: true; status: BrowserStatusSnapshot } {
+  if (mockBrowser.pendingHandoff) {
+    const handoffId = mockBrowser.pendingHandoff.id;
+    mockBrowser.pendingHandoff = null;
+    emit("browser.handoff.resolved", { handoffId, action: "abort" });
+  }
+  settleRunningStep("failed");
+  mockBrowser.mode = "idle";
+  emitBrowserStatus();
+  return { ok: true, status: browserSnapshot() };
+}
+
+export function mockResolveBrowserHandoff(
+  handoffId: string,
+  input: BrowserHandoffResolveInput,
+):
+  | { ok: true; handoff: BrowserHandoffView }
+  | { ok: false; status: number; code: string; message: string } {
+  const handoff = mockBrowser.pendingHandoff;
+  if (!handoff || handoff.id !== handoffId || handoff.status !== "pending") {
+    return { ok: false, status: 404, code: "HANDOFF_NOT_FOUND", message: "接管请求不存在或已结束" };
+  }
+
+  const resolved: BrowserHandoffView = {
+    ...handoff,
+    status: input.action === "abort" ? "aborted" : "resolved",
+  };
+  mockBrowser.pendingHandoff = null;
+  emit("browser.handoff.resolved", { handoffId, action: input.action });
+
+  if (input.action === "abort") {
+    settleRunningStep("failed");
+    mockBrowser.mode = "idle";
+    emitBrowserStatus();
+    return { ok: true, handoff: resolved };
+  }
+
+  // 继续执行：等待中的步骤恢复 running，随后模拟步骤完成并回到 idle。
+  settleRunningStep("done");
+  mockBrowser.mode = "agent_running";
+  pushBrowserStep("agent", "已人工确认，子任务继续执行剩余步骤", "running");
+  emitBrowserStatus();
+
+  const timerKey = `browser:resume:${handoffId}`;
+  timers.get(timerKey)?.forEach((timer) => window.clearTimeout(timer));
+  const timer = window.setTimeout(() => {
+    settleRunningStep("done");
+    pushBrowserStep("done", "浏览器子任务完成", "done");
+    mockBrowser.mode = "idle";
+    mockBrowser.url = "https://github.com/notifications";
+    mockBrowser.title = "Notifications · GitHub";
+    emitBrowserStatus();
+    timers.delete(timerKey);
+  }, 4_000);
+  timers.set(timerKey, [timer]);
+
+  return { ok: true, handoff: resolved };
+}
+
+/* ------------------------- 演示触发 ------------------------- */
+
+/** `$demo browser`：模拟一次完整的浏览器子任务（浏览 → 登录页 → 完成）。 */
+export function mockTriggerBrowserDemo(): void {
+  const timerKey = "browser:demo";
+  timers.get(timerKey)?.forEach((timer) => window.clearTimeout(timer));
+
+  const now = Date.now();
+  mockBrowser = { ...freshMockBrowser(), connected: true, mode: "agent_running" };
+  mockBrowser.url = "https://example.com";
+  mockBrowser.title = "Example Domain";
+  mockBrowserStepIndex = 0;
+  mockBrowser.steps = [
+    {
+      id: makeId("step"),
+      index: ++mockBrowserStepIndex,
+      tool: "navigate",
+      summary: "打开 https://example.com",
+      status: "done",
+      startedAt: now - 4_000,
+      finishedAt: now - 3_000,
+      durationMs: 1_000,
+    },
+    {
+      id: makeId("step"),
+      index: ++mockBrowserStepIndex,
+      tool: "click",
+      summary: "点击「Sign in」进入登录页",
+      status: "running",
+      startedAt: now - 1_500,
+      finishedAt: null,
+    },
+  ];
+  emitBrowserStatus();
+
+  const t1 = window.setTimeout(() => {
+    if (mockBrowser.mode !== "agent_running") return;
+    settleRunningStep("done");
+    pushBrowserStep("extract", "读取登录表单结构（2 个输入框 + 提交按钮）", "running");
+    mockBrowser.url = "https://example.com/login";
+    mockBrowser.title = "Example · 登录";
+    emitBrowserStatus();
+  }, 3_000);
+
+  const t2 = window.setTimeout(() => {
+    if (mockBrowser.mode !== "agent_running") return;
+    settleRunningStep("done");
+    pushBrowserStep("done", "浏览器子任务完成", "done");
+    mockBrowser.mode = "idle";
+    emitBrowserStatus();
+    timers.delete(timerKey);
+  }, 8_000);
+
+  timers.set(timerKey, [t1, t2]);
+}
+
+/** `$demo handoff`：浏览器子任务进入 awaiting_human（滑块/扫码/验证码）。 */
+export function mockTriggerHandoffDemo(
+  kind: "captcha_interactive" | "qr_scan" | "verification_code" = "captcha_interactive",
+): void {
+  const timerKey = "browser:demo";
+  timers.get(timerKey)?.forEach((timer) => window.clearTimeout(timer));
+
+  if (!mockBrowser.connected || mockBrowser.mode === "idle") {
+    mockBrowser = { ...freshMockBrowser(), connected: true };
+    mockBrowser.url = "https://portal.example.com/login";
+    mockBrowser.title = "Example Portal · 登录";
+    mockBrowserStepIndex = 0;
+    mockBrowser.steps = [
+      {
+        id: makeId("step"),
+        index: ++mockBrowserStepIndex,
+        tool: "navigate",
+        summary: "打开 https://portal.example.com/login",
+        status: "done",
+        startedAt: Date.now() - 6_000,
+        finishedAt: Date.now() - 5_000,
+        durationMs: 1_000,
+      },
+    ];
+  }
+
+  settleRunningStep("done");
+  const snapshotDataUrl = `data:image/svg+xml;base64,${toBase64Utf8(renderMockBrowserSvg("awaiting_human", mockBrowser.url))}`;
+  const handoff: BrowserHandoffView = {
+    id: makeId("handoff"),
+    subagentId: "sub_browser_demo",
+    kind,
+    title:
+      kind === "qr_scan"
+        ? "请扫码完成登录"
+        : kind === "verification_code"
+          ? "需要输入短信验证码"
+          : "请拖动滑块完成安全拼图校验",
+    message:
+      kind === "qr_scan"
+        ? "请使用手机 App 扫描实时画面中的二维码完成登录，确认后点击继续。"
+        : kind === "verification_code"
+          ? "登录触发了二次验证，验证码已发送到你的手机，输入后子任务将继续执行。"
+          : "已打开采购平台登录页并填入基础信息，请在下方实时画面中拖动滑块完成验证：",
+    url: mockBrowser.url,
+    ...(kind === "verification_code" ? { codeHint: "6 位数字，5 分钟内有效" } : {}),
+    snapshotDataUrl,
+    createdAt: new Date().toISOString(),
+    status: "pending",
+  };
+  mockBrowser.pendingHandoff = handoff;
+  mockBrowser.mode = "awaiting_human";
+  pushBrowserStep("wait_human", handoff.title, "waiting_human");
+  emit("browser.handoff.requested", { handoff });
+  emitBrowserStatus();
+}
+
+/** `$demo secret`：触发一次真实安全盲注请求（多字段 + persist 可选）。 */
+export function mockTriggerSecretInjectionDemo(): SecretInjectionRequestView {
+  const now = Date.now();
+  const request: SecretInjectionRequestView = {
+    id: makeId("secinj"),
+    purpose: "登录 GitHub 账号，用于抓取私有仓库的通知列表",
+    targetDomains: ["github.com"],
+    usage: "browser",
+    fields: [
+      { key: "username", label: "用户名", secret: false, placeholder: "GitHub 用户名" },
+      { key: "password", label: "密码", secret: true, placeholder: "明文仅进入服务端加密保险箱" },
+      { key: "totp", label: "二步验证码", secret: true, required: false, placeholder: "可选" },
+    ],
+    requestedBy: "browser_subagent",
+    createdAt: new Date(now).toISOString(),
+    expiresAt: now + 120_000,
+    allowPersist: true,
+  };
+  mockPendingInjections.set(request.id, request);
+  emit("secret.injection.requested", { request });
+  return request;
+}
+
+/* ------------------------- 安全凭据 REST ------------------------- */
+
+export function mockListSecrets(): { secrets: SavedSecretMetadata[] } {
+  return { secrets: mockSavedSecrets.map((item) => ({ ...item })) };
+}
+
+export function mockRevokeSecret(
+  secretId: string,
+): { ok: true; id: string } | { ok: false; status: number; code: string; message: string } {
+  const index = mockSavedSecrets.findIndex((item) => item.id === secretId);
+  if (index === -1) {
+    return { ok: false, status: 404, code: "SECRET_NOT_FOUND", message: "凭据不存在或已吊销" };
+  }
+  mockSavedSecrets.splice(index, 1);
+  return { ok: true, id: secretId };
+}
+
+export function mockListPendingInjections(): { pending: SecretInjectionRequestView[] } {
+  const now = Date.now();
+  // 顺手清理已过期的请求，与真实服务端的到期语义一致。
+  for (const [id, request] of mockPendingInjections) {
+    if (request.expiresAt <= now) {
+      mockPendingInjections.delete(id);
+      emit("secret.injection.resolved", { requestId: id, status: "timeout" });
+    }
+  }
+  return { pending: [...mockPendingInjections.values()].map((item) => ({ ...item })) };
+}
+
+export function mockSubmitSecretInjection(
+  requestId: string,
+  input: { values?: Record<string, string>; persist?: boolean },
+):
+  | { ok: true; secret: SavedSecretMetadata }
+  | { ok: false; status: number; code: string; message: string } {
+  const request = mockPendingInjections.get(requestId);
+  if (!request) {
+    return {
+      ok: false,
+      status: 404,
+      code: "SECRET_INJECTION_NOT_FOUND",
+      message: "凭据请求不存在或已结束",
+    };
+  }
+  const values = input.values ?? {};
+  for (const field of request.fields) {
+    if (field.required !== false && (values[field.key] ?? "").trim() === "") {
+      return {
+        ok: false,
+        status: 400,
+        code: "SECRET_INJECTION_INVALID",
+        message: `缺少必填字段「${field.label}」`,
+      };
+    }
+  }
+
+  const now = new Date().toISOString();
+  const secret: SavedSecretMetadata = {
+    id: makeId("secret"),
+    purpose: request.purpose,
+    targetDomains: [...request.targetDomains],
+    usage: request.usage,
+    fieldKeys: request.fields.map((field) => field.key),
+    persisted: input.persist === true && request.allowPersist,
+    createdAt: now,
+    lastUsedAt: null,
+  };
+  if (secret.persisted) mockSavedSecrets.push(secret);
+
+  mockPendingInjections.delete(requestId);
+  emit("secret.injection.resolved", { requestId, status: "submitted" });
+  return { ok: true, secret };
+}
+
+export function mockCancelSecretInjection(
+  requestId: string,
+  reason: SecretInjectionCancelReason = "cancelled",
+): { ok: true } | { ok: false; status: number; code: string; message: string } {
+  const request = mockPendingInjections.get(requestId);
+  if (!request) {
+    return {
+      ok: false,
+      status: 404,
+      code: "SECRET_INJECTION_NOT_FOUND",
+      message: "凭据请求不存在或已结束",
+    };
+  }
+  mockPendingInjections.delete(requestId);
+  emit("secret.injection.resolved", { requestId, status: reason });
+  return { ok: true };
 }
 
 /* ------------------------------------------------------------------ */

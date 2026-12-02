@@ -54,6 +54,11 @@ import { bindDurableApprovals, createDurableApprovalGateExtension, type Approval
 import type { EventHub } from "./http/events.js";
 import { attachLiveStreamBridge, type LiveStreamBridge } from "./http/live-stream.js";
 import { createSubagentExtension, SubagentManager } from "./subagents/index.js";
+import type {
+  SubagentProvidedTools,
+  SubagentRunProvider,
+  WaitSource,
+} from "./subagents/manager.js";
 import type { UsageLedger } from "./usage/index.js";
 import { beginRequest, type TraceOutcome } from "./trace.js";
 import { createWebExtension } from "./web-tools.js";
@@ -191,6 +196,15 @@ export type OpenAgentOptions = {
   readonly hub?: EventHub;
   /** Register bounded, disposable-SQLite sub-agent tools (`spawn_subagent`, `wait_subagent`, `cancel_subagent`). */
   readonly enableSubagents?: boolean;
+  /**
+   * Extra wait sources that pause request and sub-agent timeouts while a human action is pending
+   * (browser handoffs, blind secret injection). ApprovalService remains the built-in one.
+   */
+  readonly waitSources?: readonly WaitSource[];
+  /** Tool names bound per sub-agent run by `subagentRunProviders` (e.g. the browser_* set). */
+  readonly subagentProvidedTools?: readonly SubagentProvidedTools[];
+  /** Per-run extension/disposal providers forwarded to the SubagentManager. */
+  readonly subagentRunProviders?: readonly SubagentRunProvider[];
   /** Optional standalone durable token usage ledger (ADR-0007). */
   readonly usageLedger?: UsageLedger;
   /**
@@ -227,9 +241,12 @@ export function buildInstructions(input: {
     ? " Reminders: use reminder_create with an ISO 8601 trigger_at that includes an explicit offset or Z plus an IANA timezone. The host validates and stores it, and the target conversation is fixed by the host. Only say a reminder is set after the tool returns its stored ID; use reminder_list and reminder_cancel to inspect or cancel existing reminders."
     : "";
   // The browser runs outside this process and belongs to the host, which also fixes its connection:
-  // telling the model where to point it would invite it to choose a browser of its own.
+  // telling the model where to point it would invite it to choose a browser of its own. Interactive
+  // web work is delegated to a browser sub-agent driven by the host's structured browser_* tools;
+  // credentials are only ever injected through opaque {{secret:...}} handles, so the model — and any
+  // sub-agent it spawns — never sees a plaintext password, token or cookie.
   const browserNote = input.browser
-    ? " A browser is reachable through the agent-browser command; it runs outside this process and its connection is fixed by the host, so never pass a connection flag of your own. Run agent-browser skills get core before the first use and follow it. Take a fresh snapshot after every navigation or DOM change, close tabs you no longer need, and stop retrying a page that does not load."
+    ? " A browser is reachable through the agent-browser command; it runs outside this process and its connection is fixed by the host, so never pass a connection flag of your own. Run agent-browser skills get core before the first use and follow it. Tool & Secret Decision Hierarchy: (1) prefer existing Connectors/MCP tools and credentials already listed by list_available_secrets; (2) if the target has an HTTP/REST API, prefer request_secret_injection (usage='http') + http_request — never assemble plaintext credentials in bash or curl; (3) if the target needs an interactive web UI or login state, delegate via spawn_subagent with extraTools including the browser_* tools plus request_secret_injection and list_available_secrets — the browser sub-agent fills credentials blindly via browser_type handles and calls browser_request_human_help on QR/SMS/CAPTCHA challenges, which it must never try to solve; (4) NEVER ask the user to paste passwords, tokens or cookies in plain chat, and never print or pass plaintext credentials in bash commands. Take a fresh snapshot after every navigation or DOM change, close tabs you no longer need, and stop retrying a page that does not load."
     : "";
   // A skill's body is deliberately absent until it is loaded: naming it here would defeat the
   // point of the index, and a model that can see the text has no reason to call skill_load.
@@ -756,6 +773,9 @@ export async function openAgent(
           : () => modelConfigService.resolveRole("subagent"),
         extensions: () => subagentExtensions,
         ...(approvals === undefined ? {} : { approvals }),
+        ...(options.waitSources === undefined ? {} : { waitSources: options.waitSources }),
+        ...(options.subagentProvidedTools === undefined ? {} : { providedTools: options.subagentProvidedTools }),
+        ...(options.subagentRunProviders === undefined ? {} : { runProviders: options.subagentRunProviders }),
         ...(options.hub === undefined ? {} : { hub: options.hub }),
         ...(usageLedger === undefined ? {} : { usageLedger }),
         ...(options.toolAuthority === undefined ? {} : { authority: options.toolAuthority }),
@@ -935,7 +955,12 @@ export async function openAgent(
       let remainingMs = Math.max(1, timeoutMs);
       let timerStartedAt = Date.now();
       let segmentCleanup: (() => void) | undefined;
-      let timerPaused = (approvals?.pendingCount ?? 0) > 0 || (subagents?.isWaiting ?? false);
+      const extraWaitSources = options.waitSources ?? [];
+      const anyWaiting = () =>
+        (approvals?.pendingCount ?? 0) > 0
+        || (subagents?.isWaiting ?? false)
+        || extraWaitSources.some((source) => source.pendingCount > 0);
+      let timerPaused = anyWaiting();
       const armTimer = () => {
         if (timerPaused || timeoutController.signal.aborted) return;
         timerStartedAt = Date.now();
@@ -952,7 +977,7 @@ export async function openAgent(
         segmentCleanup = () => segment.removeEventListener("abort", onSegmentTimeout);
       };
       const syncTimerPause = () => {
-        const shouldPause = (approvals?.pendingCount ?? 0) > 0 || (subagents?.isWaiting ?? false);
+        const shouldPause = anyWaiting();
         if (shouldPause && !timerPaused) {
           timerPaused = true;
           if (segmentCleanup !== undefined) {
@@ -967,7 +992,8 @@ export async function openAgent(
       };
       const unsubscribeApprovalWait = approvals?.subscribeWaitActive(() => syncTimerPause());
       const unsubscribeSubagentWait = subagents?.subscribeWaitActive(() => syncTimerPause());
-      const waitSignal = approvals === undefined && subagents === undefined
+      const unsubscribeExtraWaits = extraWaitSources.map((source) => source.subscribeWaitActive(() => syncTimerPause()));
+      const waitSignal = approvals === undefined && subagents === undefined && extraWaitSources.length === 0
         ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
         : (armTimer(), AbortSignal.any([signal, timeoutController.signal]));
       try {
@@ -1053,6 +1079,7 @@ export async function openAgent(
         segmentCleanup?.();
         unsubscribeApprovalWait?.();
         unsubscribeSubagentWait?.();
+        for (const unsubscribe of unsubscribeExtraWaits) unsubscribe();
         approvals?.clearRunScope(String(target.id));
       }
     }

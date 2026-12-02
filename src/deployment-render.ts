@@ -81,14 +81,16 @@ export function checkRenderedProject(bytes: Uint8Array, options: RenderCheckOpti
   const environment = options.environment;
   if (config.name !== options.projectName || config.name !== environment.composeProject) fail("RENDER_PROJECT_MISMATCH");
 
-  // Spec 02 topology: exactly the easytier sidecar plus the app; anything else is a different
-  // stack than the description sanctions (the service key set is compared, not just presence).
+  // Spec 02 topology: exactly the easytier sidecar, the Xvfb headful-Chromium browser sidecar, and
+  // the app; anything else is a different stack than the description sanctions (the service key
+  // set is compared, not just presence).
   const app = config.services["personal-agent"];
+  const browser = config.services.browser;
   const serviceKeys = Object.keys(config.services).sort().join();
-  if (!app || serviceKeys !== "easytier,personal-agent") fail("RENDER_SERVICE_MISSING");
+  if (!app || !browser || serviceKeys !== "browser,easytier,personal-agent") fail("RENDER_SERVICE_MISSING");
 
   // An extra volume is a deployment resource the description does not name, so it is rejected.
-  if (Object.keys(config.volumes).join() !== "personal-agent-data,personal-agent-easytier") fail("RENDER_VOLUME_MISMATCH");
+  if (Object.keys(config.volumes).sort().join() !== "personal-agent-browser,personal-agent-data,personal-agent-easytier") fail("RENDER_VOLUME_MISMATCH");
   const volume = config.volumes["personal-agent-data"];
   // Compose derives "<project>_<key>" when a name is not set; only the explicit name is acceptable.
   if (!volume || volume.name !== environment.volumes.app) fail("RENDER_VOLUME_MISMATCH");
@@ -111,6 +113,11 @@ export function checkRenderedProject(bytes: Uint8Array, options: RenderCheckOpti
   if ((sidecar?.volumes ?? []).some((mount) => mount.source === "personal-agent-data")) fail("RENDER_VOLUME_MISMATCH");
   const netConfigMounts = (app.volumes ?? []).filter((mount) => mount.target === "/net-config");
   if (netConfigMounts.length !== 1 || netConfigMounts[0]!.source !== "personal-agent-easytier") fail("RENDER_VOLUME_MISMATCH");
+  // The browser sidecar keeps its profile/login state on the dedicated personal-agent-browser
+  // volume and — like the easytier sidecar — must never mount the data volume.
+  if ((browser.volumes ?? []).some((mount) => mount.source === "personal-agent-data")) fail("RENDER_VOLUME_MISMATCH");
+  const profileMounts = (browser.volumes ?? []).filter((mount) => mount.target === "/browser-profile");
+  if (profileMounts.length !== 1 || profileMounts[0]!.source !== "personal-agent-browser") fail("RENDER_VOLUME_MISMATCH");
 
   // Compose adds only its implicit default network; a named network means the file set drifted
   // from the single-service base stack.
@@ -137,6 +144,11 @@ export function checkRenderedProject(bytes: Uint8Array, options: RenderCheckOpti
   if (!app.security_opt?.includes("no-new-privileges:true")) fail("RENDER_BOUNDARY_MISMATCH");
   // The app joins the sidecar's namespace; its in-namespace bind exposes nothing on the host.
   if (app.network_mode !== "service:easytier") fail("RENDER_BOUNDARY_MISMATCH");
+  // The browser sidecar shares the same namespace so its loopback-only CDP endpoint (9222) is
+  // reachable by the app without any host publish — the generic port check above already rejects
+  // any non-loopback publish on it, and it must declare no ports at all.
+  if (browser.network_mode !== "service:easytier") fail("RENDER_BOUNDARY_MISMATCH");
+  if ((browser.ports ?? []).length !== 0) fail("RENDER_PUBLISHED_PORT");
 
   return {
     status: "render-matches-environment",

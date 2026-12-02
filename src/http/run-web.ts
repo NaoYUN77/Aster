@@ -1,8 +1,16 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { defineExtension } from "@earendil-works/pi-durable";
 import { openAgent } from "../agent.js";
 import { buildAgentOptions } from "../agent-options.js";
 import { ApprovalService } from "../approvals/index.js";
+import { CdpBrowserClient } from "../browser/cdp-client.js";
+import { BrowserHandoffService } from "../browser/handoff-service.js";
+import { BrowserSessionManager } from "../browser/session-manager.js";
+import { BROWSER_TOOL_NAMES, createBrowserTools, type BrowserRuntime } from "../browser/index.js";
+import { createSecretsExtension } from "../secrets/tools.js";
+import { SecretInjectionVault } from "../secrets/injection-vault.js";
+import type { SubagentRunProvider } from "../subagents/manager.js";
 import { UsageLedger } from "../usage/index.js";
 import { openConnectors, type OpenConnectorsResult } from "../connectors/index.js";
 import { createConnectorExtension } from "../connectors/tools.js";
@@ -93,6 +101,11 @@ export async function runWebMode(
   let routinesStore: SqliteRoutineStore | undefined;
   let routines: RoutinesRuntime | undefined;
   let connectors: OpenConnectorsResult | undefined;
+  let vault: SecretInjectionVault | undefined;
+  let browser: { sessions: BrowserSessionManager; handoffs: BrowserHandoffService; screenshot: () => Promise<{
+    readonly mimeType: string; readonly data: string; readonly url: string; readonly title: string;
+    readonly width: number; readonly height: number;
+  } | null> } | undefined;
   let modelVersion = 0;
   let runtime: { notifyModelChanged: () => void } | undefined;
   const usage: { last: ModelUsedEvent | undefined } = { last: undefined };
@@ -178,10 +191,87 @@ export async function runWebMode(
     // allowlist and started here, on boot, not per client request.
     const stdioServers = connectors === undefined ? [] : await connectors.service.stdioServers();
 
+    // Blind secret injection vault: independent of the browser so http_request works on its own.
+    vault = new SecretInjectionVault({ dataDir: config.dataDir });
+    const secretsExtension = createSecretsExtension({ vault, hub });
+
+    // Managed browser runtime: the CDP client connects lazily on first use; the session manager
+    // serializes exclusive leases and the handoff service suspends sub-agents on human challenges.
+    let browserRuntime: BrowserRuntime | undefined;
+    if (config.browser !== undefined) {
+      const browserClient = new CdpBrowserClient({ endpoint: config.browser.cdp });
+      const sessions = new BrowserSessionManager({
+        configured: true,
+        clientFactory: () => Promise.resolve(browserClient),
+      });
+      const handoffs = new BrowserHandoffService({
+        hub,
+        url: () => sessions.status().url,
+        setPendingHandoff: (view) => sessions.setPendingHandoff(view),
+        snapshot: async () => {
+          try {
+            const shot = await browserClient.screenshot({ format: "jpeg", quality: 70 });
+            return `data:${shot.mimeType};base64,${shot.data}`;
+          } catch {
+            return null;
+          }
+        },
+      });
+      sessions.subscribe((snapshot) => hub.broadcast("browser.status", snapshot));
+      browserRuntime = { sessions, handoffs, vault, configured: true };
+      browser = { sessions, handoffs, screenshot: async () => {
+        try {
+          const shot = await browserClient.screenshot({ format: "jpeg", quality: 70 });
+          return {
+            mimeType: shot.mimeType,
+            data: shot.data,
+            url: browserClient.currentUrl(),
+            title: browserClient.currentTitle(),
+            width: shot.width,
+            height: shot.height,
+          };
+        } catch {
+          return null;
+        }
+      } };
+    }
+
+    // Run-scoped provider: grants the browser_* tools only to sub-agents that were given them via
+    // tools/extraTools, behind the session manager's exclusive lease (queued access, AC-06).
+    const browserRunProvider: SubagentRunProvider | undefined = browserRuntime === undefined
+      ? undefined
+      : async ({ id, residentToolNames, signal }) => {
+          const granted = BROWSER_TOOL_NAMES.filter((name) => residentToolNames.has(name));
+          if (granted.length === 0) return undefined;
+          const { sessions, handoffs, vault } = browserRuntime!;
+          const lease = await sessions.acquire(id, signal);
+          return {
+            extensions: [defineExtension({
+              name: "browser",
+              tools: createBrowserTools({
+                sessions,
+                handoffs,
+                vault,
+                subagentId: id,
+                lease,
+              }).filter((tool) => residentToolNames.has(tool.name)),
+            })],
+            dispose: async () => {
+              try {
+                sessions.setMode("idle", id);
+              } catch {
+                // Mode ownership may already have moved on (abort/takeover).
+              }
+              await Promise.resolve(lease.release()).catch(() => undefined);
+            },
+          };
+        };
+
     const extraExtensions = [
       ...(watchers?.extension === undefined ? [] : [watchers.extension]),
       ...(routinesExtension === undefined ? [] : [routinesExtension]),
       ...(connectorExtension === undefined ? [] : [connectorExtension]),
+      secretsExtension,
     ];
     // Core memory is initialized before the agent opens, exactly as the Telegram/Slack entry does:
     // an unusable directory is a startup error, and MEMORY_FS_ENABLED=0 creates nothing.
@@ -222,6 +312,13 @@ export async function runWebMode(
       usageLedger,
       modelConfig,
       enableSubagents: true,
+      // Pending handoffs and secret injections pause agent/sub-agent timeouts the same way
+      // approvals do: a waiting human must never look like a hung model call.
+      waitSources: [vault, ...(browserRuntime === undefined ? [] : [browserRuntime.handoffs])],
+      ...(browserRuntime === undefined
+        ? {}
+        : { subagentProvidedTools: [{ extension: "browser", tools: BROWSER_TOOL_NAMES }] }),
+      ...(browserRunProvider === undefined ? {} : { subagentRunProviders: [browserRunProvider] }),
       onModelUsed: (event) => {
         usage.last = event;
       },
@@ -263,6 +360,8 @@ export async function runWebMode(
       mcpOAuth: agent.mcpOAuth,
       approvals,
       ...(agent.subagents === undefined ? {} : { subagents: agent.subagents }),
+      ...(browser === undefined ? {} : { browser }),
+      secrets: { vault },
       usageLedger,
       usageContextInfo: () => agent!.usageContextInfo(),
       ...(routinesStore === undefined
@@ -339,6 +438,13 @@ export async function runWebMode(
     await agent?.close().catch((error: unknown) => {
       console.error(`Agent close failed: ${error instanceof Error ? error.message : String(error)}`);
     });
+    // Settle any suspended handoffs before the hub dies, close the CDP socket, then flush the
+    // vault (ephemeral entries are purged; persisted secrets survive for the next boot).
+    browser?.handoffs.abortAll("Browser shutting down");
+    await browser?.sessions.shutdown().catch((error: unknown) => {
+      console.error(`Browser session shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    vault?.shutdown();
     approvals.close();
     usageLedger.close();
     store.close();
