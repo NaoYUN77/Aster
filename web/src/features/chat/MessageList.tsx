@@ -7,6 +7,11 @@ import { Spinner } from "@/components/ui/spinner";
 import type { LiveStreamSnapshot } from "@/api/events";
 import type { SseState } from "@/api/sse";
 import { MainApprovalInline } from "@/features/approvals/ApprovalActionCard";
+import { BrowserDockedStrip } from "@/features/browser/BrowserDockedStrip";
+import { BrowserHandoffCard } from "@/features/browser/BrowserHandoffCard";
+import { SecretInjectionCapsule } from "@/features/secrets/SecretInjectionCapsule";
+import { useBrowserStore } from "@/store/browser";
+import { useCredentialStore } from "@/store/credential";
 import { formatDayLabel } from "@/lib/time";
 import { LiveStreamCard } from "./LiveStreamCard";
 import { MessageItem, TypingIndicator } from "./MessageItem";
@@ -243,7 +248,15 @@ export function MessageList({
       liveStream.thinking.trim() !== "" ||
       liveStream.tools.length > 0);
 
-  if (messages.length === 0 && !hasLiveStream) return <EmptyState />;
+  const browserActive = useBrowserStore(
+    (state) => state.status !== null && state.status.connected && state.status.mode !== "idle",
+  );
+  const hasHandoff = useBrowserStore((state) => state.pendingHandoff !== null);
+  const hasSecretInjection = useCredentialStore((state) => state.pendingInjection !== null);
+
+  if (messages.length === 0 && !hasLiveStream && !browserActive && !hasHandoff && !hasSecretInjection) {
+    return <EmptyState />;
+  }
 
   let previousDay = "";
 
@@ -266,6 +279,7 @@ export function MessageList({
         <div
           className={`${chatColumnClass(inspectorOpen, "thread", { hasTopBanner })} min-w-0 space-y-5`}
         >
+          <BrowserDockedStrip />
           {isFetchingEarlier && (
             <div className="flex justify-center py-1">
               <Spinner className="size-4 text-text-muted" />
@@ -309,6 +323,8 @@ export function MessageList({
             <TypingIndicator modelLabel={activeModelLabel} />
           ) : null}
           <MainApprovalInline />
+          <BrowserHandoffCard />
+          <SecretInjectionCapsule />
           <div className="h-1" />
         </div>
       </div>

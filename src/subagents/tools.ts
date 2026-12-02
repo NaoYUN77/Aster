@@ -13,7 +13,7 @@ const SUBAGENT_GOVERNANCE = {
  * Static delegation guidelines injected into the root conversation's prompt context.
  * Kept byte-stable across turns so prompt prefix caching stays intact.
  */
-export function buildSubagentsPromptSection(maxConcurrent: number): string {
+export function buildSubagentsPromptSection(maxConcurrent: number, browserAvailable = false): string {
   return [
     "Sub-agent delegation: before executing a complex request or standing routine yourself, decide whether to delegate to isolated sub-agents via spawn_subagent.",
     "ALWAYS delegate FIRST (before running searches or multi-file reads yourself) when:",
@@ -29,6 +29,9 @@ export function buildSubagentsPromptSection(maxConcurrent: number): string {
     "- Read-only vs write: research/review/monitoring branches are kind='readonly' (default, concurrent, no approvals); anything editing files or running mutating shell commands must be a single spawn_subagent({ kind: 'write' }) — writers run strictly one at a time and sensitive calls pause for owner approval.",
     "- Each sub-agent starts fresh with NO main conversation history and NO MEMORY.md: make 'task' self-contained (background, exact goal, constraints, and expected output format).",
     "- Omit 'tools' by default so the sub-agent gets core resident tools plus tool_search; use 'extraTools' to promote specific connected tools; pass 'tools' only when strict minimal-privilege isolation is needed.",
+    ...(browserAvailable
+      ? ["- Browser tasks: delegate interactive web work (logins, forms, dashboards) to one spawn_subagent({ kind: 'write' }) with extraTools=[browser_navigate,browser_snapshot,browser_click,browser_type,browser_screenshot,browser_request_human_help,request_secret_injection,list_available_secrets]. The browser sub-agent fills credentials blindly via {{secret:...}} handles and calls browser_request_human_help on QR/SMS/CAPTCHA challenges."]
+      : []),
     "- Always follow explicit user instructions if the user asks to use or avoid sub-agents.",
   ].join("\n");
 }
@@ -39,6 +42,9 @@ function buildSpawnDescription(manager: SubagentManager): string {
   const onDemandNote = caps.onDemandCategories.length > 0
     ? ` On-demand categories discoverable via tool_search or extraTools: ${caps.onDemandCategories.map((c) => `${c.extension} (${c.count})`).join(", ")}.`
     : "";
+  const browserNote = caps.availableTools.some((name) => name.startsWith("browser_"))
+    ? " For interactive browser tasks spawn kind='write' with extraTools=[browser_navigate,browser_snapshot,browser_click,browser_type,browser_screenshot,browser_request_human_help,request_secret_injection,list_available_secrets]; the browser sub-agent fills secrets only via {{secret:...}} handles and hands QR/SMS/CAPTCHA challenges to the human with browser_request_human_help."
+    : "";
   return (
     "Spawn a bounded sub-agent in an isolated disposable SQLite store to carry out a delegated task. "
     + "Only the final structured result returns to the root conversation; intermediate steps are reclaimed on exit. "
@@ -46,6 +52,7 @@ function buildSpawnDescription(manager: SubagentManager): string {
     + "kind='readonly' (default) runs in the concurrent pool with read-only tools only and never asks for approval; kind='write' serializes on the single-writer workspace lock and keeps the approval gate — use it for code edits or shell mutation. "
     + `When 'tools' is omitted, the sub-agent receives default tools (${defaultList}) and can discover connected tools via tool_search.${onDemandNote} `
     + "Use 'extraTools' to promote specific tools alongside defaults; pass 'tools' only to lock the sub-agent strictly to an exact allowlist (removing tool_search unless listed)."
+    + browserNote
   );
 }
 
@@ -260,7 +267,10 @@ export function createSubagentExtension(
     governance: SUBAGENT_GOVERNANCE,
   };
 
-  const subagentsSection = buildSubagentsPromptSection(manager.maxConcurrent);
+  const subagentsSection = buildSubagentsPromptSection(
+    manager.maxConcurrent,
+    manager.describeToolCapabilities().availableTools.some((name) => name.startsWith("browser_")),
+  );
 
   return defineExtension({
     name: "subagents",

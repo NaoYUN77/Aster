@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Navigate, Outlet, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { setUnauthorizedHandler } from "@/api/client";
+import { BrowserPage } from "@/features/browser/BrowserPage";
 import { ChatPage } from "@/features/chat/ChatPage";
 import { useChatEvents } from "@/features/chat/use-chat-events";
 import { ConnectorsPage } from "@/features/connectors/ConnectorsPage";
@@ -92,6 +93,7 @@ function WorkspaceShell() {
 /** 常驻外壳：SSE 与安全注入弹窗在对话/连接器/用量/设置页之间保持。 */
 function AuthenticatedShell() {
   const navigate = useNavigate();
+  const location = useLocation();
   useChatEvents();
   useConnectorResumeRefresh();
 
@@ -138,7 +140,7 @@ function AuthenticatedShell() {
     <AppShell>
       <Outlet />
       <FloatingApprovalCapsule />
-      <CredentialRequestDialog />
+      <CredentialRequestDialog suppressInjection={location.pathname === "/"} />
     </AppShell>
   );
 }
@@ -163,6 +165,7 @@ export function App() {
     <Routes>
       <Route element={<WorkspaceShell />}>
         <Route path="/" element={<ChatPage />} />
+        <Route path="/browser" element={<BrowserPage />} />
         <Route path="/connectors" element={<ConnectorsPage />} />
         <Route path="/connectors/mcp" element={<ConnectorsPage />} />
         <Route path="/usage" element={<UsagePage />} />

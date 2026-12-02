@@ -103,7 +103,7 @@ volumes:
   await check("compose-single-service-and-production-boundaries", async () => {
     const result = await compose("config", "--format", "json");
     const config = JSON.parse(result.output);
-    assert.deepEqual(Object.keys(config.services).sort(), ["easytier", "personal-agent"]);
+    assert.deepEqual(Object.keys(config.services).sort(), ["browser", "easytier", "personal-agent"]);
     const app = config.services["personal-agent"];
     assert.equal(app.image, images.app);
     assert.ok(app.build, "the build overlay must contribute the build definition");
@@ -134,11 +134,21 @@ volumes:
     assert.equal(app.environment.EXA_API_KEY, credentials.exaKey);
     assert.equal(app.environment.MODEL_PROVIDER, "deepseek");
     assert.equal(app.environment.DEEPSEEK_API_KEY, undefined);
-    assert.deepEqual(Object.keys(config.volumes).sort(), ["personal-agent-data", "personal-agent-easytier"]);
+    assert.deepEqual(Object.keys(config.volumes).sort(), ["personal-agent-browser", "personal-agent-data", "personal-agent-easytier"]);
     assert.equal(config.volumes["personal-agent-data"].name, `${project}-app`);
     // The sidecar must never mount the data volume — a mounted volume is in-use for backups.
     const etMountSources = (config.services.easytier.volumes ?? []).map((mount) => mount.source ?? "");
     assert.ok(!etMountSources.includes("personal-agent-data"), "easytier must not mount the data volume");
+    // Built-in Chromium sidecar: shares the easytier namespace, publishes nothing (CDP stays on
+    // in-namespace loopback 127.0.0.1:9222), keeps its profile on the dedicated browser volume,
+    // and must never mount the data volume.
+    const browser = config.services.browser;
+    assert.ok(browser, "the built-in browser sidecar must be present");
+    assert.equal(browser.network_mode, "service:easytier");
+    assert.ok(!browser.ports?.length, "the browser sidecar must not publish any port (CDP is loopback-only)");
+    const browserMountSources = (browser.volumes ?? []).map((mount) => mount.source ?? "");
+    assert.ok(!browserMountSources.includes("personal-agent-data"), "browser must not mount the data volume");
+    assert.ok(browserMountSources.includes("personal-agent-browser"), "browser must mount the dedicated profile volume");
     const mounts = (app.volumes ?? []).filter((volume) => volume.target === "/data");
     assert.equal(mounts.length, 1);
     assert.equal(mounts[0].source, "personal-agent-data");

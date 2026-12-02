@@ -25,6 +25,11 @@ export type SseEventName =
   | "approval.requested"
   | "approval.resolved"
   | "subagent.updated"
+  | "browser.status"
+  | "browser.handoff.requested"
+  | "browser.handoff.resolved"
+  | "secret.injection.requested"
+  | "secret.injection.resolved"
   | "live.stream"
   | "heartbeat";
 
