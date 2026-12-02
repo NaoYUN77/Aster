@@ -12,12 +12,14 @@ import {
 type ServerAddressFormProps = {
   initialUrl?: string;
   submitLabel?: string;
+  compact?: boolean;
   onSaved?: (url: string) => void;
 };
 
 export function ServerAddressForm({
   initialUrl = "",
-  submitLabel = "保存并继续",
+  submitLabel = "保存并连接",
+  compact = false,
   onSaved,
 }: ServerAddressFormProps) {
   const saveServerUrl = useConnectionStore((state) => state.saveServerUrl);
@@ -37,9 +39,6 @@ export function ServerAddressForm({
   }, [url]);
 
   const runTest = async () => {
-    if (!looksLikePairLink(url)) {
-      // validateServerUrl is applied inside testConnection for ordinary URLs.
-    }
     setError(null);
     setTesting(true);
     setTestResult(null);
@@ -70,10 +69,13 @@ export function ServerAddressForm({
   };
 
   return (
-    <form onSubmit={save} className="space-y-3">
+    <form onSubmit={save} className="space-y-2.5">
       <div>
-        <label htmlFor="server-url" className="mb-1.5 block text-xs font-medium text-muted-foreground">
-          配对链接或服务器地址
+        <label
+          htmlFor="server-url"
+          className="mb-1.5 block text-[11.5px] font-medium text-text-muted"
+        >
+          配对新节点（粘贴 EasyTier 配对链接或本机地址）
         </label>
         <textarea
           id="server-url"
@@ -96,34 +98,38 @@ export function ServerAddressForm({
           autoCapitalize="none"
           autoCorrect="off"
           spellCheck={false}
-          rows={3}
+          rows={compact ? 2 : 3}
           className={cn(
-            "flex min-h-20 w-full resize-y rounded-md border border-input bg-card px-3 py-2 font-mono text-sm shadow-xs outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-50",
+            "flex w-full resize-y rounded-xl border border-border bg-composer px-3 py-2 font-mono text-xs text-foreground outline-none transition-colors placeholder:text-text-muted focus-visible:border-foreground/40 disabled:cursor-not-allowed disabled:opacity-50",
+            compact ? "min-h-[56px]" : "min-h-20 text-sm",
           )}
         />
-        <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-          从服务器日志里复制 <code className="font-mono">aster://pair</code>{" "}
-          链接并粘贴到这里，桌面端和 Android 会用 EasyTier 无 TUN 组网转发到本机回环地址（http://127.0.0.1）。本机开发仍可直接填写{" "}
-          <code className="font-mono">http://localhost:8787</code>。
-        </p>
+        {!compact && (
+          <p className="mt-1.5 text-[11px] leading-relaxed text-text-muted">
+            从服务器日志复制 <code className="font-mono">aster://pair</code>{" "}
+            配对链接粘贴到这里，桌面端与 Android 会自动通过 EasyTier 无 TUN 组网直连，无需密码登录。
+          </p>
+        )}
         {pairPreview && (
-          <p className="mt-1.5 text-[11px] leading-relaxed text-success">
-            已识别配对链接 · 网络 {pairPreview.networkName} · 目标 {pairPreview.targetHost}:
+          <p className="mt-1.5 font-mono text-[11px] leading-relaxed text-online">
+            已识别配对链接 · 网络 {pairPreview.networkName} · {pairPreview.targetHost}:
             {pairPreview.targetPort}
           </p>
         )}
       </div>
 
       {error && (
-        <p className="rounded-md bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">{error}</p>
+        <p className="rounded-lg border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+          {error}
+        </p>
       )}
 
       {testResult && (
         <div
           className={
             testResult.ok
-              ? "flex items-start gap-2 rounded-md bg-success/10 px-2.5 py-2 text-xs text-success"
-              : "flex items-start gap-2 rounded-md bg-destructive/10 px-2.5 py-2 text-xs text-destructive"
+              ? "flex items-start gap-2 rounded-lg border border-online/30 bg-online/10 px-2.5 py-2 text-xs text-online"
+              : "flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-xs text-destructive"
           }
         >
           {testResult.ok ? (
@@ -133,19 +139,31 @@ export function ServerAddressForm({
           )}
           <span>
             {testResult.ok
-              ? `连接成功 · 服务版本 ${testResult.version} · ${testResult.latencyMs} ms`
+              ? `连接成功 · 版本 ${testResult.version} · ${testResult.latencyMs} ms`
               : `连接失败：${testResult.message}`}
           </span>
         </div>
       )}
 
       <div className="flex items-center gap-2">
-        <Button type="button" variant="outline" onClick={() => void runTest()} disabled={testing || saving}>
-          {testing ? <Spinner /> : <PlugZap className="size-3.5" />}
-          测试连接
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-8 rounded-full border-border bg-shell px-3 text-xs"
+          onClick={() => void runTest()}
+          disabled={testing || saving || url.trim() === ""}
+        >
+          {testing ? <Spinner className="size-3" /> : <PlugZap className="size-3.5" />}
+          测试
         </Button>
-        <Button type="submit" className="flex-1" disabled={saving || testing || url.trim() === ""}>
-          {saving ? <Spinner /> : null}
+        <Button
+          type="submit"
+          size="sm"
+          className="h-8 flex-1 rounded-full bg-primary text-xs font-medium text-primary-foreground hover:opacity-90"
+          disabled={saving || testing || url.trim() === ""}
+        >
+          {saving ? <Spinner className="size-3" /> : null}
           {saving ? "连接中…" : submitLabel}
         </Button>
       </div>

@@ -3,16 +3,20 @@ import { create } from "zustand";
 export type ThemeMode = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
 
-const STORAGE_KEY = "aster.theme";
+const STORAGE_KEY = "piko.theme";
+const LEGACY_STORAGE_KEY = "aster.theme";
 
 function readStoredTheme(): ThemeMode {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw =
+      window.localStorage.getItem(STORAGE_KEY) ??
+      window.localStorage.getItem(LEGACY_STORAGE_KEY);
     if (raw === "light" || raw === "dark" || raw === "system") return raw;
   } catch {
     /* 隐私模式或旧 WebView 忽略存储错误 */
   }
-  return "light";
+  // Piko Radical Calm 默认深色优先（Grok 风格）
+  return "dark";
 }
 
 function resolveTheme(mode: ThemeMode): ResolvedTheme {
@@ -22,7 +26,7 @@ function resolveTheme(mode: ThemeMode): ResolvedTheme {
       ? "dark"
       : "light";
   }
-  return "light";
+  return "dark";
 }
 
 function applyDomTheme(resolved: ResolvedTheme): void {
@@ -30,7 +34,7 @@ function applyDomTheme(resolved: ResolvedTheme): void {
   document.documentElement.classList.toggle("dark", resolved === "dark");
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
-    meta.setAttribute("content", resolved === "dark" ? "#000000" : "#ffffff");
+    meta.setAttribute("content", resolved === "dark" ? "#0b0b0d" : "#ffffff");
   }
 }
 
@@ -42,7 +46,7 @@ type ThemeState = {
 };
 
 const initialMode: ThemeMode =
-  typeof window !== "undefined" ? readStoredTheme() : "light";
+  typeof window !== "undefined" ? readStoredTheme() : "dark";
 const initialResolved: ResolvedTheme = resolveTheme(initialMode);
 
 export const useThemeStore = create<ThemeState>((set, get) => ({
@@ -66,7 +70,7 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
   },
 }));
 
-/** 启动时应用已保存的主题（默认浅色），并监听系统配色变更。 */
+/** 启动时应用已保存的主题（默认深色），并监听系统配色变更。 */
 export function initTheme(): void {
   const { mode, resolved } = useThemeStore.getState();
   applyDomTheme(resolved);

@@ -433,7 +433,7 @@ export function ModelPicker({
     <Popover open={open} onOpenChange={changeOpen}>
       <PopoverTrigger asChild>{triggerButton()}</PopoverTrigger>
       <PopoverContent
-        className="w-[23rem] overflow-hidden rounded-2xl"
+        className="w-[min(23rem,calc(100vw-24px))] overflow-hidden rounded-2xl"
         side={inComposer ? "top" : "bottom"}
         align={inComposer ? "start" : "end"}
         sideOffset={10}

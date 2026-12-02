@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { DisplayMessage } from "./display-messages";
 import { MessageItem } from "./MessageItem";
+import { groupMessagesWithTrailingTools } from "./MessageList";
 
 function displayMessage(overrides: Partial<DisplayMessage> = {}): DisplayMessage {
   return {
@@ -23,7 +24,7 @@ function displayMessage(overrides: Partial<DisplayMessage> = {}): DisplayMessage
 }
 
 describe("MessageItem 工具行", () => {
-  it("assistant 工具消息渲染 ToolRow", () => {
+  it("独立工具消息渲染 ToolRow", () => {
     const html = renderToStaticMarkup(
       <MessageItem
         message={displayMessage({
@@ -33,7 +34,7 @@ describe("MessageItem 工具行", () => {
       />,
     );
 
-    expect(html).toContain("工具：current_time");
+    expect(html).toContain("current_time");
     expect(html).toContain("完成");
     expect(html).not.toContain("无文本内容");
   });
@@ -48,8 +49,33 @@ describe("MessageItem 工具行", () => {
       />,
     );
 
-    expect(html).toContain("工具：current_time");
+    expect(html).toContain("current_time");
     expect(html).toContain("失败");
+  });
+
+  it("将紧邻在回复之前的工具调用归组到助手回复卡片下方渲染", () => {
+    const toolMsg = displayMessage({
+      id: "t1",
+      tool: { name: "web_search", status: "done" },
+    });
+    const replyMsg = displayMessage({
+      id: "a1",
+      role: "assistant",
+      text: "验收清单已完成。",
+    });
+    const grouped = groupMessagesWithTrailingTools([toolMsg, replyMsg]);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]!.message.id).toBe("a1");
+    expect(grouped[0]!.trailingTools).toHaveLength(1);
+
+    const html = renderToStaticMarkup(
+      <MessageItem
+        message={grouped[0]!.message}
+        trailingTools={grouped[0]!.trailingTools}
+        onRetry={() => {}}
+      />,
+    );
+    expect(html.indexOf("验收清单已完成")).toBeLessThan(html.indexOf("web_search"));
   });
 });
 

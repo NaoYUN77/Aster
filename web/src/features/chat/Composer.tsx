@@ -14,7 +14,6 @@ type ComposerProps = {
   activeStatus: "queued" | "running" | null;
   /** 输入框左下角插槽（例如内嵌模型选择器），保持 Composer 单测可独立渲染。 */
   leftSlot?: ReactNode;
-  /** 右侧 Inspector 打开时，输入列不再锁 960 居中。 */
   inspectorOpen?: boolean;
 };
 
@@ -29,12 +28,6 @@ export function sendModeForKey(event: {
   return event.ctrlKey || event.metaKey ? "steer" : "queue";
 }
 
-/**
- * 输入区右侧按钮组：
- * - 运行中且有输入：停止 +「排队」+「立即插入」；
- * - 排队中：停止 + 单个发送（继续入队）；
- * - 空闲：单个发送。
- */
 export function ComposerActions({
   activeStatus,
   hasText,
@@ -59,7 +52,7 @@ export function ComposerActions({
           type="button"
           size="icon"
           variant="secondary"
-          className="size-8 shrink-0 rounded-full bg-card text-foreground shadow-2xs hover:bg-accent sm:size-7"
+          className="size-8 shrink-0 rounded-full border border-border bg-card text-foreground hover:bg-selected sm:size-7"
           onClick={onStop}
           aria-label="停止回复"
           title="停止"
@@ -73,7 +66,7 @@ export function ComposerActions({
             type="button"
             size="sm"
             variant="outline"
-            className="h-8 shrink-0 rounded-full bg-card px-2.5 text-xs shadow-2xs sm:h-7"
+            className="h-8 shrink-0 rounded-full border-border bg-card px-2.5 text-xs sm:h-7"
             disabled={disabled}
             onClick={() => onSend("queue")}
             aria-label="排队"
@@ -84,7 +77,7 @@ export function ComposerActions({
           <Button
             type="button"
             size="sm"
-            className="h-8 shrink-0 rounded-full px-2.5 text-xs sm:h-7"
+            className="h-8 shrink-0 rounded-full bg-primary px-2.5 text-xs text-primary-foreground sm:h-7"
             disabled={disabled}
             onClick={() => onSend("steer")}
             aria-label="立即插入"
@@ -98,7 +91,7 @@ export function ComposerActions({
         <Button
           type="button"
           size="icon"
-          className="size-8 shrink-0 rounded-full bg-primary text-primary-foreground disabled:bg-send-idle disabled:text-text-muted disabled:opacity-100 sm:size-7"
+          className="size-8 shrink-0 rounded-full bg-primary text-primary-foreground transition-opacity hover:opacity-90 disabled:bg-send-idle disabled:text-text-muted disabled:opacity-100 sm:size-7"
           disabled={disabled || !hasText}
           onClick={() => onSend("queue")}
           aria-label="发送"
@@ -130,14 +123,12 @@ export function Composer({ onSend, onStop, activeStatus, leftSlot, inspectorOpen
     if (pending) return;
     const value = text;
     if (value.trim() === "") return;
-    // 超长直接给出明确文案；服务端仍会返回 TEXT_TOO_LONG 兜底。
     if (value.length > MAX_CHARS) {
       toast.error("消息太长，请缩短后重试");
       textareaRef.current?.focus();
       return;
     }
 
-    // 非运行状态下没有可插入的 run，统一按普通发送处理。
     const mode: SendMode =
       activeStatus === "running" ? requestedMode : "queue";
 
@@ -168,8 +159,8 @@ export function Composer({ onSend, onStop, activeStatus, leftSlot, inspectorOpen
   return (
     <div className="shrink-0 bg-stage safe-bottom">
       <div className={chatColumnClass(inspectorOpen, "composer")}>
-        <div className="rounded-[24px] bg-composer transition-colors focus-within:bg-composer">
-          <div className="px-3.5 pb-0.5 pt-2">
+        <div className="rounded-[24px] border border-border bg-composer transition-colors focus-within:border-foreground/30">
+          <div className="px-4 pb-1 pt-2.5">
             <textarea
               ref={textareaRef}
               value={text}
@@ -182,14 +173,14 @@ export function Composer({ onSend, onStop, activeStatus, leftSlot, inspectorOpen
                   : COMPOSER_PLACEHOLDER
               }
               className={cn(
-                "max-h-32 min-h-[24px] w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-foreground outline-none placeholder:text-text-muted",
+                "max-h-[min(8rem,22dvh)] min-h-[24px] w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-foreground outline-none placeholder:text-text-muted",
                 scrollable ? "overflow-y-auto" : "overflow-y-hidden",
               )}
               aria-label="消息输入框"
             />
           </div>
 
-          <div className="flex items-center justify-between gap-2 px-2 pb-1.5 pt-0.5">
+          <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-0.5">
             <div className="min-w-0 flex-1">{leftSlot}</div>
             <ComposerActions
               activeStatus={activeStatus}
@@ -202,7 +193,7 @@ export function Composer({ onSend, onStop, activeStatus, leftSlot, inspectorOpen
         </div>
 
         {(activeStatus !== null || text.length > 28_000) && (
-          <div className="mt-1.5 flex items-center justify-between px-2 text-[11px] text-muted-foreground/85">
+          <div className="mt-1.5 flex items-center justify-between px-2 text-[11px] text-text-muted">
             <span>
               {activeStatus === "running"
                 ? "正在回复，Enter 排队，Ctrl/⌘+Enter 立即插入"

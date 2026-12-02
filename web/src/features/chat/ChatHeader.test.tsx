@@ -1,9 +1,9 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { ChatHeader, TaskPill, UsageChip } from "./ChatHeader";
+import { ChatHeader, UsageChip, WorkbenchPill } from "./ChatHeader";
 
 describe("UsageChip", () => {
-  it("renders used/window compact tokens for the header meter", () => {
+  it("renders used / window compact tokens for the floating header meter", () => {
     const html = renderToStaticMarkup(
       <UsageChip
         occupancy={{
@@ -21,19 +21,18 @@ describe("UsageChip", () => {
         }}
       />,
     );
-    expect(html).toContain("48K/128K");
+    expect(html).toContain("48K / 128K");
   });
 });
 
-describe("TaskPill", () => {
-  it("exposes the required aria label and counts", () => {
+describe("WorkbenchPill", () => {
+  it("exposes the accessible label and active counts for mobile sheet trigger", () => {
     const html = renderToStaticMarkup(
-      <TaskPill alertCount={1} activeCount={6} onClick={() => {}} />,
+      <WorkbenchPill alertCount={1} activeCount={6} subagentCount={2} onClick={() => {}} />,
     );
-    expect(html).toContain("任务与面板（1 项需关注，6 个活跃项）");
-    expect(html).toContain("任务");
-    expect(html).toContain(">6<");
-    expect(html).toContain(">1<");
+    expect(html).toContain("工作台面板（2 个子代理运行中，1 项需关注，6 个活跃任务）");
+    expect(html).toContain("工作台");
+    expect(html).toContain(">2<");
   });
 });
 
@@ -56,27 +55,24 @@ describe("ChatHeader", () => {
     },
     alertCount: 1,
     activeCount: 6,
-    onOpenInspector: () => {},
+    subagentCount: 2,
+    mobileInspectorOpen: false,
+    onOpenMobileInspector: () => {},
   };
 
-  it("puts a small sprite in the header and does not use the 96px hero size", () => {
-    const html = renderToStaticMarkup(
-      <ChatHeader {...props} inspectorOpen={false} showSprite />,
-    );
-    expect(html).toContain("Aster");
-    expect(html).toContain("在线");
-    expect(html).toContain("48K/128K");
-    expect(html).toContain("width:32px");
-    expect(html).not.toContain("width:96px");
-    expect(html).not.toContain("width:76px");
-    expect(html).toContain("任务与面板（1 项需关注，6 个活跃项）");
+  it("renders centered floating Piko Pulse Core capsule and desktop usage meter", () => {
+    const html = renderToStaticMarkup(<ChatHeader {...props} />);
+    expect(html).toContain("Piko");
+    expect(html).toContain('data-piko-mode="idle"');
+    expect(html).toContain("48K / 128K");
+    expect(html).toContain("lg:hidden");
   });
 
-  it("hides the desktop task pill while the inspector is open", () => {
+  it("switches Piko logo mode to approval when pending approvals exist", () => {
     const html = renderToStaticMarkup(
-      <ChatHeader {...props} inspectorOpen showSprite />,
+      <ChatHeader {...props} companionMode="approval" />,
     );
-    // Desktop hide: the remaining pill is wrapped in md:hidden for mobile only.
-    expect(html).toContain("md:hidden");
+    expect(html).toContain('data-piko-mode="approval"');
+    expect(html).toContain("待审批");
   });
 });

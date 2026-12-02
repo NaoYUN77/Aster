@@ -2,102 +2,104 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/* Piko — Radical Calm (Light / Daylight Monochrome) */
 :root {
-  --radius: 0.875rem;
+  --radius: 0.75rem;
 
   --background: #ffffff;
-  --foreground: #111112;
+  --foreground: #111113;
   --card: #ffffff;
-  --card-foreground: #111112;
+  --card-foreground: #111113;
   --popover: #ffffff;
-  --popover-foreground: #111112;
-  --primary: #0064d4;
+  --popover-foreground: #111113;
+  --primary: #111113;
   --primary-foreground: #ffffff;
-  --secondary: #f3f4f6;
-  --secondary-foreground: #111112;
-  --muted: #f6f7f9;
-  --muted-foreground: #5f6368;
-  --accent: #ebf4ff;
-  --accent-foreground: #0064d4;
+  --secondary: #f4f4f6;
+  --secondary-foreground: #111113;
+  --muted: #f7f7f9;
+  --muted-foreground: #71717a;
+  --accent: #eaeaef;
+  --accent-foreground: #111113;
   --destructive: #dc2626;
   --destructive-foreground: #ffffff;
   --success: #16a34a;
   --warning: #d97706;
-  --border: #eceef0;
-  --input: rgba(17, 19, 24, 0.12);
-  --ring: rgba(0, 100, 212, 0.28);
+  --border: #e5e5ea;
+  --input: #dfdfe5;
+  --ring: rgba(17, 17, 19, 0.22);
 
-  --bubble-user: #cbe5fe;
-  --bubble-user-foreground: #111112;
-  --code-bg: #f4f5f7;
+  --bubble-user: #eaeaef;
+  --bubble-user-foreground: #111113;
+  --code-bg: #f4f4f6;
 
-  /* 2026-11-25 accepted chat shell (light). Do not approximate with older tokens. */
-  --shell: #fafafa;
+  --shell: #f7f7f9;
   --stage: #ffffff;
-  --text-secondary: #5f6368;
-  --text-muted: #8e9299;
-  --online: #1f8a5b;
-  --attention: #b2681e;
-  --attention-bg: #fdf5ec;
-  --attention-badge: #fceeef;
-  --tab-selected: #ebf4ff;
-  --selected: #eeeff1;
-  --composer: #efefef;
-  --send-idle: #dfe2e6;
-  --chip: #f2f3f5;
-  --chip-border: #d4d7dd;
-  --system-card: #f4f5f7;
-  --neutral-block: #e9eaec;
-  --inset: #f0f1f3;
-  --hairline: #eceef0;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
+  --online: #16a34a;
+  --attention: #d97706;
+  --attention-bg: #fef7ec;
+  --attention-border: #f5dfb8;
+  --attention-badge: #fef3c7;
+  --tab-selected: #eaeaef;
+  --selected: #eaeaef;
+  --composer: #f5f5f7;
+  --send-idle: #dfdfe5;
+  --chip: #f4f4f6;
+  --chip-border: #dfdfe5;
+  --system-card: #f4f4f6;
+  --neutral-block: #a1a1aa;
+  --inset: #f4f4f6;
+  --hairline: #e5e5ea;
 }
 
+/* Piko — Radical Calm (Dark / Monolithic Obsidian, default) */
 .dark {
-  --background: #000000;
+  --background: #0b0b0d;
   --foreground: #f4f4f5;
-  --card: #111114;
+  --card: #16161a;
   --card-foreground: #f4f4f5;
   --popover: #16161a;
   --popover-foreground: #f4f4f5;
-  --primary: #3b82f6;
-  --primary-foreground: #ffffff;
-  --secondary: #111114;
-  --secondary-foreground: #e4e4e7;
-  --muted: #09090b;
-  --muted-foreground: #8e8e98;
-  --accent: rgba(59, 130, 246, 0.18);
-  --accent-foreground: #93c5fd;
-  --destructive: #f87171;
-  --destructive-foreground: #000000;
+  --primary: #ffffff;
+  --primary-foreground: #0b0b0d;
+  --secondary: #16161a;
+  --secondary-foreground: #f4f4f5;
+  --muted: #111114;
+  --muted-foreground: #8b8b94;
+  --accent: #1c1c21;
+  --accent-foreground: #f4f4f5;
+  --destructive: #ef4444;
+  --destructive-foreground: #ffffff;
   --success: #22c55e;
-  --warning: #fbbf24;
-  --border: rgba(255, 255, 255, 0.11);
-  --input: rgba(255, 255, 255, 0.16);
-  --ring: rgba(59, 130, 246, 0.36);
+  --warning: #f59e0b;
+  --border: #25252b;
+  --input: #25252b;
+  --ring: rgba(255, 255, 255, 0.22);
 
-  --bubble-user: #2563eb;
-  --bubble-user-foreground: #ffffff;
-  --code-bg: #0c0c0e;
+  --bubble-user: #1c1c21;
+  --bubble-user-foreground: #f4f4f5;
+  --code-bg: #111114;
 
-  /* Keep dark usable; do not invent an unreviewed dark recreation of 11-25. */
-  --shell: #000000;
-  --stage: #000000;
-  --text-secondary: #8e8e98;
-  --text-muted: #8e8e98;
+  --shell: #111114;
+  --stage: #0b0b0d;
+  --text-secondary: #a1a1aa;
+  --text-muted: #8b8b94;
   --online: #22c55e;
-  --attention: #fbbf24;
-  --attention-bg: rgba(251, 191, 36, 0.12);
-  --attention-badge: rgba(251, 191, 36, 0.16);
-  --tab-selected: rgba(59, 130, 246, 0.18);
-  --selected: #111114;
-  --composer: #111114;
-  --send-idle: #27272a;
-  --chip: #111114;
-  --chip-border: rgba(255, 255, 255, 0.16);
-  --system-card: #111114;
-  --neutral-block: #16161a;
-  --inset: #111114;
-  --hairline: rgba(255, 255, 255, 0.11);
+  --attention: #f59e0b;
+  --attention-bg: #1d170d;
+  --attention-border: #423215;
+  --attention-badge: rgba(245, 158, 11, 0.16);
+  --tab-selected: #1c1c21;
+  --selected: #1c1c21;
+  --composer: #141418;
+  --send-idle: #25252b;
+  --chip: #16161a;
+  --chip-border: #25252b;
+  --system-card: #16161a;
+  --neutral-block: #52525b;
+  --inset: #141418;
+  --hairline: #1e1e24;
 }
 
 @theme inline {
@@ -132,6 +134,7 @@
   --color-online: var(--online);
   --color-attention: var(--attention);
   --color-attention-bg: var(--attention-bg);
+  --color-attention-border: var(--attention-border);
   --color-attention-badge: var(--attention-badge);
   --color-tab-selected: var(--tab-selected);
   --color-selected: var(--selected);
@@ -164,7 +167,11 @@
   html,
   body,
   #root {
+    width: 100%;
+    max-width: 100%;
     height: 100%;
+    height: 100dvh;
+    overflow: hidden;
   }
 
   body {
@@ -178,7 +185,7 @@
   }
 
   ::selection {
-    background-color: oklch(0.52 0.19 264 / 0.22);
+    background-color: rgba(161, 161, 170, 0.28);
   }
 
   * {
@@ -187,7 +194,7 @@
   }
 }
 
-@keyframes aster-fade-up {
+@keyframes piko-fade-up {
   from {
     opacity: 0;
     transform: translateY(6px);
@@ -198,7 +205,7 @@
   }
 }
 
-@keyframes aster-pulse-dot {
+@keyframes piko-pulse-dot {
   0%,
   100% {
     opacity: 0.35;
@@ -210,9 +217,164 @@
   }
 }
 
+/* Radix state animations */
+@keyframes piko-overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes piko-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Piko Pulse Core animated SVG logo keyframes */
+@keyframes piko-core-float {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-1.6px);
+  }
+}
+
+@keyframes piko-core-blink {
+  0%,
+  42%,
+  48%,
+  90%,
+  100% {
+    transform: scaleY(1);
+  }
+  45%,
+  93% {
+    transform: scaleY(0.1);
+  }
+}
+
+@keyframes piko-core-think-eyes {
+  0%,
+  100% {
+    transform: translateX(0px) translateY(0px);
+  }
+  25% {
+    transform: translateX(1.8px) translateY(-0.8px);
+  }
+  75% {
+    transform: translateX(-1.8px) translateY(-0.8px);
+  }
+}
+
+@keyframes piko-core-busy-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+}
+
+@keyframes piko-orbit-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes piko-ring-pulse {
+  0%,
+  100% {
+    opacity: 0.5;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.04);
+  }
+}
+
+@keyframes piko-alert-nod {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+  25% {
+    transform: rotate(-5deg);
+  }
+  75% {
+    transform: rotate(5deg);
+  }
+}
+
+.piko-logo-body,
+.piko-logo-eyes,
+.piko-logo-orbit {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: fill 200ms ease, stroke 200ms ease, opacity 200ms ease;
+}
+
+[data-piko-mode="idle"] .piko-logo-body {
+  animation: piko-core-float 3.6s ease-in-out infinite;
+}
+[data-piko-mode="idle"] .piko-logo-eyes {
+  animation: piko-core-blink 4.4s ease-in-out infinite;
+}
+[data-piko-mode="idle"] .piko-logo-orbit {
+  animation: piko-orbit-spin 12s linear infinite;
+  opacity: 0.6;
+}
+
+[data-piko-mode="thinking"] .piko-logo-body {
+  animation: piko-core-float 1.8s ease-in-out infinite;
+}
+[data-piko-mode="thinking"] .piko-logo-eyes {
+  animation: piko-core-think-eyes 1.5s ease-in-out infinite;
+}
+[data-piko-mode="thinking"] .piko-logo-orbit {
+  animation: piko-orbit-spin 3.2s linear infinite;
+  opacity: 0.95;
+}
+
+[data-piko-mode="busy"] .piko-logo-body {
+  animation: piko-core-busy-pulse 1.15s ease-in-out infinite;
+}
+[data-piko-mode="busy"] .piko-logo-eyes {
+  animation: piko-core-blink 2.2s ease-in-out infinite;
+}
+[data-piko-mode="busy"] .piko-logo-orbit {
+  animation: piko-orbit-spin 1.6s linear infinite;
+  opacity: 1;
+}
+
+[data-piko-mode="approval"] .piko-logo-body {
+  animation: piko-alert-nod 2.2s ease-in-out infinite;
+}
+[data-piko-mode="approval"] .piko-logo-eyes {
+  animation: piko-core-blink 3.2s ease-in-out infinite;
+}
+[data-piko-mode="approval"] .piko-logo-orbit {
+  animation: piko-ring-pulse 1.2s ease-in-out infinite;
+  opacity: 1;
+}
+
 @layer utilities {
   .animate-fade-up {
-    animation: aster-fade-up 0.2s ease-out both;
+    animation: piko-fade-up 0.18s ease-out both;
   }
 
   .safe-bottom {
@@ -224,238 +386,32 @@
   }
 
   .typing-dot {
-    animation: aster-pulse-dot 1.1s ease-in-out infinite;
+    animation: piko-pulse-dot 1.1s ease-in-out infinite;
   }
-}
 
-/* Radix state animations */
-@keyframes aster-overlay-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
-@keyframes aster-pop-in {
-  from {
-    opacity: 0;
-    transform: translateY(4px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-@layer utilities {
   .radix-overlay[data-state="open"] {
-    animation: aster-overlay-in 0.16s ease-out;
+    animation: piko-overlay-in 0.16s ease-out;
   }
+
   .radix-pop[data-state="open"] {
-    animation: aster-pop-in 0.16s ease-out;
+    animation: piko-pop-in 0.16s ease-out;
   }
-  .muse-top-fade {
-    background: linear-gradient(to bottom, var(--background) 72%, transparent 100%);
-  }
-  .dark .muse-top-fade {
-    background: var(--background);
-  }
-}
 
-/* GPU-composited 3D companion sprite + 16-frame laptop typing + micro-expression layers */
-.aster-sprite-layer {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-  object-position: center bottom;
-  background: transparent;
-  transform: translateZ(0);
-  pointer-events: none;
-}
-
-.aster-typing-strip {
-  display: block;
-  max-width: none !important;
-  max-height: none !important;
-  background: transparent;
-  transform: translate3d(0, 0, 0);
-  will-change: transform;
-  pointer-events: none;
-}
-
-@keyframes aster-typing-16 {
-  from {
-    transform: translate3d(0, 0, 0);
+  .piko-top-fade {
+    background: linear-gradient(
+      to bottom,
+      var(--stage) 0%,
+      color-mix(in srgb, var(--stage) 86%, transparent) 58%,
+      transparent 100%
+    );
   }
-  to {
-    transform: translate3d(-100%, 0, 0);
-  }
-}
-
-.aster-typing-work {
-  animation: aster-typing-16 1.28s steps(16, end) infinite;
-}
-
-.aster-typing-busy {
-  animation: aster-typing-16 1.04s steps(16, end) infinite;
-}
-
-@keyframes aster-idle-breathe {
-  0%,
-  100% {
-    transform: scale(1, 1);
-  }
-  50% {
-    transform: scale(1.012, 0.988);
-  }
-}
-
-.aster-idle-breathe {
-  transform-origin: center bottom;
-  animation: aster-idle-breathe 4.2s ease-in-out infinite;
-}
-
-@keyframes aster-blink-idle {
-  0%,
-  96.8% {
-    opacity: 0;
-  }
-  96.9%,
-  100% {
-    opacity: 1;
-  }
-}
-
-.aster-expr-blink-idle {
-  animation: aster-blink-idle 4.8s steps(1, end) infinite;
-}
-
-@keyframes aster-blink-work {
-  0%,
-  29% {
-    opacity: 0;
-  }
-  29.1%,
-  30.6% {
-    opacity: 1;
-  }
-  30.7%,
-  77% {
-    opacity: 0;
-  }
-  77.1%,
-  78.6% {
-    opacity: 1;
-  }
-  78.7%,
-  100% {
-    opacity: 0;
-  }
-}
-
-@keyframes aster-squint-work {
-  0%,
-  49.9% {
-    opacity: 0;
-  }
-  50%,
-  59.4% {
-    opacity: 1;
-  }
-  59.5%,
-  100% {
-    opacity: 0;
-  }
-}
-
-.aster-expr-blink-work {
-  animation: aster-blink-work 9.6s steps(1, end) infinite;
-}
-
-.aster-expr-squint-work {
-  animation: aster-squint-work 9.6s steps(1, end) infinite;
-}
-
-@keyframes aster-blink-busy {
-  0%,
-  24.9% {
-    opacity: 0;
-  }
-  25%,
-  26.8% {
-    opacity: 1;
-  }
-  26.9%,
-  74.9% {
-    opacity: 0;
-  }
-  75%,
-  76.5% {
-    opacity: 1;
-  }
-  76.6%,
-  78.1% {
-    opacity: 0;
-  }
-  78.2%,
-  79.8% {
-    opacity: 1;
-  }
-  79.9%,
-  100% {
-    opacity: 0;
-  }
-}
-
-@keyframes aster-squint-busy {
-  0%,
-  44.3% {
-    opacity: 0;
-  }
-  44.4%,
-  55.5% {
-    opacity: 1;
-  }
-  55.6%,
-  100% {
-    opacity: 0;
-  }
-}
-
-.aster-expr-blink-busy {
-  animation: aster-blink-busy 7.2s steps(1, end) infinite;
-}
-
-.aster-expr-squint-busy {
-  animation: aster-squint-busy 7.2s steps(1, end) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .aster-typing-work,
-  .aster-typing-busy,
-  .aster-idle-breathe,
-  .aster-expr-blink-idle,
-  .aster-expr-blink-work,
-  .aster-expr-squint-work,
-  .aster-expr-blink-busy,
-  .aster-expr-squint-busy {
+  .piko-logo-body,
+  .piko-logo-eyes,
+  .piko-logo-orbit,
+  .typing-dot {
     animation: none !important;
-  }
-  .aster-typing-work,
-  .aster-typing-busy {
-    transform: translate3d(0, 0, 0) !important;
-  }
-  .aster-expr-blink-idle,
-  .aster-expr-blink-work,
-  .aster-expr-squint-work,
-  .aster-expr-blink-busy,
-  .aster-expr-squint-busy {
-    opacity: 0 !important;
   }
 }

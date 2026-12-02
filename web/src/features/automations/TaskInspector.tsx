@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   Bell,
@@ -31,9 +31,15 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
-import { INSPECTOR_FOOTER_COPY, inspectorWidthClass } from "@/features/chat/chat-layout";
+import {
+  INSPECTOR_DEFAULT_WIDTH_PX,
+  INSPECTOR_FOOTER_COPY,
+  INSPECTOR_MAX_WIDTH_PX,
+  INSPECTOR_MIN_WIDTH_PX,
+} from "@/features/chat/chat-layout";
 import { attentionCountLabel, attentionHeadline } from "./attention";
 import { ContextPanel } from "./ContextPanel";
+import { SubagentsTab, useSubagentsOverview } from "./SubagentsTab";
 import {
   formatErrorCode,
   formatIntervalSec,
@@ -51,7 +57,7 @@ import {
   useAutomationsQuery,
 } from "./use-automations";
 
-export type InspectorSection = "tasks" | "context";
+export type InspectorSection = "subagents" | "tasks" | "context";
 export type TaskCategory = "routines" | "watchers" | "reminders";
 
 function MoreMenu({
@@ -109,7 +115,7 @@ function RoutineCard({
   const modeLabel = item.mode === "agent" ? "Agent" : "通知";
 
   return (
-    <article className="rounded-2xl bg-stage px-3.5 py-3">
+    <article className="rounded-xl border border-border bg-card px-3.5 py-3">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex flex-wrap items-baseline gap-1.5">
@@ -250,7 +256,7 @@ function WatcherCard({
   const healthLabel = unhealthy ? "迟滞需关注" : item.source.status === "active" ? "正常" : "已停止";
 
   return (
-    <article className="rounded-2xl bg-stage px-3.5 py-3">
+    <article className="rounded-xl border border-border bg-card px-3.5 py-3">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex flex-wrap items-baseline gap-1.5">
@@ -306,7 +312,7 @@ function ReminderCard({
   busy: boolean;
 }) {
   return (
-    <article className="rounded-2xl bg-stage px-3.5 py-3">
+    <article className="rounded-xl border border-border bg-card px-3.5 py-3">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <p className="text-[13.5px] font-medium leading-snug text-foreground">{item.content}</p>
@@ -337,7 +343,7 @@ function DigestBanner({
   const [open, setOpen] = useState(false);
   if (items.length === 0) return null;
   return (
-    <div className="rounded-2xl bg-stage px-3.5 py-2.5">
+    <div className="rounded-xl border border-border bg-card px-3.5 py-2.5">
       <div className="flex items-center justify-between gap-2">
         <button
           type="button"
@@ -425,6 +431,7 @@ function InspectorBody({
   const mutations = useAutomationMutations();
   const summary = summarizeAutomations(data);
   const headline = attentionHeadline(data, summary);
+  const subagentsOverview = useSubagentsOverview();
 
   const busyRoutineId =
     (mutations.pause.isPending ? mutations.pause.variables : null) ??
@@ -440,34 +447,82 @@ function InspectorBody({
     { id: "reminders", label: "提醒", count: summary.reminderCount },
   ];
 
+  const subCount = subagentsOverview.activeCount;
+  const subHasApproval = subagentsOverview.approvalCount > 0;
+
   return (
-    <div className="flex h-full min-h-0 flex-col bg-shell text-foreground">
-      <div className="flex h-12 shrink-0 items-center justify-between gap-2 px-3">
-        <div className="flex items-center gap-1">
+    <div className="flex h-full min-h-0 min-w-0 flex-col bg-shell text-foreground">
+      <div className="flex h-12 shrink-0 items-center justify-between gap-1.5 border-b border-hairline px-2.5">
+        <div
+          className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto"
+          role="tablist"
+          aria-label="工作台视图"
+        >
           <button
             type="button"
-            onClick={() => onSectionChange("tasks")}
-            aria-pressed={section === "tasks"}
+            role="tab"
+            aria-selected={section === "subagents"}
+            onClick={() => onSectionChange("subagents")}
             className={cn(
-              "inline-flex h-8 items-center rounded-[9px] px-2.5 text-[13px] font-medium",
-              section === "tasks" ? "bg-selected text-foreground" : "text-text-secondary",
+              "inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-[12px] font-medium transition-colors",
+              section === "subagents"
+                ? "bg-selected text-foreground"
+                : "text-text-muted hover:text-foreground",
             )}
           >
-            任务 {summary.activeCount > 0 ? summary.activeCount : ""}
+            <span>子代理</span>
+            {subCount > 0 && (
+              <span className="font-mono text-[11px] tabular-nums text-text-secondary">
+                {subCount}
+              </span>
+            )}
+            {subHasApproval ? (
+              <span className="size-1.5 rounded-full bg-attention animate-pulse" aria-label="有待审批子任务" />
+            ) : subCount > 0 ? (
+              <span className="size-1.5 rounded-full bg-online animate-pulse" aria-hidden />
+            ) : null}
           </button>
+
           <button
             type="button"
-            onClick={() => onSectionChange("context")}
-            aria-pressed={section === "context"}
+            role="tab"
+            aria-selected={section === "tasks"}
+            onClick={() => onSectionChange("tasks")}
             className={cn(
-              "inline-flex h-8 items-center rounded-[9px] px-2.5 text-[13px] font-medium",
-              section === "context" ? "bg-selected text-foreground" : "text-text-secondary",
+              "inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-[12px] font-medium transition-colors",
+              section === "tasks"
+                ? "bg-selected text-foreground"
+                : "text-text-muted hover:text-foreground",
+            )}
+          >
+            <span>任务</span>
+            {summary.activeCount > 0 && (
+              <span className="font-mono text-[11px] tabular-nums text-text-secondary">
+                {summary.activeCount}
+              </span>
+            )}
+            {summary.alertCount > 0 && (
+              <span className="size-1.5 rounded-full bg-attention" aria-label="有需关注任务" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={section === "context"}
+            onClick={() => onSectionChange("context")}
+            className={cn(
+              "inline-flex h-8 shrink-0 items-center whitespace-nowrap rounded-lg px-2 text-[12px] font-medium transition-colors",
+              section === "context"
+                ? "bg-selected text-foreground"
+                : "text-text-muted hover:text-foreground",
             )}
           >
             上下文
           </button>
         </div>
-        <div className="flex items-center">
+
+        <div className="flex shrink-0 items-center gap-0.5">
           {section === "tasks" && (
             <button
               type="button"
@@ -475,7 +530,7 @@ function InspectorBody({
               disabled={isFetching}
               aria-label="刷新任务列表"
               title="刷新任务列表"
-              className="flex size-7 items-center justify-center rounded-full text-text-secondary hover:bg-selected"
+              className="flex size-7 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-selected hover:text-foreground"
             >
               <RefreshCw className={cn("size-3.5", isFetching && "animate-spin")} />
             </button>
@@ -486,7 +541,7 @@ function InspectorBody({
               onClick={onClose}
               aria-label="关闭"
               title="关闭"
-              className="flex size-7 items-center justify-center rounded-full text-text-secondary hover:bg-selected"
+              className="flex size-7 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-selected hover:text-foreground"
             >
               <X className="size-4" />
             </button>
@@ -495,7 +550,7 @@ function InspectorBody({
       </div>
 
       {section === "tasks" && (
-        <div className="flex shrink-0 items-center gap-1 px-3 pt-2">
+        <div className="flex shrink-0 items-center gap-1 px-3 pt-2.5">
           {categories.map((item) => {
             const selected = category === item.id;
             return (
@@ -505,18 +560,21 @@ function InspectorBody({
                 aria-pressed={selected}
                 onClick={() => onCategoryChange(item.id)}
                 className={cn(
-                  "inline-flex h-7 items-center rounded-lg px-2.5 text-[12px] font-medium",
-                  selected ? "bg-tab-selected text-primary" : "text-text-secondary",
+                  "inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[12px] font-medium transition-colors",
+                  selected
+                    ? "border-border bg-selected text-foreground"
+                    : "border-transparent text-text-muted hover:text-foreground",
                 )}
               >
-                {item.label} {item.count}
+                <span>{item.label}</span>
+                <span className="font-mono text-[11px] tabular-nums">{item.count}</span>
               </button>
             );
           })}
         </div>
       )}
 
-      {headline && (
+      {section === "tasks" && headline && (
         <div className="shrink-0 px-3 pt-2">
           <button
             type="button"
@@ -525,7 +583,7 @@ function InspectorBody({
               const firstUnhealthy = data?.watchers.items.some(isWatcherUnhealthy);
               onCategoryChange(firstUnhealthy ? "watchers" : "routines");
             }}
-            className="flex w-full items-center justify-between rounded-[9px] bg-attention-bg px-2.5 py-1.5 text-left text-[11.5px] font-medium text-attention"
+            className="flex w-full items-center justify-between rounded-lg border border-attention-border bg-attention-bg px-2.5 py-1.5 text-left text-[11.5px] font-medium text-attention transition-opacity hover:opacity-90"
           >
             <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
               <AlertTriangle className="size-3.5 shrink-0" />
@@ -536,8 +594,10 @@ function InspectorBody({
         </div>
       )}
 
-      <div className="mt-2 min-h-0 flex-1 overflow-hidden">
-        {section === "context" ? (
+      <div className="mt-2.5 min-h-0 flex-1 overflow-hidden">
+        {section === "subagents" ? (
+          <SubagentsTab />
+        ) : section === "context" ? (
           <ContextPanel occupancy={occupancy} />
         ) : (
           <div className="h-full min-h-0 overflow-y-auto px-3 pb-3">
@@ -643,8 +703,10 @@ function InspectorBody({
         )}
       </div>
 
-      <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-2.5 text-[11px]">
-        <span className="text-text-muted">{INSPECTOR_FOOTER_COPY}</span>
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline px-3 py-2 text-[11px]">
+        <span className="min-w-0 truncate text-text-muted">
+          {showClose ? "可随时通过右上角「工作台」唤出" : INSPECTOR_FOOTER_COPY}
+        </span>
         {summary.alertCount > 0 && (
           <button
             type="button"
@@ -654,7 +716,7 @@ function InspectorBody({
                 data?.watchers.items.some(isWatcherUnhealthy) ? "watchers" : "routines",
               );
             }}
-            className="shrink-0 font-medium text-attention"
+            className="shrink-0 whitespace-nowrap font-medium text-attention"
           >
             {attentionCountLabel(summary.alertCount)}
           </button>
@@ -673,6 +735,9 @@ export function TaskInspector({
   onCategoryChange,
   occupancy,
   isDesktop,
+  width = INSPECTOR_DEFAULT_WIDTH_PX,
+  maxWidth = INSPECTOR_MAX_WIDTH_PX,
+  onWidthChange,
 }: {
   open: boolean;
   onClose: () => void;
@@ -682,15 +747,46 @@ export function TaskInspector({
   onCategoryChange: (category: TaskCategory) => void;
   occupancy: ContextOccupancySnapshot | undefined;
   isDesktop: boolean;
+  width?: number;
+  maxWidth?: number;
+  onWidthChange?: (nextWidth: number) => void;
 }) {
   const query = useAutomationsQuery();
+  const [dragging, setDragging] = useState(false);
+  const dragStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
 
   useEffect(() => {
     if (open) void query.refetch();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  if (!open) return null;
+  useEffect(() => {
+    if (!dragging) return;
+    const handleMove = (event: PointerEvent) => {
+      const state = dragStateRef.current;
+      if (!state || !onWidthChange) return;
+      const deltaX = state.startX - event.clientX;
+      onWidthChange(state.startWidth + deltaX);
+    };
+    const handleUp = () => {
+      dragStateRef.current = null;
+      setDragging(false);
+    };
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    return () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+  }, [dragging, onWidthChange]);
+
+  if (!isDesktop && !open) return null;
 
   const body = (
     <InspectorBody
@@ -706,34 +802,71 @@ export function TaskInspector({
       onRefetch={() => void query.refetch()}
       onClose={onClose}
       occupancy={occupancy}
+      showClose={!isDesktop}
     />
   );
 
   if (isDesktop) {
     return (
       <aside
-        className={cn(
-          "flex h-full shrink-0 flex-col overflow-hidden border-l border-hairline bg-shell",
-          inspectorWidthClass(),
-        )}
-        aria-label="任务与面板"
+        style={{ width: `${width}px` }}
+        className="relative flex h-full shrink-0 flex-col overflow-hidden border-l border-hairline bg-shell"
+        aria-label="右侧工作台边栏"
       >
+        {/* 左侧边缘可拖拽调宽手柄 */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖拽调节右侧边栏宽度"
+          aria-valuemin={INSPECTOR_MIN_WIDTH_PX}
+          aria-valuemax={maxWidth}
+          aria-valuenow={width}
+          tabIndex={0}
+          title="拖拽调节宽度（双击恢复默认）"
+          onPointerDown={(event) => {
+            if (event.button !== 0) return;
+            dragStateRef.current = { startX: event.clientX, startWidth: width };
+            setDragging(true);
+          }}
+          onDoubleClick={() => onWidthChange?.(INSPECTOR_DEFAULT_WIDTH_PX)}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowLeft") {
+              event.preventDefault();
+              onWidthChange?.(width + 20);
+            } else if (event.key === "ArrowRight") {
+              event.preventDefault();
+              onWidthChange?.(width - 20);
+            }
+          }}
+          className={cn(
+            "group absolute inset-y-0 left-0 z-30 flex w-2 -translate-x-1/2 cursor-col-resize items-center justify-center outline-none",
+          )}
+        >
+          <span
+            className={cn(
+              "h-8 w-[2px] rounded-full transition-colors",
+              dragging
+                ? "bg-foreground"
+                : "bg-border group-hover:bg-foreground/60 group-focus-visible:bg-foreground",
+            )}
+          />
+        </div>
         {body}
       </aside>
     );
   }
 
   return (
-    <div className="fixed inset-0 z-40 flex flex-col justify-end md:hidden">
+    <div className="fixed inset-0 z-40 flex flex-col justify-end md:flex-row md:justify-end">
       <button
         type="button"
         aria-label="关闭面板"
-        className="absolute inset-0 bg-black/25"
+        className="absolute inset-0 bg-black/50 backdrop-blur-[1px]"
         onClick={onClose}
       />
-      <div className="relative flex max-h-[88dvh] flex-col overflow-hidden rounded-t-2xl bg-shell shadow-2xl">
-        <div className="flex justify-center pt-2">
-          <span className="h-1 w-10 rounded-full bg-chip-border" />
+      <div className="relative flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-border bg-shell shadow-2xl md:h-full md:max-h-none md:w-[min(360px,88vw)] md:rounded-none md:border-l md:border-t-0">
+        <div className="flex justify-center pt-2 md:hidden">
+          <span className="h-1 w-10 rounded-full bg-border" />
         </div>
         <div className="min-h-0 flex-1 overflow-hidden">{body}</div>
       </div>

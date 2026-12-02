@@ -1,11 +1,16 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#000000" />
-    <title>Aster</title>
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#0b0b0d" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%23E4E4E7' stroke-width='2' stroke-dasharray='56 18' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='16' r='9.2' fill='%23111114' stroke='%2330303A' stroke-width='1'/%3E%3Crect x='11.6' y='12.8' width='2.7' height='6.2' rx='1.35' fill='%23FFFFFF'/%3E%3Crect x='17.7' y='12.8' width='2.7' height='6.2' rx='1.35' fill='%23FFFFFF'/%3E%3C/svg%3E"
+    />
+    <title>Piko</title>
     <script>
       // ES5 看门狗：主 bundle 在老 WebView 上语法失败时，React 根本不会挂载。
       // 8 秒内 #root 仍为空就展示恢复入口，不依赖任何打包产物。
@@ -36,7 +41,6 @@
               window.localStorage.removeItem(keys[i]);
             } catch (error) {}
           }
-          // Capacitor 下配置优先存在 Preferences 里，能拿到原生桥就一起清掉。
           try {
             var plugins = window.Capacitor && window.Capacitor.Plugins;
             var preferences = plugins && plugins.Preferences;
@@ -51,15 +55,15 @@
         function showFailure() {
           var root = document.getElementById("root");
           if (root && root.firstChild) return;
-          if (document.getElementById("aster-boot-fallback")) return;
+          if (document.getElementById("piko-boot-fallback")) return;
 
           var box = document.createElement("div");
-          box.id = "aster-boot-fallback";
+          box.id = "piko-boot-fallback";
           box.setAttribute(
             "style",
             "position:fixed;top:0;right:0;bottom:0;left:0;z-index:2147483647;" +
               "display:flex;align-items:center;justify-content:center;padding:24px;" +
-              "background:#f7f8fc;color:#1f2330;text-align:center;" +
+              "background:#0b0b0d;color:#f4f4f5;text-align:center;" +
               "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue'," +
               "Arial,'PingFang SC','Microsoft YaHei',sans-serif;",
           );
@@ -73,20 +77,20 @@
             "margin:0 0 14px;font-size:15px;line-height:1.6;word-break:break-word;",
           );
           title.textContent =
-            "启动失败：" +
+            "Piko 启动失败：" +
             (bootError || "页面脚本没有执行（可能是 WebView 版本过低）");
 
           var action = document.createElement("button");
           action.type = "button";
           action.setAttribute(
             "style",
-            "border:0;border-radius:10px;padding:10px 16px;background:#4f46e5;color:#fff;" +
-              "font-size:14px;line-height:1.4;",
+            "border:0;border-radius:9999px;padding:10px 18px;background:#ffffff;color:#0b0b0d;" +
+              "font-size:14px;font-weight:600;line-height:1.4;cursor:pointer;",
           );
-          action.textContent = "点这里重新配置服务器";
+          action.textContent = "清除配置并重新配对";
           action.onclick = function () {
             clearStoredConfig();
-            window.location.hash = "#/setup";
+            window.location.hash = "#/settings";
             window.location.reload();
           };
 

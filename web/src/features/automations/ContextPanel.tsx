@@ -28,11 +28,11 @@ function contextRows(occupancy: ContextOccupancySnapshot | undefined) {
     ratio: occupancy.ratio,
     model: occupancy.modelId ?? occupancy.provider,
     rows: [
-      { label: "缓存命中输入", tokens: occupancy.cacheReadTokens, swatch: "bg-primary" },
-      { label: "新增提示输入", tokens: uncached, swatch: "bg-primary/55" },
+      { label: "缓存命中输入", tokens: occupancy.cacheReadTokens, swatch: "bg-foreground" },
+      { label: "新增提示输入", tokens: uncached, swatch: "bg-foreground/50" },
       { label: "本轮模型输出", tokens: occupancy.outputTokens, swatch: "bg-neutral-block" },
       ...(remaining != null
-        ? [{ label: "剩余窗口", tokens: remaining, swatch: "bg-hairline" }]
+        ? [{ label: "剩余窗口", tokens: remaining, swatch: "bg-border" }]
         : []),
     ],
   };
@@ -48,10 +48,10 @@ export function ContextPanel({
   const { used, windowSize, ratio, model, rows } = contextRows(occupancy);
   const denom = windowSize != null && windowSize > 0 ? windowSize : Math.max(used, 1);
   const segments = [
-    { tokens: occupancy?.cacheReadTokens ?? 0, className: "bg-primary" },
+    { tokens: occupancy?.cacheReadTokens ?? 0, className: "bg-foreground" },
     {
       tokens: (occupancy?.inputTokens ?? 0) + (occupancy?.cacheWriteTokens ?? 0),
-      className: "bg-primary/55",
+      className: "bg-foreground/50",
     },
     { tokens: occupancy?.outputTokens ?? 0, className: "bg-neutral-block" },
   ];
@@ -73,28 +73,28 @@ export function ContextPanel({
   });
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3">
-      <section className="rounded-2xl bg-stage p-3.5">
+    <div className="flex h-full min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 pb-3">
+      <section className="rounded-xl border border-border bg-card p-3.5">
         <div className="flex items-start justify-between gap-2">
           <div>
             <p className="text-[12px] text-text-secondary">单次请求 Context</p>
-            <p className="mt-1 text-[22px] font-semibold tabular-nums leading-none text-foreground">
+            <p className="mt-1 font-mono text-[20px] font-semibold tabular-nums leading-none text-foreground">
               {formatCompactTokens(used)}
               {windowSize != null ? ` / ${formatCompactTokens(windowSize)}` : ""}
             </p>
           </div>
           <div className="text-right">
-            <p className="text-[12px] font-medium text-text-secondary">
+            <p className="font-mono text-[12px] font-medium tabular-nums text-text-secondary">
               {formatPercent(ratio ?? (windowSize ? used / windowSize : null), 0)}
             </p>
             {model && (
-              <p className="mt-1 max-w-[9rem] truncate text-[11px] text-text-muted" title={model}>
+              <p className="mt-1 max-w-[9rem] truncate font-mono text-[11px] text-text-muted" title={model}>
                 {model}
               </p>
             )}
           </div>
         </div>
-        <div className="mt-3 flex h-2 overflow-hidden rounded-full bg-hairline">
+        <div className="mt-3 flex h-1.5 overflow-hidden rounded-full bg-border">
           {segments.map((seg, index) => {
             const width = Math.max(0, (seg.tokens / denom) * 100);
             if (width <= 0) return null;
@@ -117,7 +117,7 @@ export function ContextPanel({
                 <span className={cn("size-1.5 rounded-full", row.swatch)} />
                 {row.label}
               </span>
-              <span className="tabular-nums text-foreground">
+              <span className="font-mono tabular-nums text-foreground">
                 {formatCompactTokens(row.tokens)}
               </span>
             </li>
@@ -125,15 +125,18 @@ export function ContextPanel({
         </ul>
       </section>
 
-      <section className="rounded-2xl bg-stage p-3.5">
+      <section className="rounded-xl border border-border bg-card p-3.5">
         <div className="mb-2 flex items-center justify-between">
           <p className="text-[13px] font-medium text-foreground">
-            已连接工具 {connected}/{list.length || CONNECTOR_CATALOG.length}
+            已连接工具{" "}
+            <span className="font-mono text-[12px] text-text-secondary">
+              {connected}/{list.length || CONNECTOR_CATALOG.length}
+            </span>
           </p>
           <button
             type="button"
             onClick={() => navigate("/connectors")}
-            className="text-[12px] font-medium text-primary"
+            className="text-[12px] font-medium text-text-secondary transition-colors hover:text-foreground"
           >
             管理 ↗
           </button>
@@ -148,7 +151,13 @@ export function ContextPanel({
               )}
             >
               <span className="text-foreground">{item.name}</span>
-              <span className="text-[12px] text-text-muted">
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1.5 text-[11.5px]",
+                  item.connected ? "text-online" : "text-text-muted",
+                )}
+              >
+                {item.connected && <span className="size-1.5 rounded-full bg-online" />}
                 {item.connected ? "已连接" : "未连接"}
               </span>
             </li>
