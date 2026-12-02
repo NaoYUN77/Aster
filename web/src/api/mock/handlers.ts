@@ -4,12 +4,14 @@ import {
   mockActiveRequest,
   mockCancelReminder,
   mockCancelSubagent,
+  mockCompleteMcpOAuth,
   mockConnectors,
   mockCreateConnector,
   mockDeleteConnector,
   mockDeleteRoutine,
   mockFlushWatchDigest,
   mockGetAutomations,
+  mockListMcpServers,
   mockMessages,
   mockModels,
   mockRequestCredential,
@@ -20,6 +22,7 @@ import {
   mockSetRoutineStatus,
   mockSnapshot,
   mockStartConnectorOAuth,
+  mockStartMcpOAuth,
   mockStopWatcher,
   mockUpdateDailyTokenBudget,
   mockUsageSummary,
@@ -153,6 +156,35 @@ export const handlers = [
     await delay(220);
     mockDeleteConnector(String(params.slug));
     return new HttpResponse(null, { status: 204 });
+  }),
+
+  http.get(`${API}/mcp/servers`, async () => {
+    await delay(140);
+    return HttpResponse.json(mockListMcpServers());
+  }),
+
+  http.post(`${API}/mcp/servers/:name/oauth/start`, async ({ params }) => {
+    await delay(180);
+    const result = mockStartMcpOAuth(decodeURIComponent(String(params.name)));
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json(result.data);
+  }),
+
+  http.post(`${API}/mcp/servers/:name/oauth/complete`, async ({ request, params }) => {
+    await delay(220);
+    const body = (await request.json().catch(() => null)) as
+      | { state?: unknown; redirectUrl?: unknown }
+      | null;
+    if (typeof body?.state !== "string" || typeof body?.redirectUrl !== "string") {
+      return apiError("INVALID_REQUEST", "缺少 state 或 redirectUrl 参数", 400);
+    }
+    const result = mockCompleteMcpOAuth(
+      decodeURIComponent(String(params.name)),
+      body.state,
+      body.redirectUrl,
+    );
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json(result.data);
   }),
 
   http.post(`${API}/mock/credential-request`, async ({ request }) => {

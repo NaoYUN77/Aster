@@ -83,6 +83,8 @@ export function ChatPage() {
   const messages = useDisplayMessages(historyMessages);
 
   const activeStatus = useChatStore((state) => state.activeStatus);
+  const liveStream = useChatStore((state) => state.liveStream);
+  const liveStreamStartedAt = useChatStore((state) => state.liveStreamStartedAt);
   const sseState = useChatStore((state) => state.sseState);
   const queue = useChatStore((state) => state.queue);
   const promoting = useChatStore((state) => state.promoting);
@@ -163,6 +165,8 @@ export function ChatPage() {
             onLoadEarlier={() => void history.fetchNextPage()}
             activeStatus={activeStatus}
             activeModelLabel={activeModelLabel}
+            liveStream={liveStream}
+            liveStreamStartedAt={liveStreamStartedAt}
             sseState={sseState}
             onRetryMessage={(message) => void retry(message)}
             inspectorOpen={isInspectorPinned || mobileInspectorOpen}

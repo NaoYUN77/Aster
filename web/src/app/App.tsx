@@ -164,6 +164,7 @@ export function App() {
       <Route element={<WorkspaceShell />}>
         <Route path="/" element={<ChatPage />} />
         <Route path="/connectors" element={<ConnectorsPage />} />
+        <Route path="/connectors/mcp" element={<ConnectorsPage />} />
         <Route path="/usage" element={<UsagePage />} />
         <Route path="/settings" element={<SettingsPage />} />
       </Route>

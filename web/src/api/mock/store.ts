@@ -1,4 +1,10 @@
 import type { ModelRef, ModelUsage, ModelsResponse, SelectableModel, UiMessage } from "../types";
+import type { LiveStreamSnapshot } from "../events";
+import type {
+  McpServerSummary,
+  McpSignInCompleteResult,
+  McpSignInStartResult,
+} from "../mcp";
 import type {
   AutomationsResponse,
   ReminderItem,
@@ -485,17 +491,53 @@ export function mockSendMessage(
   return { requestId, status: "queued" };
 }
 
+let currentLiveStream: LiveStreamSnapshot = {
+  running: false,
+  text: "",
+  thinking: "",
+  tools: [],
+  compacting: false,
+};
+
+function updateMockLiveStream(next: LiveStreamSnapshot): void {
+  currentLiveStream = next;
+  emit("live.stream", next);
+}
+
 function scheduleRequest(request: MockRequest): void {
+  const modelLabel = activeModelRef().label;
   const started = window.setTimeout(() => {
     if (request.status !== "queued") return;
     request.status = "running";
     request.startedAt = Date.now();
     persist();
     emit("request.running", { requestId: request.requestId });
+    updateMockLiveStream({
+      running: true,
+      text: "",
+      thinking: `正在分析请求「${request.text.slice(0, 32)}」并检索相关上下文…`,
+      model: modelLabel,
+      tools: [{ callId: `call_${request.requestId}_1`, name: "read_workspace", status: "running" }],
+      compacting: false,
+    });
   }, 650);
 
+  const midStream = window.setTimeout(() => {
+    if (request.status !== "running") return;
+    const preview = nextReply(request.text).text;
+    const half = preview.slice(0, Math.max(18, Math.floor(preview.length * 0.55)));
+    updateMockLiveStream({
+      running: true,
+      text: half,
+      thinking: `正在分析请求「${request.text.slice(0, 32)}」并检索相关上下文…\n已完成工具读取，开始组织简洁答复。`,
+      model: modelLabel,
+      tools: [{ callId: `call_${request.requestId}_1`, name: "read_workspace", status: "done" }],
+      compacting: false,
+    });
+  }, 1500);
+
   const finished = window.setTimeout(() => finishRequest(request), 2600);
-  timers.set(request.requestId, [started, finished]);
+  timers.set(request.requestId, [started, midStream, finished]);
 }
 
 function clearTimers(requestId: string): void {
@@ -558,7 +600,9 @@ function finishRequest(request: MockRequest): void {
 
   request.status = "done";
   request.finishedAt = Date.now();
+  currentLiveStream = { running: false, text: "", thinking: "", tools: [], compacting: false };
   persist();
+  emit("live.stream", currentLiveStream);
   emit("request.done", { requestId: request.requestId, message, model: usage });
 }
 
@@ -572,11 +616,13 @@ export function mockAbort(requestId: string): { ok: boolean; status: number; cod
   clearTimers(requestId);
   request.status = "aborted";
   request.finishedAt = Date.now();
+  currentLiveStream = { running: false, text: "", thinking: "", tools: [], compacting: false };
 
   // 与服务端修复对齐：停止后不再追加空的 assistant 占位消息，
   // 界面上只在用户消息下显示“已停止”。
 
   persist();
+  emit("live.stream", currentLiveStream);
   emit("request.aborted", { requestId });
   return { ok: true, status: 200 };
 }
@@ -593,8 +639,16 @@ export function mockActiveRequest(): { requestId: string; status: string; client
   };
 }
 
-export function mockSnapshot(): { activeRequest: unknown; modelVersion: number } {
-  return { activeRequest: mockActiveRequest(), modelVersion: state.modelVersion };
+export function mockSnapshot(): {
+  activeRequest: unknown;
+  modelVersion: number;
+  live: LiveStreamSnapshot;
+} {
+  return {
+    activeRequest: mockActiveRequest(),
+    modelVersion: state.modelVersion,
+    live: currentLiveStream,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1640,6 +1694,133 @@ export function mockCancelReminder(
   }
   const [removed] = mockAutomations.reminders.splice(idx, 1);
   return { ok: true, reminder: { ...removed!, status: "cancelled" } };
+}
+
+/* ------------------------------------------------------------------ */
+/* MCP Servers & Two-Step OAuth（Mock）                                 */
+/* ------------------------------------------------------------------ */
+
+const mockMcpServersState: McpServerSummary[] = [
+  {
+    name: "github-mcp",
+    transport: "http",
+    url: "https://api.githubcopilot.com/mcp/",
+    hasOAuth: true,
+    authStatus: "authorized",
+    available: true,
+    toolCount: 14,
+  },
+  {
+    name: "linear-mcp",
+    transport: "http",
+    url: "https://mcp.linear.app/sse",
+    hasOAuth: true,
+    authStatus: "auth_required",
+    available: false,
+    toolCount: 8,
+    lastErrorCode: "MCP_AUTH_REQUIRED",
+  },
+  {
+    name: "figma-mcp",
+    transport: "http",
+    url: "https://mcp.figma.com/mcp",
+    hasOAuth: true,
+    authStatus: "authorized",
+    available: true,
+    toolCount: 10,
+  },
+  {
+    name: "local-fs",
+    transport: "stdio",
+    hasOAuth: false,
+    authStatus: "none",
+    available: true,
+    toolCount: 6,
+  },
+];
+
+const mockMcpPendingStates = new Map<string, string>();
+
+export function mockListMcpServers(): { items: McpServerSummary[] } {
+  return {
+    items: mockMcpServersState.map((item) => ({ ...item })),
+  };
+}
+
+export function mockStartMcpOAuth(
+  serverName: string,
+):
+  | { ok: true; data: McpSignInStartResult }
+  | { ok: false; code: string; message: string; status: number } {
+  const server = mockMcpServersState.find((item) => item.name === serverName);
+  if (!server) {
+    return { ok: false, code: "MCP_SERVER_NOT_FOUND", message: "未找到该 MCP 服务", status: 404 };
+  }
+  if (!server.hasOAuth) {
+    return {
+      ok: false,
+      code: "MCP_OAUTH_NOT_CONFIGURED",
+      message: "该 MCP 服务未配置 OAuth 认证",
+      status: 400,
+    };
+  }
+  const stateToken = `mock_state_${Date.now().toString(36)}`;
+  mockMcpPendingStates.set(serverName, stateToken);
+  const redirectUrl = `http://127.0.0.1:5178/api/v1/mcp/oauth/callback`;
+  const authorizationUrl = `${server.url ?? "https://example.com/oauth"}?client_id=piko-mock&state=${encodeURIComponent(stateToken)}`;
+  return {
+    ok: true,
+    data: {
+      kind: "redirect",
+      serverName,
+      authorizationUrl,
+      redirectUrl,
+      state: stateToken,
+    },
+  };
+}
+
+export function mockCompleteMcpOAuth(
+  serverName: string,
+  stateToken: string,
+  redirectUrl: string,
+):
+  | { ok: true; data: McpSignInCompleteResult }
+  | { ok: false; code: string; message: string; status: number } {
+  const server = mockMcpServersState.find((item) => item.name === serverName);
+  if (!server) {
+    return { ok: false, code: "MCP_SERVER_NOT_FOUND", message: "未找到该 MCP 服务", status: 404 };
+  }
+  const expected = mockMcpPendingStates.get(serverName);
+  if (!expected || expected !== stateToken) {
+    return {
+      ok: false,
+      code: "MCP_OAUTH_STATE_INVALID",
+      message: "授权会话已失效或状态不匹配",
+      status: 400,
+    };
+  }
+  if (!redirectUrl.startsWith("http://") && !redirectUrl.startsWith("https://")) {
+    return {
+      ok: false,
+      code: "MCP_OAUTH_REDIRECT_INVALID",
+      message: "回调链接无效",
+      status: 400,
+    };
+  }
+  mockMcpPendingStates.delete(serverName);
+  server.authStatus = "authorized";
+  server.available = true;
+  delete server.lastErrorCode;
+  emit("mcp.changed", { serverName, status: "authorized" });
+  return {
+    ok: true,
+    data: {
+      serverName,
+      reconnected: true,
+      toolCount: server.toolCount,
+    },
+  };
 }
 
 export { MOCK_FALLBACK, MOCK_PRIMARY };

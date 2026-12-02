@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { LiveStreamSnapshot } from "@/api/events";
 import type { SseState } from "@/api/sse";
 import type { ModelUsage, QueuedRequest, UiMessage } from "@/api/types";
 
@@ -32,6 +33,8 @@ type ChatState = {
   activeRequestId: string | null;
   activeClientMessageId: string | null;
   activeStatus: "queued" | "running" | null;
+  liveStream: LiveStreamSnapshot | null;
+  liveStreamStartedAt: number | null;
   sseState: SseState;
   lastEventAt: number | null;
   modelVersion: number;
@@ -45,6 +48,8 @@ type ChatState = {
     status: "queued" | "running" | null,
     clientMessageId?: string | null,
   ) => void;
+  setLiveStream: (live: LiveStreamSnapshot | null) => void;
+  clearLiveStream: () => void;
   addLiveMessage: (message: UiMessage) => void;
   /** 本端乐观追加一行（发送成功后立刻显示）。 */
   setQueue: (queue: QueuedRequest[]) => void;
@@ -80,6 +85,8 @@ const initial = {
   activeRequestId: null,
   activeClientMessageId: null,
   activeStatus: null,
+  liveStream: null as LiveStreamSnapshot | null,
+  liveStreamStartedAt: null as number | null,
   sseState: "closed" as SseState,
   lastEventAt: null,
   modelVersion: 0,
@@ -134,6 +141,29 @@ export const useChatStore = create<ChatState>((set) => ({
       activeClientMessageId:
         clientMessageId === undefined ? state.activeClientMessageId : clientMessageId,
     }));
+  },
+
+  setLiveStream: (live) => {
+    set((state) => {
+      const hasContent =
+        live !== null &&
+        (live.running ||
+          live.compacting ||
+          live.text.trim() !== "" ||
+          live.thinking.trim() !== "" ||
+          live.tools.length > 0);
+      if (!hasContent) {
+        return { liveStream: null, liveStreamStartedAt: null };
+      }
+      return {
+        liveStream: live,
+        liveStreamStartedAt: state.liveStreamStartedAt ?? Date.now(),
+      };
+    });
+  },
+
+  clearLiveStream: () => {
+    set({ liveStream: null, liveStreamStartedAt: null });
   },
 
   addLiveMessage: (message) => {
