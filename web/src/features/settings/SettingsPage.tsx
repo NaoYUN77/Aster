@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import {
   BatteryCharging,
   Bell,
@@ -21,6 +21,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useConnectors } from "@/features/connectors/use-connectors";
+import { ModelConfigPage } from "@/features/models/ModelConfigPage";
 import {
   getAndroidKeepAliveStatus,
   requestAndroidBatteryExemption,
@@ -84,6 +85,17 @@ function Section({
 export function SettingsPage() {
   const { openMobileNav } = useMobileNav();
   const navigate = useNavigate();
+  const location = useLocation();
+
+  // 与 ConnectorsPage 相同的分段双子页：/settings → 常规，/settings/models → 模型与厂商。
+  const activeSubPage: "general" | "models" = location.pathname.startsWith("/settings/models")
+    ? "models"
+    : "general";
+  const switchSubPage = (next: "general" | "models") => {
+    const target = next === "models" ? "/settings/models" : "/settings";
+    if (location.pathname !== target) navigate(target);
+  };
+
   const baseUrl = useConnectionStore((state) => state.baseUrl);
   const needsServer = useConnectionStore((state) => state.needsServer);
   const testConnection = useConnectionStore((state) => state.testConnection);
@@ -152,19 +164,56 @@ export function SettingsPage() {
   return (
     <div className="flex h-full min-h-0 flex-col bg-stage text-foreground">
       <header className="shrink-0 border-b border-hairline bg-stage/90 backdrop-blur safe-top">
-        <div className="mx-auto flex h-14 w-full max-w-4xl items-center gap-2.5 px-3 sm:px-6">
+        <div className="mx-auto flex min-h-14 w-full max-w-4xl flex-wrap items-center gap-2.5 px-3 py-2 sm:px-6">
           <button
             type="button"
             onClick={openMobileNav}
-            className="flex size-9 items-center justify-center rounded-lg border border-border bg-card text-foreground md:hidden"
+            className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-card text-foreground md:hidden"
             aria-label="打开导航"
           >
             <Menu className="size-4" />
           </button>
-          <h1 className="text-base font-semibold tracking-tight">设置</h1>
+          <h1 className="shrink-0 text-base font-semibold tracking-tight">设置</h1>
+
+          {/* Radical Calm 顶部分段子页切换器：常规设置 vs 模型与厂商 */}
+          <div
+            role="tablist"
+            aria-label="设置子页面"
+            className="inline-flex items-center rounded-full border border-border bg-shell p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubPage === "general"}
+              onClick={() => switchSubPage("general")}
+              className={cn(
+                "inline-flex h-7 items-center whitespace-nowrap rounded-full px-3 text-xs font-medium transition-colors",
+                activeSubPage === "general"
+                  ? "bg-primary text-primary-foreground"
+                  : "text-text-secondary hover:text-foreground",
+              )}
+            >
+              常规设置
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubPage === "models"}
+              onClick={() => switchSubPage("models")}
+              className={cn(
+                "inline-flex h-7 items-center whitespace-nowrap rounded-full px-3 text-xs font-medium transition-colors",
+                activeSubPage === "models"
+                  ? "bg-primary text-primary-foreground"
+                  : "text-text-secondary hover:text-foreground",
+              )}
+            >
+              模型与厂商
+            </button>
+          </div>
+
           <Badge
             variant="outline"
-            className="ml-auto rounded-full border-border bg-card font-mono text-[11px] font-normal text-text-secondary"
+            className="ml-auto hidden rounded-full border-border bg-card font-mono text-[11px] font-normal text-text-secondary sm:inline-flex"
           >
             {platformLabel()} · EasyTier
           </Badge>
@@ -179,6 +228,9 @@ export function SettingsPage() {
             </div>
           )}
 
+          {activeSubPage === "models" ? (
+            <ModelConfigPage />
+          ) : (
           <div className="grid gap-4 lg:grid-cols-2">
             {/* Card 1: 节点配对与实时通道（无登录页，配对统一收口于此） */}
             <Section
@@ -570,6 +622,7 @@ export function SettingsPage() {
               </dl>
             </Section>
           </div>
+          )}
         </div>
       </main>
     </div>
