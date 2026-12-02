@@ -1,5 +1,4 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import {
   BatteryCharging,
@@ -8,7 +7,6 @@ import {
   CheckCircle2,
   Copy,
   Link2,
-  LogOut,
   Menu,
   PlugZap,
   Server,
@@ -21,18 +19,15 @@ import { toast } from "sonner";
 import { useMobileNav } from "@/app/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { useConnectors } from "@/features/connectors/use-connectors";
 import {
   getAndroidKeepAliveStatus,
   requestAndroidBatteryExemption,
-  stopAndroidKeepAlive,
   type AndroidKeepAliveStatus,
 } from "@/lib/android-keepalive";
 import { isCapacitor, isNative, isTauri, platformLabel } from "@/lib/platform";
 import { playCue } from "@/lib/sound";
-import { formatExpiry } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/store/auth";
 import { useChatStore } from "@/store/chat";
@@ -55,19 +50,33 @@ const SSE_LABEL = {
 function Section({
   icon,
   title,
+  badge,
+  right,
   children,
 }: {
   icon: ReactNode;
   title: string;
+  badge?: string;
+  right?: ReactNode;
   children: ReactNode;
 }) {
   return (
-    <section className="rounded-3xl bg-secondary p-5">
-      <h2 className="mb-3.5 flex items-center gap-2 text-sm font-semibold">
-        <span className="text-muted-foreground">{icon}</span>
-        {title}
-      </h2>
-      {children}
+    <section className="flex min-w-0 flex-col justify-between rounded-2xl border border-border bg-card p-4 sm:p-5">
+      <div className="min-w-0">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
+            <span className="shrink-0 text-text-muted">{icon}</span>
+            <span>{title}</span>
+            {badge && (
+              <span className="shrink-0 rounded-full border border-hairline bg-shell px-2 py-0.5 text-[10.5px] font-normal text-text-muted">
+                {badge}
+              </span>
+            )}
+          </h2>
+          {right}
+        </div>
+        {children}
+      </div>
     </section>
   );
 }
@@ -75,13 +84,10 @@ function Section({
 export function SettingsPage() {
   const { openMobileNav } = useMobileNav();
   const navigate = useNavigate();
-  const queryClient = useQueryClient();
   const baseUrl = useConnectionStore((state) => state.baseUrl);
+  const needsServer = useConnectionStore((state) => state.needsServer);
   const testConnection = useConnectionStore((state) => state.testConnection);
   const ownerId = useAuthStore((state) => state.ownerId);
-  const expiresAt = useAuthStore((state) => state.expiresAt);
-  const logout = useAuthStore((state) => state.logout);
-  const resetChat = useChatStore((state) => state.reset);
   const sseState = useChatStore((state) => state.sseState);
   const muted = useSoundStore((state) => state.muted);
   const toggleSound = useSoundStore((state) => state.toggle);
@@ -96,10 +102,8 @@ export function SettingsPage() {
   const setThemeMode = useThemeStore((state) => state.setMode);
   const connectorsQuery = useConnectors();
 
-  const [editingServer, setEditingServer] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
-  const [loggingOut, setLoggingOut] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [keepAliveStatus, setKeepAliveStatus] = useState<AndroidKeepAliveStatus | null>(null);
 
@@ -146,118 +150,155 @@ export function SettingsPage() {
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-background">
-      <header className="shrink-0 border-b border-border bg-background/90 backdrop-blur safe-top">
+    <div className="flex h-full min-h-0 flex-col bg-stage text-foreground">
+      <header className="shrink-0 border-b border-hairline bg-stage/90 backdrop-blur safe-top">
         <div className="mx-auto flex h-14 w-full max-w-4xl items-center gap-2.5 px-3 sm:px-6">
           <button
             type="button"
             onClick={openMobileNav}
-            className="flex size-10 items-center justify-center rounded-full bg-secondary text-foreground md:hidden"
+            className="flex size-9 items-center justify-center rounded-lg border border-border bg-card text-foreground md:hidden"
             aria-label="打开导航"
           >
-            <Menu className="size-5" />
+            <Menu className="size-4" />
           </button>
           <h1 className="text-base font-semibold tracking-tight">设置</h1>
-          <Badge variant="outline" className="ml-auto rounded-full">
-            {platformLabel()}
+          <Badge
+            variant="outline"
+            className="ml-auto rounded-full border-border bg-card font-mono text-[11px] font-normal text-text-secondary"
+          >
+            {platformLabel()} · EasyTier
           </Badge>
         </div>
       </header>
 
       <main className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-4xl px-3 py-4 sm:px-6 sm:py-6">
-          <div className="grid gap-4 md:grid-cols-2">
-            <Section icon={<Server className="size-4" />} title="服务器与实时通道">
-              <div className="flex items-center gap-2 rounded-2xl bg-card p-2 shadow-2xs">
-                <code
-                  className="min-w-0 flex-1 truncate px-1.5 font-mono text-xs"
-                  title={baseUrl || "未配置"}
-                >
-                  {baseUrl || "未配置"}
-                </code>
-                {baseUrl && (
-                  <button
-                    type="button"
-                    onClick={() => void copyServerUrl()}
-                    className="flex size-8 shrink-0 items-center justify-center rounded-full bg-secondary text-muted-foreground transition-colors hover:text-foreground"
-                    aria-label="复制服务器地址"
-                    title="复制地址"
-                  >
-                    {copiedUrl ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
-                  </button>
-                )}
-              </div>
+        <div className="mx-auto w-full max-w-4xl space-y-4 px-3 py-4 sm:px-6 sm:py-6">
+          {needsServer && (
+            <div className="rounded-xl border border-attention-border bg-attention-bg px-4 py-3 text-xs text-attention">
+              尚未配对 Piko 服务器节点。请在下方「节点配对与实时通道」粘贴 EasyTier 配对链接或本机地址即可直连（无需密码登录）。
+            </div>
+          )}
 
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+          <div className="grid gap-4 lg:grid-cols-2">
+            {/* Card 1: 节点配对与实时通道（无登录页，配对统一收口于此） */}
+            <Section
+              icon={<Server className="size-4" />}
+              title="节点配对与实时通道"
+              badge="无密码直连"
+              right={
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1.5 text-[11.5px] font-medium",
+                    sseState === "open" ? "text-online" : "text-warning",
+                  )}
+                >
                   <span
                     className={cn(
-                      "size-2 rounded-full",
-                      sseState === "open" ? "bg-success" : "bg-warning",
+                      "size-1.5 rounded-full",
+                      sseState === "open" ? "bg-online" : "bg-warning",
                     )}
                   />
-                  实时通道：{SSE_LABEL[sseState]}
+                  {SSE_LABEL[sseState]}
                 </span>
-                <div className="flex items-center gap-1.5">
-                  {isNative() && (
+              }
+            >
+              <div className="space-y-3.5">
+                <div>
+                  <span className="mb-1.5 block text-[11.5px] font-medium text-text-muted">
+                    当前网关地址
+                  </span>
+                  <div className="flex items-center gap-2 rounded-xl border border-border bg-shell px-2.5 py-2">
+                    <code
+                      className="min-w-0 flex-1 truncate font-mono text-xs text-foreground"
+                      title={baseUrl || "同源直连"}
+                    >
+                      {baseUrl || "同源直连"}
+                    </code>
+                    {baseUrl && (
+                      <button
+                        type="button"
+                        onClick={() => void copyServerUrl()}
+                        className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-hairline bg-card text-text-muted transition-colors hover:text-foreground"
+                        aria-label="复制服务器地址"
+                        title="复制地址"
+                      >
+                        {copiedUrl ? (
+                          <Check className="size-3.5 text-online" />
+                        ) : (
+                          <Copy className="size-3.5" />
+                        )}
+                      </button>
+                    )}
                     <Button
                       variant="outline"
                       size="sm"
-                      className="h-9 rounded-full bg-card px-3.5 text-xs shadow-2xs sm:h-8"
-                      onClick={() => setEditingServer(true)}
+                      className="h-7 shrink-0 rounded-lg border-border bg-card px-2.5 text-[11.5px]"
+                      onClick={() => void runTest()}
+                      disabled={testing || baseUrl === ""}
                     >
-                      修改地址
+                      {testing ? <Spinner className="size-3" /> : <PlugZap className="size-3" />}
+                      测试连接
                     </Button>
-                  )}
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-9 rounded-full bg-card px-3.5 text-xs shadow-2xs sm:h-8"
-                    onClick={() => void runTest()}
-                    disabled={testing || baseUrl === ""}
-                  >
-                    {testing ? <Spinner /> : <PlugZap className="size-3.5" />}
-                    测试连接
-                  </Button>
+                  </div>
                 </div>
-              </div>
 
-              {testResult && (
-                <div
-                  className={
-                    testResult.ok
-                      ? "mt-3 flex items-start gap-2 rounded-2xl bg-success/10 px-3 py-2 text-xs text-success"
-                      : "mt-3 flex items-start gap-2 rounded-2xl bg-destructive/10 px-3 py-2 text-xs text-destructive"
-                  }
-                >
-                  {testResult.ok ? (
-                    <CheckCircle2 className="mt-0.5 size-3.5 shrink-0" />
-                  ) : (
-                    <XCircle className="mt-0.5 size-3.5 shrink-0" />
-                  )}
-                  <span>
-                    {testResult.ok
-                      ? `连接成功 · 服务版本 ${testResult.version} · ${testResult.latencyMs} ms`
-                      : `连接失败：${testResult.message}`}
-                  </span>
-                </div>
-              )}
+                {testResult && (
+                  <div
+                    className={
+                      testResult.ok
+                        ? "flex items-start gap-2 rounded-xl border border-online/30 bg-online/10 px-3 py-2 text-xs text-online"
+                        : "flex items-start gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                    }
+                  >
+                    {testResult.ok ? (
+                      <CheckCircle2 className="mt-0.5 size-3.5 shrink-0" />
+                    ) : (
+                      <XCircle className="mt-0.5 size-3.5 shrink-0" />
+                    )}
+                    <span>
+                      {testResult.ok
+                        ? `连接成功 · 版本 ${testResult.version} · ${testResult.latencyMs} ms`
+                        : `连接失败：${testResult.message}`}
+                    </span>
+                  </div>
+                )}
+
+                {/* 原生端或显式需要配对时在卡片内直接提供无密码配对输入；Web 端显示清晰说明 */}
+                {isNative() || needsServer ? (
+                  <div className="border-t border-hairline pt-3.5">
+                    <ServerAddressForm
+                      compact
+                      initialUrl={baseUrl}
+                      submitLabel="保存并连接"
+                      onSaved={() => {
+                        toast.success("节点配对已保存");
+                        if (needsServer) navigate("/", { replace: true });
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <p className="border-t border-hairline pt-3 font-mono text-[11px] text-text-muted">
+                    Web 端同源直连，桌面与 Android 客户端可在此粘贴 EasyTier 配对链接，无需密码登录。
+                  </p>
+                )}
+              </div>
             </Section>
 
-            <Section icon={<Volume2 className="size-4" />} title="外观与提示音">
+            {/* Card 2: 外观与提示音 */}
+            <Section icon={<Volume2 className="size-4" />} title="外观与系统提醒">
               <div className="space-y-4">
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <p className="text-[13.5px] font-medium">界面主题</p>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      支持浅色、深色或跟随系统切换
+                    <p className="text-[13px] font-medium text-foreground">界面主题</p>
+                    <p className="mt-0.5 text-xs text-text-muted">
+                      默认暗黑极简，支持浅色与系统同步
                     </p>
                   </div>
-                  <div className="inline-flex shrink-0 items-center rounded-full bg-card p-1 shadow-2xs">
+                  <div className="inline-flex shrink-0 items-center rounded-full border border-border bg-shell p-0.5">
                     {(
                       [
-                        { id: "light", label: "浅色" },
                         { id: "dark", label: "深色" },
+                        { id: "light", label: "浅色" },
                         { id: "system", label: "系统" },
                       ] as Array<{ id: ThemeMode; label: string }>
                     ).map((opt) => (
@@ -269,7 +310,7 @@ export function SettingsPage() {
                           "h-7 rounded-full px-2.5 text-xs font-medium transition-colors",
                           themeMode === opt.id
                             ? "bg-primary text-primary-foreground"
-                            : "text-muted-foreground hover:text-foreground",
+                            : "text-text-muted hover:text-foreground",
                         )}
                       >
                         {opt.label}
@@ -278,11 +319,11 @@ export function SettingsPage() {
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between gap-3 border-t border-border pt-3.5">
+                <div className="flex items-center justify-between gap-3 border-t border-hairline pt-3.5">
                   <div className="min-w-0">
-                    <p className="text-[13.5px] font-medium">回复与授权提示音</p>
-                    <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                      需要令牌、授权完成或出错时本地合成提醒
+                    <p className="text-[13px] font-medium text-foreground">交互提示音</p>
+                    <p className="mt-0.5 text-xs leading-relaxed text-text-muted">
+                      审批请求、授权完成或异常时播放轻提示音
                     </p>
                   </div>
                   <button
@@ -294,12 +335,12 @@ export function SettingsPage() {
                       toggleSound();
                       if (willUnmute) playCue("success");
                     }}
-                    className="inline-flex min-h-10 shrink-0 items-center gap-2 rounded-full bg-card py-1 pl-3 pr-1.5 shadow-2xs transition-colors sm:min-h-9"
+                    className="inline-flex min-h-9 shrink-0 items-center gap-2 rounded-full border border-border bg-shell py-1 pl-3 pr-1.5 transition-colors"
                   >
                     <span
                       className={cn(
                         "text-xs font-medium",
-                        !muted ? "text-primary" : "text-muted-foreground",
+                        !muted ? "text-foreground" : "text-text-muted",
                       )}
                     >
                       {!muted ? "开启" : "关闭"}
@@ -310,35 +351,37 @@ export function SettingsPage() {
                         !muted ? "justify-end bg-primary" : "justify-start bg-border",
                       )}
                     >
-                      <span className="size-4 rounded-full bg-white shadow-xs" />
+                      <span
+                        className={cn(
+                          "size-4 rounded-full",
+                          !muted ? "bg-primary-foreground" : "bg-card",
+                        )}
+                      />
                     </span>
                   </button>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-hairline pt-3.5">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <p className="text-[13.5px] font-medium">系统提醒弹窗</p>
-                      <span className="rounded-full bg-card px-2 py-0.5 text-[11px] text-muted-foreground shadow-2xs">
+                      <p className="text-[13px] font-medium text-foreground">系统通知</p>
+                      <span className="rounded-full border border-hairline bg-shell px-2 py-0.5 text-[10.5px] text-text-secondary">
                         {notifyPermission === "granted"
                           ? notifyEnabled
                             ? "已开启"
                             : "已暂停"
                           : notifyPermission === "denied"
-                            ? "系统已拒绝"
+                            ? "已拒绝"
                             : notifyPermission === "unsupported"
-                              ? "当前不支持"
+                              ? "不支持"
                               : "未授权"}
                       </span>
                     </div>
-                    <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                      前台收到任务/监控/提醒时弹出应用内通知条；后台或切走窗口时弹出系统通知
+                    <p className="mt-0.5 text-xs leading-relaxed text-text-muted">
+                      {isTauri()
+                        ? "关闭窗口时自动隐藏到托盘保持在线，不错过审批与定时通知"
+                        : "前台展示轻量横幅，后台或切走窗口时弹出系统通知"}
                     </p>
-                    {isTauri() && (
-                      <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                        关闭窗口会自动隐藏到系统托盘保持通知在线，右键托盘图标可彻底退出。
-                      </p>
-                    )}
                   </div>
 
                   <div className="flex shrink-0 items-center gap-2">
@@ -348,12 +391,12 @@ export function SettingsPage() {
                           type="button"
                           variant="outline"
                           size="sm"
-                          className="h-9 rounded-full bg-card px-3 text-xs shadow-2xs sm:h-8"
+                          className="h-8 rounded-full border-border bg-shell px-3 text-xs"
                           onClick={async () => {
                             const ok = await sendNotification({
                               priority: "high",
                               cue: "attention",
-                              title: "Aster 测试提醒",
+                              title: "Piko 测试提醒",
                               body: "系统提醒弹窗与提示音已就绪，点击可回到对话页。",
                               forceSystem: true,
                             });
@@ -362,19 +405,19 @@ export function SettingsPage() {
                           }}
                         >
                           <Bell className="size-3.5" />
-                          测试通知
+                          测试
                         </Button>
                         <button
                           type="button"
                           role="switch"
                           aria-checked={notifyEnabled}
                           onClick={() => setNotifyEnabled(!notifyEnabled)}
-                          className="inline-flex min-h-10 shrink-0 items-center gap-2 rounded-full bg-card py-1 pl-3 pr-1.5 shadow-2xs transition-colors sm:min-h-9"
+                          className="inline-flex min-h-9 shrink-0 items-center gap-2 rounded-full border border-border bg-shell py-1 pl-3 pr-1.5 transition-colors"
                         >
                           <span
                             className={cn(
                               "text-xs font-medium",
-                              notifyEnabled ? "text-primary" : "text-muted-foreground",
+                              notifyEnabled ? "text-foreground" : "text-text-muted",
                             )}
                           >
                             {notifyEnabled ? "开启" : "关闭"}
@@ -385,7 +428,12 @@ export function SettingsPage() {
                               notifyEnabled ? "justify-end bg-primary" : "justify-start bg-border",
                             )}
                           >
-                            <span className="size-4 rounded-full bg-white shadow-xs" />
+                            <span
+                              className={cn(
+                                "size-4 rounded-full",
+                                notifyEnabled ? "bg-primary-foreground" : "bg-card",
+                              )}
+                            />
                           </span>
                         </button>
                       </>
@@ -393,7 +441,7 @@ export function SettingsPage() {
                       <Button
                         type="button"
                         size="sm"
-                        className="h-9 rounded-full px-3.5 text-xs sm:h-8"
+                        className="h-8 rounded-full bg-primary px-3.5 text-xs text-primary-foreground"
                         onClick={async () => {
                           const perm = await requestNotifyPermission();
                           if (perm === "granted") {
@@ -405,47 +453,47 @@ export function SettingsPage() {
                         }}
                       >
                         <Bell className="size-3.5" />
-                        申请通知权限
+                        授权通知
                       </Button>
                     ) : null}
                   </div>
                 </div>
 
                 {isCapacitor() && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-hairline pt-3.5">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <p className="text-[13.5px] font-medium">后台保活接收通知</p>
-                        <span className="rounded-full bg-card px-2 py-0.5 text-[11px] text-muted-foreground shadow-2xs">
+                        <p className="text-[13px] font-medium text-foreground">Android 后台保活</p>
+                        <span className="rounded-full border border-hairline bg-shell px-2 py-0.5 text-[10.5px] text-text-secondary">
                           {keepAliveStatus?.running ? "运行中" : keepAliveEnabled ? "待启动" : "已关闭"}
                         </span>
                       </div>
-                      <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                        通过 Android 前台保活服务维持实时连接，锁屏/切后台时也能及时弹出任务与提醒通知
+                      <p className="mt-0.5 text-xs leading-relaxed text-text-muted">
+                        锁屏或切后台时保持实时连接，及时送达任务与审批通知
                       </p>
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
                       {keepAliveStatus?.ignoringBatteryOptimizations ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-success/10 px-2.5 py-1 text-[11px] font-medium text-success">
+                        <span className="inline-flex items-center gap-1 rounded-full border border-online/30 bg-online/10 px-2.5 py-1 text-[11px] font-medium text-online">
                           <Check className="size-3" />
-                          已加入电池白名单
+                          电池白名单
                         </span>
                       ) : (
                         <Button
                           type="button"
                           variant="outline"
                           size="sm"
-                          className="h-9 rounded-full bg-card px-3 text-xs shadow-2xs sm:h-8"
+                          className="h-8 rounded-full border-border bg-shell px-3 text-xs"
                           onClick={async () => {
                             const ok = await requestAndroidBatteryExemption();
                             if (!ok) {
-                              toast.info("请在手机系统设置中将 Aster 设为「无限制/允许后台运行」");
+                              toast.info("请在手机系统设置中将 Piko 设为「无限制/允许后台运行」");
                             }
                           }}
                         >
                           <BatteryCharging className="size-3.5" />
-                          防杀后台设置
+                          防杀后台
                         </Button>
                       )}
                       <button
@@ -453,12 +501,12 @@ export function SettingsPage() {
                         role="switch"
                         aria-checked={keepAliveEnabled}
                         onClick={() => setKeepAliveEnabled(!keepAliveEnabled)}
-                        className="inline-flex min-h-10 shrink-0 items-center gap-2 rounded-full bg-card py-1 pl-3 pr-1.5 shadow-2xs transition-colors sm:min-h-9"
+                        className="inline-flex min-h-9 shrink-0 items-center gap-2 rounded-full border border-border bg-shell py-1 pl-3 pr-1.5 transition-colors"
                       >
                         <span
                           className={cn(
                             "text-xs font-medium",
-                            keepAliveEnabled ? "text-primary" : "text-muted-foreground",
+                            keepAliveEnabled ? "text-foreground" : "text-text-muted",
                           )}
                         >
                           {keepAliveEnabled ? "开启" : "关闭"}
@@ -469,7 +517,12 @@ export function SettingsPage() {
                             keepAliveEnabled ? "justify-end bg-primary" : "justify-start bg-border",
                           )}
                         >
-                          <span className="size-4 rounded-full bg-white shadow-xs" />
+                          <span
+                            className={cn(
+                              "size-4 rounded-full",
+                              keepAliveEnabled ? "bg-primary-foreground" : "bg-card",
+                            )}
+                          />
                         </span>
                       </button>
                     </div>
@@ -478,8 +531,9 @@ export function SettingsPage() {
               </div>
             </Section>
 
-            <Section icon={<Link2 className="size-4" />} title="连接器">
-              <p className="text-xs leading-relaxed text-muted-foreground">
+            {/* Card 3: 连接器摘要 */}
+            <Section icon={<Link2 className="size-4" />} title="外部连接器">
+              <p className="text-xs leading-relaxed text-text-secondary">
                 {connectedConnectors.length > 0
                   ? `已连接 ${connectedConnectors.length} 项：${connectedConnectors.map((c) => c.name).join(" · ")}`
                   : "尚未连接外部账号，可在连接器页按需授权。"}
@@ -487,43 +541,37 @@ export function SettingsPage() {
               <Button
                 variant="outline"
                 size="sm"
-                className="mt-4 h-10 w-full rounded-full bg-card text-xs shadow-2xs sm:h-9"
+                className="mt-4 h-9 w-full rounded-full border-border bg-shell text-xs"
                 onClick={() => navigate("/connectors")}
               >
                 <Link2 className="size-3.5" />
-                管理连接器
+                管理连接器 ↗
               </Button>
             </Section>
 
-            <Section icon={<UserRound className="size-4" />} title="账号与客户端">
-              <dl className="space-y-2 text-xs">
-                <div className="flex items-center justify-between gap-3">
-                  <dt className="text-muted-foreground">Owner</dt>
-                  <dd className="truncate font-mono">{ownerId || "owner"}</dd>
+            {/* Card 4: 工作区与客户端摘要 */}
+            <Section icon={<UserRound className="size-4" />} title="工作区与客户端">
+              <dl className="divide-y divide-hairline text-xs">
+                <div className="flex items-center justify-between gap-3 py-2 first:pt-0">
+                  <dt className="text-text-muted">所有者</dt>
+                  <dd className="truncate font-mono text-foreground">{ownerId || "owner"}</dd>
                 </div>
-                <div className="flex items-center justify-between gap-3">
-                  <dt className="text-muted-foreground">运行平台</dt>
-                  <dd className="inline-flex items-center gap-1">
-                    <Smartphone className="size-3 text-muted-foreground" />
+                <div className="flex items-center justify-between gap-3 py-2">
+                  <dt className="text-text-muted">运行平台</dt>
+                  <dd className="inline-flex items-center gap-1.5 text-foreground">
+                    <Smartphone className="size-3 text-text-muted" />
                     {platformLabel()}
                   </dd>
+                </div>
+                <div className="flex items-center justify-between gap-3 py-2 last:pb-0">
+                  <dt className="text-text-muted">认证边界</dt>
+                  <dd className="font-mono text-text-secondary">EasyTier 私有组网</dd>
                 </div>
               </dl>
             </Section>
           </div>
         </div>
       </main>
-
-      <Dialog open={editingServer} onOpenChange={setEditingServer}>
-        <DialogContent className="rounded-3xl">
-          <DialogTitle className="mb-3 text-base font-semibold">修改服务器地址</DialogTitle>
-          <ServerAddressForm
-            initialUrl={baseUrl}
-            submitLabel="保存"
-            onSaved={() => setEditingServer(false)}
-          />
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }

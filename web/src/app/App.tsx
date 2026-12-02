@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Navigate, Outlet, Route, Routes, useNavigate } from "react-router-dom";
+import { Navigate, Outlet, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { setUnauthorizedHandler } from "@/api/client";
 import { ChatPage } from "@/features/chat/ChatPage";
@@ -9,7 +9,6 @@ import { FloatingApprovalCapsule } from "@/features/approvals/FloatingApprovalCa
 import { CredentialRequestDialog } from "@/features/connectors/CredentialRequestDialog";
 import { useConnectorResumeRefresh } from "@/features/connectors/use-connector-resume";
 import { SettingsPage } from "@/features/settings/SettingsPage";
-import { SetupPage } from "@/features/settings/SetupPage";
 import { UsagePage } from "@/features/usage/UsagePage";
 import { initNotificationListeners } from "@/lib/notifications";
 import { startAndroidKeepAlive, stopAndroidKeepAlive } from "@/lib/android-keepalive";
@@ -39,9 +38,7 @@ function useBootstrap(): boolean {
       if (!cancelled) setReady(true);
     };
     const fallback = (error?: unknown) => {
-      if (error !== undefined) console.warn("[Aster] 启动引导失败，进入服务器配置", error);
-      // 存储/网络卡住时不能一直停在启动页：原生壳进入 /setup 重新配置服务器；
-      // Web 同源、没有可配置的地址，直接去登录页（否则会和 SetupPage 互相重定向）。
+      if (error !== undefined) console.warn("[Piko] 启动引导失败，进入设置页节点配对", error);
       useConnectionStore.setState({ ready: true, needsServer: platform() !== "web" });
       useAuthStore.setState({
         status: "anonymous",
@@ -76,17 +73,23 @@ function useBootstrap(): boolean {
   return ready;
 }
 
-function RequireAuth() {
-  const status = useAuthStore((state) => state.status);
+/**
+ * Spec 02 无登录页架构：
+ * - 组网成员资格即唯一边界，不再拦截登录；
+ * - 原生端首次未配对节点时，直接引导进入「设置 → 节点配对」完成配置。
+ */
+function WorkspaceShell() {
   const needsServer = useConnectionStore((state) => state.needsServer);
+  const location = useLocation();
 
-  if (needsServer) return <Navigate to="/setup" replace />;
-  // Spec 02: no login gate anymore — the server authenticates nothing, ownership is the network.
-  void status;
+  if (needsServer && location.pathname !== "/settings") {
+    return <Navigate to="/settings" replace />;
+  }
+
   return <AuthenticatedShell />;
 }
 
-/** 登录后常驻：SSE 与安全注入弹窗在聊天/设置/连接器页之间保持。 */
+/** 常驻外壳：SSE 与安全注入弹窗在对话/连接器/用量/设置页之间保持。 */
 function AuthenticatedShell() {
   const navigate = useNavigate();
   useChatEvents();
@@ -149,7 +152,7 @@ export function App() {
       if (now - lastUnauthorizedAt < 3000) return;
       lastUnauthorizedAt = now;
       useChatStore.getState().reset();
-      toast.error("服务器拒绝了请求（401）。组网成员资格是唯一边界，请确认桌面端已通过配对链接连上，且没有额外的反代鉴权");
+      toast.error("服务器拒绝了请求（401）。请在「设置 → 节点配对」确认已通过配对链接直连组网");
     });
     return () => setUnauthorizedHandler(null);
   }, []);
@@ -158,14 +161,14 @@ export function App() {
 
   return (
     <Routes>
-      <Route path="/setup" element={<SetupPage />} />
-      <Route element={<RequireAuth />}>
+      <Route element={<WorkspaceShell />}>
         <Route path="/" element={<ChatPage />} />
         <Route path="/connectors" element={<ConnectorsPage />} />
         <Route path="/usage" element={<UsagePage />} />
         <Route path="/settings" element={<SettingsPage />} />
       </Route>
-      {/* RequireAuth 内部渲染 AuthenticatedShell + Outlet，两页共用同一个 SSE 连接。 */}
+      <Route path="/setup" element={<Navigate to="/settings" replace />} />
+      <Route path="/login" element={<Navigate to="/" replace />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );

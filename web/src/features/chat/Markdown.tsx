@@ -112,11 +112,11 @@ const components: Components = {
   ),
   hr: () => <hr className="my-4 border-border" />,
   table: ({ children }) => (
-    <div className="my-3 overflow-x-auto rounded-lg border border-border">
+    <div className="my-3 overflow-x-auto rounded-lg border border-hairline bg-stage">
       <table className="w-full border-collapse text-sm">{children}</table>
     </div>
   ),
-  thead: ({ children }) => <thead className="bg-muted/60">{children}</thead>,
+  thead: ({ children }) => <thead className="bg-system-card">{children}</thead>,
   th: ({ children }) => (
     <th className="whitespace-nowrap border-b border-border px-3 py-2 text-left font-medium">
       {children}

@@ -17,25 +17,25 @@ const STATUS_BADGE = {
   connected: {
     label: "已连接",
     variant: "success" as const,
-    tone: "bg-secondary ring-1 ring-success/25",
+    tone: "border border-border bg-card",
     icon: CircleCheck,
   },
   pending: {
     label: "等待授权…",
     variant: "warning" as const,
-    tone: "bg-secondary ring-1 ring-warning/30",
+    tone: "border border-attention-border bg-card",
     icon: Clock3,
   },
   disconnected: {
     label: "未连接",
     variant: "outline" as const,
-    tone: "bg-secondary",
+    tone: "border border-border bg-card",
     icon: Link2,
   },
   error: {
     label: "连接异常",
     variant: "destructive" as const,
-    tone: "bg-secondary ring-1 ring-destructive/30",
+    tone: "border border-destructive/40 bg-card",
     icon: CircleAlert,
   },
 };
@@ -81,7 +81,7 @@ export function ConnectorCard({
   return (
     <div
       className={cn(
-        "group flex w-full cursor-pointer flex-col justify-between gap-3.5 rounded-3xl p-4 text-left transition-all hover:brightness-[0.985] dark:hover:brightness-110",
+        "group flex w-full cursor-pointer flex-col justify-between gap-3.5 rounded-2xl p-4 text-left transition-colors hover:border-foreground/25",
         status.tone,
       )}
       onClick={handleCardClick}

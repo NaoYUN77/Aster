@@ -54,11 +54,11 @@ const SOURCE_FILTER_OPTIONS: readonly { value: "" | UsageSource; label: string }
 ];
 
 const SOURCE_BAR_CLASS: Record<UsageSource, string> = {
-  main: "bg-primary",
-  subagent: "bg-sky-400/85 dark:bg-sky-400/75",
-  dreaming: "bg-slate-400 dark:bg-zinc-400",
-  routine: "bg-slate-400/75 dark:bg-zinc-500",
-  compaction: "bg-slate-300 dark:bg-zinc-600",
+  main: "bg-foreground",
+  subagent: "bg-foreground/65",
+  dreaming: "bg-foreground/45",
+  routine: "bg-neutral-block",
+  compaction: "bg-border",
 };
 
 const BUDGET_PRESETS = [200_000, 500_000, 1_000_000] as const;
