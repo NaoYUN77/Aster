@@ -222,7 +222,9 @@ function runner(extension: Extension): Run {
   return async (name, args) => {
     const tool = (extension.tools ?? []).find((entry) => entry.name === name);
     assert.ok(tool !== undefined, `tool ${name} is not registered`);
-    return tool.execute(args as never, { conversationId: 1, callId: "call-1" } as unknown as ToolExecutionApi, BACKGROUND_CONTEXT);
+    const result = await tool.execute(args as never, { conversationId: 1, callId: "call-1" } as unknown as ToolExecutionApi, BACKGROUND_CONTEXT);
+    assert.equal(result.kind, undefined, `tool ${name} should return a result, not a park`);
+    return result as ToolExecutionResult;
   };
 }
 

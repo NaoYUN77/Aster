@@ -28,15 +28,20 @@ import {
 } from "@earendil-works/pi-mcp";
 import {
   adaptOAuthProvider,
+  createMcpAuthProvider,
   discoverOAuthServerInfo,
   McpOAuthAuthorizationRequiredError,
   McpOAuthProvider,
+  type McpAuthProvider,
+  type McpOAuthClientOptions,
   type McpOAuthProviderOptions,
+  type McpOAuthSettings,
+  type OAuthChallenge,
   type OAuthDiscoveryState,
 } from "@earendil-works/pi-mcp/oauth";
 import { Compile } from "typebox/compile";
 import type { McpAuthConfig, McpFileConfig, McpHttpServerConfig, McpServerConfig } from "./mcp-config.js";
-import { FileOAuthStateStore } from "./mcp-oauth-store.js";
+import { FileOAuthStateStore, type FileOAuthStateStoreOptions } from "./mcp-oauth-store.js";
 import type { GovernedTool, ToolAvailability, ToolGovernance } from "./tools.js";
 import type { ToolPinConfig } from "./tool-pins.js";
 
@@ -81,19 +86,45 @@ export type McpConnectContext = {
   readonly dataDir: string;
   readonly env: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
-  /** The bot refuses redirects; the authorization CLI captures the URL instead. */
+  /** Legacy redirect hook; when omitted, runtime connections use `createMcpAuthProvider`. */
   readonly onOAuthRedirect?: (url: URL) => void | Promise<void>;
+  /** Captures the server's latest WWW-Authenticate challenge for two-phase sign-in / step-up scope. */
+  readonly onOAuthChallenge?: (challenge: OAuthChallenge) => void;
+  /** Optional redirect URI the application uses for sign-in (passed to `createMcpAuthProvider`). */
+  readonly oauthRedirectUrl?: string;
   /** Safe status lines only: server name, counts, and error codes. */
   readonly log?: (line: string) => void;
 };
 
 export type McpConnector = (server: McpServerConfig, context: McpConnectContext) => Promise<McpConnection>;
 
+export type McpServerRuntimeInfo = {
+  readonly name: string;
+  readonly transport: "stdio" | "http";
+  readonly hasOAuth: boolean;
+  readonly available: boolean;
+  readonly toolCount: number;
+  readonly lastErrorCode?: string;
+  readonly lastChallenge?: OAuthChallenge;
+};
+
+export type McpServerReconnectResult = {
+  readonly serverName: string;
+  readonly extension: Extension;
+  readonly summaryExtension: Extension;
+  readonly toolSearchExtension?: Extension;
+  readonly toolCount: number;
+};
+
 export type McpHost = {
   readonly extensions: readonly Extension[];
   readonly pins?: ToolPinConfig;
   /** Replays every discovered server's state before returning. */
   subscribeAvailability(listener: (server: string, state: ToolAvailability) => void): () => void;
+  /** Runtime status of all configured MCP servers (connected, auth-required, or unavailable). */
+  servers?(): readonly McpServerRuntimeInfo[];
+  /** Reconnect one configured server (e.g. after completing OAuth) and return its updated extensions. */
+  reconnectServer?(name: string, options?: { readonly signal?: AbortSignal }): Promise<McpServerReconnectResult>;
   close(): Promise<void>;
 };
 
@@ -127,26 +158,76 @@ export async function openMcpConnection(server: McpServerConfig, context: McpCon
     return wrapConnection(client, server, context.log);
   }
 
-  const provider = server.auth === undefined
-    ? undefined
-    : createOAuthProvider(server, context.dataDir, context.onOAuthRedirect ?? (() => {
-      throw new McpOAuthAuthorizationRequiredError();
-    }));
+  let authProvider: McpAuthProvider | undefined;
+  let transportAuth: ReturnType<typeof adaptOAuthProvider> | McpAuthProvider | undefined;
+  if (server.auth !== undefined) {
+    if (context.onOAuthRedirect !== undefined) {
+      transportAuth = adaptOAuthProvider(createOAuthProvider(server, context.dataDir, context.onOAuthRedirect));
+    } else {
+      const clientOptions = mcpOAuthClientOptions(server, context.dataDir);
+      authProvider = createMcpAuthProvider({
+        serverUrl: clientOptions.serverUrl,
+        store: clientOptions.store,
+        clientName: clientOptions.clientName,
+        settings: () => clientOptions.settings,
+        onChallenge: (challenge) => context.onOAuthChallenge?.(challenge),
+        ...(context.oauthRedirectUrl === undefined ? {} : { redirectUrl: context.oauthRedirectUrl }),
+      });
+      transportAuth = authProvider;
+    }
+  }
   const transport = new StreamableHttpTransport({
     url: server.url,
     headers: { ...server.headers },
     // The transport bounds SSE events but reads a JSON response whole, so bound those here too.
     fetch: boundedFetch,
     maxMessageBytes: MAX_MESSAGE_BYTES,
-    ...(provider === undefined ? {} : { authProvider: adaptOAuthProvider(provider) }),
+    ...(transportAuth === undefined ? {} : { authProvider: transportAuth }),
   });
   try {
     await connectWithTimeout(client, transport, server.connectTimeoutMs, context.signal);
   } catch (error) {
     await client.close().catch(() => {});
+    await authProvider?.settled().catch(() => {});
     throw error;
   }
-  return wrapConnection(client, server, context.log);
+  return wrapConnection(client, server, context.log, authProvider);
+}
+
+/** Durable OAuth state file path for one MCP server. */
+export function mcpOAuthStatePath(dataDir: string, serverName: string): string {
+  return join(dataDir, "mcp-oauth", `${serverName}.json`);
+}
+
+/** pi-mcp 1.7 OAuth settings built from Aster's validated MCP server auth config. */
+export function mcpOAuthSettings(auth: McpAuthConfig): McpOAuthSettings {
+  return {
+    callbackPort: auth.redirectPort,
+    ...(auth.callbackUrl === undefined ? {} : { callbackUrl: auth.callbackUrl }),
+    ...(auth.scope === undefined ? {} : { scope: auth.scope }),
+    ...(auth.clientId === undefined ? {} : { clientId: auth.clientId }),
+    ...(auth.clientSecret === undefined ? {} : { clientSecret: auth.clientSecret }),
+    ...(auth.authorizationServerMetadataUrl === undefined
+      ? {}
+      : { authServerMetadataUrl: new URL(auth.authorizationServerMetadataUrl) }),
+  };
+}
+
+/** Shared OAuth client options for runtime connections, the CLI, and the Web sign-in service. */
+export function mcpOAuthClientOptions(
+  server: McpHttpServerConfig,
+  dataDir: string,
+  storeOptions?: FileOAuthStateStoreOptions,
+): McpOAuthClientOptions {
+  if (server.auth === undefined) {
+    throw new Error(`MCP server ${server.name} has no OAuth configuration`);
+  }
+  return {
+    serverUrl: server.url,
+    store: new FileOAuthStateStore(mcpOAuthStatePath(dataDir, server.name), storeOptions),
+    settings: mcpOAuthSettings(server.auth),
+    clientName: CLIENT_NAME,
+  };
 }
 
 /** Flow options shared by the CLI and the runtime, so an authorization done once applies to both. */
@@ -157,10 +238,8 @@ export function mcpAuthFlowOptions(auth: McpAuthConfig): { authorizationServerMe
 }
 
 /**
- * The runtime's 401 recovery goes through `adaptOAuthProvider`, which runs its own flow without options,
- * so a configured authorization server metadata URL is supplied through the discovery state it reads
- * first. Without this, the CLI would authorize against the configured server while the bot rediscovered
- * from the MCP server and landed somewhere else.
+ * The legacy `createOAuthProvider` path wraps `McpOAuthProvider` with explicit discovery metadata
+ * when configured, kept for compatibility with callers and tests that construct a provider directly.
  */
 class ConfiguredDiscoveryProvider extends McpOAuthProvider {
   readonly #serverUrl: URL;
@@ -173,9 +252,6 @@ class ConfiguredDiscoveryProvider extends McpOAuthProvider {
   }
 
   override async discoveryState(): Promise<OAuthDiscoveryState | undefined> {
-    // Always use the configured document, so changing it takes effect without deleting stored state.
-    // The flow runs only on a 401, and concurrent 401s share one flow. If it cannot be loaded, fall back
-    // to the stored discovery rather than failing the recovery outright.
     return await discoverOAuthServerInfo(this.#serverUrl, { authorizationServerMetadataUrl: this.#metadataUrl })
       .catch(() => super.discoveryState());
   }
@@ -190,13 +266,11 @@ export function createOAuthProvider(
   if (auth === undefined) throw new Error(`MCP server ${server.name} has no OAuth configuration`);
   const options: McpOAuthProviderOptions = {
     serverUrl: server.url,
-    redirectUrl: `http://127.0.0.1:${auth.redirectPort}/callback`,
-    // The configured scope is also the runtime's fallback when a 401 challenge names none, so a
-    // refresh or reauthorization asks for the same grant the CLI obtained.
+    redirectUrl: auth.callbackUrl ?? `http://127.0.0.1:${auth.redirectPort}/callback`,
     clientMetadata: { client_name: CLIENT_NAME, ...(auth.scope === undefined ? {} : { scope: auth.scope }) },
     ...(auth.clientId === undefined ? {} : { clientId: auth.clientId }),
     ...(auth.clientSecret === undefined ? {} : { clientSecret: auth.clientSecret }),
-    store: new FileOAuthStateStore(join(dataDir, "mcp-oauth", `${server.name}.json`)),
+    store: new FileOAuthStateStore(mcpOAuthStatePath(dataDir, server.name)),
     onRedirect,
   };
   return auth.authorizationServerMetadataUrl === undefined
@@ -208,6 +282,7 @@ function wrapConnection(
   client: McpClient,
   server: McpServerConfig,
   log: ((line: string) => void) | undefined,
+  authProvider?: McpAuthProvider,
 ): McpConnection {
   let closed = false;
   return {
@@ -222,7 +297,11 @@ function wrapConnection(
     async close() {
       if (closed) return;
       closed = true;
-      await client.close();
+      try {
+        await client.close();
+      } finally {
+        await authProvider?.settled().catch(() => {});
+      }
     },
     subscribeAvailability(listener) {
       const unsubscribe = client.onClose(() => listener("unavailable"));
@@ -309,21 +388,32 @@ export async function connectMcp(
     readonly signal?: AbortSignal;
     readonly connect?: McpConnector;
     readonly log?: (line: string) => void;
+    readonly oauthRedirectUrl?: string;
   },
 ): Promise<McpHost> {
   const log = options.log ?? ((line: string) => console.error(line));
   const connect = options.connect ?? openMcpConnection;
-  const context: McpConnectContext = {
-    dataDir: options.dataDir,
-    env: options.env ?? process.env,
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-    log,
-  };
+  const env = options.env ?? process.env;
 
   const servers = config?.servers ?? [];
+  const serverConfigs = new Map(servers.map((s) => [s.name, s]));
+  const lastErrorByServer = new Map<string, string>();
+  const lastChallengeByServer = new Map<string, OAuthChallenge>();
+
+  const buildConnectContext = (serverName: string, signal?: AbortSignal): McpConnectContext => ({
+    dataDir: options.dataDir,
+    env,
+    ...(signal === undefined ? {} : { signal }),
+    ...(options.oauthRedirectUrl === undefined ? {} : { oauthRedirectUrl: options.oauthRedirectUrl }),
+    onOAuthChallenge: (challenge) => {
+      lastChallengeByServer.set(serverName, challenge);
+    },
+    log,
+  });
+
   const results = await Promise.all(servers.map(async (server) => {
     try {
-      const connection = await connect(server, context);
+      const connection = await connect(server, buildConnectContext(server.name, options.signal));
       try {
         const tools = await connection.listTools({ signal: options.signal });
         return { server, connection, tools };
@@ -338,7 +428,7 @@ export async function connectMcp(
 
   const used = new Set(options.reserved);
   const extensions: Extension[] = [];
-  const live: { connection: McpConnection; unsubscribe: () => void }[] = [];
+  const liveByServer = new Map<string, { connection: McpConnection; unsubscribe: () => void; toolNames: string[]; toolCount: number }>();
   const availability = new Map<string, ToolAvailability>();
   const listeners = new Set<(server: string, state: ToolAvailability) => void>();
   const update = (server: string, state: ToolAvailability) => {
@@ -346,26 +436,27 @@ export async function connectMcp(
     availability.set(server, state);
     for (const listener of [...listeners]) listener(server, state);
   };
-  const summary: string[] = [];
+  const summaryCounts = new Map<string, number>();
 
-  for (const result of results) {
-    if ("error" in result) {
-      log(`MCP server ${result.server.name} unavailable (${mcpErrorCode(result.error)})`);
-      continue;
-    }
-    const { server, connection } = result;
+  const buildRegistrations = (
+    server: McpServerConfig,
+    connection: McpConnection,
+    rawTools: readonly McpToolInfo[],
+    taken: Set<string>,
+  ): { registrations: ToolRegistration[]; names: string[] } => {
     // Every member of a sanitized-name collision group gets its identity-derived name. Otherwise a
     // newly discovered raw name that sorts first could take the old bare name and inherit its config.
-    const tools = [...result.tools].sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+    const tools = [...rawTools].sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
     const nameCounts = new Map<string, number>();
     for (const info of tools) {
       const base = mcpToolNameBase(server.name, info.name);
       nameCounts.set(base, (nameCounts.get(base) ?? 0) + 1);
     }
     const registrations: ToolRegistration[] = [];
+    const names: string[] = [];
     for (const info of tools) {
       const base = mcpToolNameBase(server.name, info.name);
-      const name = mcpToolName(server.name, info.name, used, nameCounts.get(base)! > 1);
+      const name = mcpToolName(server.name, info.name, taken, nameCounts.get(base)! > 1);
       if (name === undefined) {
         log(`MCP server ${server.name}: tool skipped (name collision)`);
         continue;
@@ -375,14 +466,40 @@ export async function connectMcp(
         log(`MCP server ${server.name}: tool skipped (unsupported schema)`);
         continue;
       }
-      used.add(name);
+      taken.add(name);
+      names.push(name);
       registrations.push(tool);
     }
+    return { registrations, names };
+  };
+
+  const buildSummaryExtension = (): Extension => defineExtension({
+    name: "mcp-servers",
+    sections: [{
+      key: "mcp",
+      render: () => {
+        const parts = [...summaryCounts.entries()].map(([name, count]) => `${name} (${count})`);
+        return `MCP servers connected: ${parts.join(", ")}. Their tools are loaded on demand: call tool_search with a task or tool name before calling one.`;
+      },
+    }],
+  });
+
+  for (const result of results) {
+    if ("error" in result) {
+      const code = mcpErrorCode(result.error);
+      lastErrorByServer.set(result.server.name, code);
+      log(`MCP server ${result.server.name} unavailable (${code})`);
+      continue;
+    }
+    const { server, connection } = result;
+    const { registrations, names } = buildRegistrations(server, connection, result.tools, used);
     if (registrations.length === 0) {
       await connection.close().catch(() => {});
       log(`MCP server ${server.name} provides no usable tools`);
       continue;
     }
+    lastErrorByServer.delete(server.name);
+    lastChallengeByServer.delete(server.name);
     const health = connection.subscribeAvailability((state) => {
       const previous = availability.get(server.name);
       update(server.name, state);
@@ -390,22 +507,23 @@ export async function connectMcp(
         log(`MCP server ${server.name} ${state === "available" ? "reconnected" : "disconnected"}`);
       }
     });
-    live.push({ connection, unsubscribe: () => { health(); } });
+    liveByServer.set(server.name, {
+      connection,
+      unsubscribe: () => { health(); },
+      toolNames: names,
+      toolCount: registrations.length,
+    });
     // Installing an extension with an existing name replaces it, so the server-derived names must never
     // coincide with the summary extension below. SERVER_NAME allows "info", and the prefix differs.
     extensions.push(defineExtension({ name: `mcp-server-${server.name}`, tools: registrations }));
-    summary.push(`${server.name} (${registrations.length})`);
+    summaryCounts.set(server.name, registrations.length);
   }
 
-  if (summary.length > 0) {
-    extensions.push(defineExtension({
-      name: "mcp-servers",
-      sections: [{
-        key: "mcp",
-        render: () => `MCP servers connected: ${summary.join(", ")}. Their tools are loaded on demand: call tool_search with a task or tool name before calling one.`,
-      }],
-    }));
+  let hasToolSearch = false;
+  if (summaryCounts.size > 0) {
+    extensions.push(buildSummaryExtension());
     extensions.push(createToolSearchExtension());
+    hasToolSearch = true;
   }
 
   let closed = false;
@@ -417,15 +535,107 @@ export async function connectMcp(
       for (const [server, state] of availability) listener(server, state);
       return () => { listeners.delete(listener); };
     },
+    servers(): readonly McpServerRuntimeInfo[] {
+      return servers.map((server) => {
+        const record = liveByServer.get(server.name);
+        const state = availability.get(server.name);
+        const lastErrorCode = lastErrorByServer.get(server.name);
+        const lastChallenge = lastChallengeByServer.get(server.name);
+        return {
+          name: server.name,
+          transport: server.transport,
+          hasOAuth: server.transport === "http" && server.auth !== undefined,
+          available: state === "available",
+          toolCount: record?.toolCount ?? 0,
+          ...(lastErrorCode === undefined ? {} : { lastErrorCode }),
+          ...(lastChallenge === undefined ? {} : { lastChallenge }),
+        };
+      });
+    },
+    async reconnectServer(name: string, reconnectOptions?: { readonly signal?: AbortSignal }): Promise<McpServerReconnectResult> {
+      if (closed) throw coded("MCP host is closed", "MCP_CLOSED");
+      const server = serverConfigs.get(name);
+      if (server === undefined) {
+        throw coded(`Unknown MCP server: ${name}`, "MCP_SERVER_NOT_FOUND");
+      }
+      let connection: McpConnection;
+      let rawTools: McpToolInfo[];
+      try {
+        connection = await connect(server, buildConnectContext(server.name, reconnectOptions?.signal));
+        try {
+          rawTools = await connection.listTools({ signal: reconnectOptions?.signal });
+        } catch (error) {
+          await connection.close().catch(() => {});
+          throw error;
+        }
+      } catch (error) {
+        const code = mcpErrorCode(error);
+        lastErrorByServer.set(server.name, code);
+        log(`MCP server ${server.name} reconnect failed (${code})`);
+        throw error;
+      }
+
+      const previous = liveByServer.get(server.name);
+      const nextUsed = new Set(used);
+      if (previous !== undefined) {
+        for (const oldName of previous.toolNames) nextUsed.delete(oldName);
+      }
+      const { registrations, names } = buildRegistrations(server, connection, rawTools, nextUsed);
+      if (registrations.length === 0) {
+        await connection.close().catch(() => {});
+        throw coded(`MCP server ${server.name} provides no usable tools`, "MCP_NO_TOOLS");
+      }
+
+      if (previous !== undefined) {
+        previous.unsubscribe();
+        await previous.connection.close().catch(() => {});
+        for (const oldName of previous.toolNames) used.delete(oldName);
+      }
+      for (const assigned of names) used.add(assigned);
+
+      lastErrorByServer.delete(server.name);
+      lastChallengeByServer.delete(server.name);
+      const health = connection.subscribeAvailability((state) => {
+        const prev = availability.get(server.name);
+        update(server.name, state);
+        if (prev !== state && (prev !== undefined || state === "unavailable")) {
+          log(`MCP server ${server.name} ${state === "available" ? "reconnected" : "disconnected"}`);
+        }
+      });
+      liveByServer.set(server.name, {
+        connection,
+        unsubscribe: () => { health(); },
+        toolNames: names,
+        toolCount: registrations.length,
+      });
+      summaryCounts.set(server.name, registrations.length);
+
+      const extension = defineExtension({ name: `mcp-server-${server.name}`, tools: registrations });
+      const summaryExtension = buildSummaryExtension();
+      let toolSearchExtension: Extension | undefined;
+      if (!hasToolSearch) {
+        toolSearchExtension = createToolSearchExtension();
+        hasToolSearch = true;
+      }
+      log(`MCP server ${server.name} connected (${registrations.length} tools)`);
+      return {
+        serverName: server.name,
+        extension,
+        summaryExtension,
+        ...(toolSearchExtension === undefined ? {} : { toolSearchExtension }),
+        toolCount: registrations.length,
+      };
+    },
     async close() {
       if (closed) return;
       closed = true;
-      for (const record of live) {
+      const records = [...liveByServer.values()];
+      for (const record of records) {
         record.unsubscribe();
         update(record.connection.serverName, "unavailable");
       }
       listeners.clear();
-      await Promise.all(live.map(async (record) => {
+      await Promise.all(records.map(async (record) => {
         await record.connection.close().catch(() => {});
       }));
     },

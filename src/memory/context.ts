@@ -29,7 +29,7 @@
 // record — a `model: []` entry would leave the state invisible to the model.
 
 import { createHash } from "node:crypto";
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { EntryId } from "@earendil-works/pi-durable";
 import { estimateContextTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import type { Message } from "@earendil-works/pi-ai";

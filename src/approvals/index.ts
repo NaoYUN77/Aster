@@ -15,5 +15,16 @@ export {
   type ApprovalRequestView,
   type ApprovalServiceOptions,
   type ApprovalStatus,
+  type DurableApprovalSignalPayload,
+  type DurableSignalDeliverer,
+  type RegisterDurableApprovalInput,
+  type RegisterDurableApprovalResult,
   type RequestApprovalInput,
 } from "./service.js";
+export {
+  ApprovalDecisionSignal,
+  approvalSignalKey,
+  bindDurableApprovals,
+  createDurableApprovalGateExtension,
+  type DurableApprovalGateOptions,
+} from "./durable-gate.js";

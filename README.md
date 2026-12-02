@@ -1,10 +1,10 @@
 # Aster
 
-[![TypeScript](https://img.shields.io/badge/TypeScript-7.0.2-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/) [![Node.js](https://img.shields.io/badge/Node.js-24.19.0-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/) [![SQLite](https://img.shields.io/badge/SQLite-node:sqlite-003B57?logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html) [![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/) ![MCP](https://img.shields.io/badge/MCP-pi--mcp_1.5.0-111111) [![pi-durable](https://img.shields.io/badge/pi--durable-1.5.0-5c4ee5)](https://www.npmjs.com/package/@earendil-works/pi-durable) [![License](https://img.shields.io/badge/License-AGPL--3.0--only-blue)](LICENSE)
+[![TypeScript](https://img.shields.io/badge/TypeScript-7.0.2-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/) [![Node.js](https://img.shields.io/badge/Node.js-24.19.0-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/) [![SQLite](https://img.shields.io/badge/SQLite-node:sqlite-003B57?logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html) [![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/) ![MCP](https://img.shields.io/badge/MCP-pi--mcp_1.7.0-111111) [![pi-durable](https://img.shields.io/badge/pi--durable-1.7.0-5c4ee5)](https://www.npmjs.com/package/@earendil-works/pi-durable) [![License](https://img.shields.io/badge/License-AGPL--3.0--only-blue)](LICENSE)
 
 > **Self-hosted, single-owner personal AI agent that dreams.** Every night, Aster consolidates your conversation history into layered long-term memory — inside an isolated staging copy, applied file-by-file with compare-and-swap, and reversible with a single command.
 
-个人 AI agent，单所有者，**web 端**使用（Fastify REST/SSE，EasyTier 私网直连、无密码）。消息在可恢复的 durable 执行环境里运行 agent 与工具，回复先落盘再经 SSE 送回。基于 [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)（1.5.0）构建，面向一台小规格云服务器长期运行。web/http 是唯一入口；Telegram 与 Slack 适配层已删除（决策见 [ADR 0002](docs/adr/0002-web-is-the-only-entry.md)）。
+个人 AI agent，单所有者，**web 端**使用（Fastify REST/SSE，EasyTier 私网直连、无密码）。消息在可恢复的 durable 执行环境里运行 agent 与工具，回复先落盘再经 SSE 送回。基于 [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)（1.7.0）构建，面向一台小规格云服务器长期运行。web/http 是唯一入口；Telegram 与 Slack 适配层已删除（决策见 [ADR 0002](docs/adr/0002-web-is-the-only-entry.md)）。
 
 ## 亮点
 

@@ -7,11 +7,11 @@
 | 组件 | 版本 | 职责 |
 | --- | --- | --- |
 | Node.js | 24.19.0（`.node-version`；`engines: >=24.19.0 <25`） | 运行时，含内置 `node:sqlite` |
-| @earendil-works/pi-durable | 1.5.0 | agent loop、工具执行、持久化 |
-| @earendil-works/pi-ai | 1.5.0 | 模型适配 |
-| @earendil-works/chord | 1.5.0 | 执行上下文 |
-| @earendil-works/pi-mcp | 1.5.0 | MCP 客户端、传输与 OAuth |
-| @earendil-works/pi-schema | 1.5.0 | 内置工具的参数 schema 与静态参数类型推导 |
+| @earendil-works/pi-durable | 1.7.0 | agent loop、工具执行、持久化 |
+| @earendil-works/pi-ai | 1.7.0 | 模型适配 |
+| @earendil-works/chord | 1.7.0 | 执行上下文 |
+| @earendil-works/pi-mcp | 1.7.0 | MCP 客户端、传输与 OAuth |
+| @earendil-works/pi-schema | 1.7.0 | 内置工具的参数 schema 与静态参数类型推导 |
 | TypeBox | 1.3.27 | 记忆、文档、部署配置与 MCP 远端 schema 的校验 |
 | @langfuse/otel / @langfuse/tracing | 6.1.1 | 可选 Langfuse Cloud Trace 的 span 处理器与观测 API |
 | @opentelemetry/api | 1.9.0 | Trace API |

@@ -231,7 +231,7 @@ test("01-B: working state is anchored per commit and readable at the cut boundar
       hooks: [hook(CompactionTask, {
         beforeCompact: async (compaction) => {
           cuts.push(compaction.firstKept);
-          return { summary: `narrative at ${compaction.firstKept}` };
+          return { kind: "summary", summary: `narrative at ${compaction.firstKept}` };
         },
       })],
     })),
@@ -321,7 +321,7 @@ test("01-C: publication, stale and restart re-scan drive the cycle switch", { ti
       hooks: [hook(CompactionTask, {
         beforeCompact: async (compaction) => {
           cuts.push(compaction.firstKept);
-          return { summary: `background ${compaction.firstKept}` };
+          return { kind: "summary", summary: `background ${compaction.firstKept}` };
         },
       })],
     })),
@@ -388,7 +388,7 @@ test("01-C: a summary write overtaken by a reset settles stale and keeps the cyc
     extensions: (registry) => registry.install(defineExtension({
       name: "probe",
       tools: [gatedTool(gate.promise)],
-      hooks: [hook(CompactionTask, { beforeCompact: async (compaction) => ({ summary: `stale ${compaction.firstKept}` }) })],
+      hooks: [hook(CompactionTask, { beforeCompact: async (compaction) => ({ kind: "summary", summary: `stale ${compaction.firstKept}` }) })],
     })),
   });
   try {
@@ -489,7 +489,7 @@ test("01-E: custom summary usage is attributed, retried, and cancellable", { tim
             bucket[key] = total;
           }, ctx);
         }
-        return { summary: `custom ${compaction.firstKept}` };
+        return { kind: "summary", summary: `custom ${compaction.firstKept}` };
       },
     })],
   }));
@@ -543,7 +543,7 @@ test("01-E: custom summary usage is attributed, retried, and cancellable", { tim
             messages: [{ role: "user", content: "slow", timestamp: 1 }],
           }, { signal: ctx.abortSignal });
           cancelStops.push(message.stopReason);
-          return { decline: true };
+          return { kind: "decline" };
         },
       })],
     }));

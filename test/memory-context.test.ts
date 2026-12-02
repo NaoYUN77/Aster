@@ -460,7 +460,7 @@ test("03-E: the module has no Harness, file or model dependency", async () => {
   // Deliberately exact: a new runtime dependency in the pure module is a contract change.
   assert.deepEqual(specifiers, [
     "./contracts.js",
-    "@earendil-works/chord",
+    "@earendil-works/chord/json",
     "@earendil-works/pi-ai",
     "@earendil-works/pi-ai/utils/estimate",
     "@earendil-works/pi-durable",
@@ -470,7 +470,7 @@ test("03-E: the module has no Harness, file or model dependency", async () => {
   const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   // The SDK type imports are type-only: nothing from the agent runtime is loaded at run time.
   assert.match(code, /import type \{[^}]*\} from "@earendil-works\/pi-durable";/);
-  assert.match(code, /import type \{ JsonValue \} from "@earendil-works\/chord";/);
+  assert.match(code, /import type \{ JsonValue \} from "@earendil-works\/chord\/json";/);
   assert.doesNotMatch(code, /node:fs|node:child_process|node:sqlite|Harness|openNodeSqliteStorage|createModels/);
 
   // Pure in the small: a synchronous value in, a value out, with nothing cached between calls.
