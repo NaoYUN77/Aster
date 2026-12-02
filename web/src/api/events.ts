@@ -107,6 +107,43 @@ const subagentSnapshotSchema = z.object({
   error: z.string().optional(),
 });
 
+export type LiveStreamToolStatus =
+  | "pending"
+  | "running"
+  | "sleeping"
+  | "waiting"
+  | "done";
+
+export type LiveStreamToolSlot = {
+  callId: string;
+  name: string;
+  status: LiveStreamToolStatus;
+};
+
+export type LiveStreamSnapshot = {
+  running: boolean;
+  text: string;
+  thinking: string;
+  model?: string;
+  tools: LiveStreamToolSlot[];
+  compacting: boolean;
+};
+
+const liveStreamToolSlotSchema = z.object({
+  callId: z.string(),
+  name: z.string(),
+  status: z.enum(["pending", "running", "sleeping", "waiting", "done"]),
+});
+
+const liveStreamSchema = z.object({
+  running: z.boolean(),
+  text: z.string(),
+  thinking: z.string(),
+  model: z.string().optional(),
+  tools: z.array(liveStreamToolSlotSchema).default([]),
+  compacting: z.boolean().default(false),
+});
+
 const snapshotSchema = z.object({
   activeRequest: z
     .object({
@@ -120,6 +157,7 @@ const snapshotSchema = z.object({
   pendingApprovals: z.array(approvalRequestSchema).optional(),
   activeSubagents: z.array(subagentSnapshotSchema).optional(),
   latestEventId: z.number().optional(),
+  live: liveStreamSchema.optional(),
 });
 
 const queueChangedSchema = z.object({
@@ -211,6 +249,7 @@ export type ParsedServerEvent =
       pendingApprovals?: ApprovalRequestView[];
       activeSubagents?: SubagentSnapshot[];
       latestEventId?: number;
+      live?: LiveStreamSnapshot;
     }
   | { type: "queue.changed"; items: QueuedRequest[] }
   | { type: "request.queued"; requestId: string; clientMessageId: string }
@@ -230,6 +269,8 @@ export type ParsedServerEvent =
   | { type: "model.changed"; current: ModelRef; version?: number }
   | { type: "host.message"; message: UiMessage; source?: HostMessageSource }
   | { type: "connector.changed" }
+  | { type: "mcp.changed" }
+  | { type: "live.stream"; live: LiveStreamSnapshot }
   | { type: "credential.request"; request: CredentialRequest }
   | { type: "approval.requested"; approval: ApprovalRequestView }
   | { type: "approval.resolved"; approval: ApprovalRequestView }
@@ -271,6 +312,7 @@ export function parseServerEvent(event: string, data: unknown): ParsedServerEven
         ...(parsed.data.latestEventId !== undefined
           ? { latestEventId: parsed.data.latestEventId }
           : {}),
+        ...(parsed.data.live !== undefined ? { live: parsed.data.live } : {}),
       };
     }
     case "queue.changed": {
@@ -347,6 +389,15 @@ export function parseServerEvent(event: string, data: unknown): ParsedServerEven
     case "connector.changed": {
       const parsed = connectorChangedSchema.safeParse(data);
       return parsed.success ? { type: "connector.changed" } : { type: "ignored", event };
+    }
+    case "mcp.changed": {
+      const parsed = connectorChangedSchema.safeParse(data);
+      return parsed.success ? { type: "mcp.changed" } : { type: "ignored", event };
+    }
+    case "live.stream": {
+      const parsed = liveStreamSchema.safeParse(data);
+      if (!parsed.success) return { type: "ignored", event };
+      return { type: "live.stream", live: parsed.data };
     }
     case "host.message": {
       const parsed = hostMessageSchema.safeParse(data);

@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { getQueue } from "@/api/client";
 import { AUTOMATIONS_QUERY_ROOT } from "@/api/automations";
 import { CONNECTORS_QUERY_ROOT } from "@/api/connectors";
+import { MCP_SERVERS_QUERY_ROOT } from "@/api/mcp";
 import { refreshConnectorsFromServer } from "@/features/connectors/connector-refresh";
 import { parseServerEvent } from "@/api/events";
 import { errorText, toApiError } from "@/api/errors";
@@ -162,6 +163,11 @@ export function useChatEvents(): void {
           if (event.activeSubagents !== undefined) {
             useSubagentStore.getState().setAll(event.activeSubagents);
           }
+          if (event.live !== undefined) {
+            chat.setLiveStream(event.live);
+          } else if (!event.activeRequest) {
+            chat.clearLiveStream();
+          }
           if (event.latestEventId !== undefined && cursor === null) {
             // First contact: everything up to the snapshot is already reflected in the
             // snapshot payload itself, so the cursor starts at the snapshot tip.
@@ -218,8 +224,14 @@ export function useChatEvents(): void {
           break;
         }
 
+        case "live.stream": {
+          chat.setLiveStream(event.live);
+          break;
+        }
+
         case "request.done": {
           const state = useChatStore.getState();
+          state.clearLiveStream();
           state.addLiveMessage(event.message);
           state.setUsage(event.message.id, event.usage);
           state.updateByRequestId(event.requestId, { status: "done" });
@@ -240,6 +252,7 @@ export function useChatEvents(): void {
 
         case "request.failed": {
           const state = useChatStore.getState();
+          state.clearLiveStream();
           state.updateByRequestId(event.requestId, { status: "failed" });
           const message = errorText(event.code, event.message);
           state.setFailure(event.requestId, {
@@ -263,6 +276,7 @@ export function useChatEvents(): void {
 
         case "request.aborted": {
           const state = useChatStore.getState();
+          state.clearLiveStream();
           const queued =
             state.queue.find((item) => item.requestId === event.requestId) ??
             state.outgoing.find(
@@ -325,6 +339,13 @@ export function useChatEvents(): void {
           // 连接状态以服务端为准：任一端授权/断开后，本端重新拉取列表；
           // 不对系统浏览器做任何操作。
           void refreshConnectorsFromServer(queryClient, baseUrl);
+          break;
+        }
+
+        case "mcp.changed": {
+          void queryClient.invalidateQueries({
+            queryKey: [MCP_SERVERS_QUERY_ROOT],
+          });
           break;
         }
 
@@ -455,9 +476,12 @@ export function useChatEvents(): void {
         if (openedOnce) {
           void queryClient.invalidateQueries({ queryKey: historyKey });
           void queryClient.invalidateQueries({ queryKey: modelKey });
-          // 重连期间可能错过 connector.changed，重连后对齐一次。
+          // 重连期间可能错过 connector.changed / mcp.changed，重连后对齐一次。
           void queryClient.invalidateQueries({
             queryKey: [CONNECTORS_QUERY_ROOT],
+          });
+          void queryClient.invalidateQueries({
+            queryKey: [MCP_SERVERS_QUERY_ROOT],
           });
         }
         openedOnce = true;

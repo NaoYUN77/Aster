@@ -407,10 +407,26 @@
   }
 }
 
+@keyframes piko-stream-blink {
+  0%,
+  45% {
+    opacity: 0.95;
+  }
+  55%,
+  100% {
+    opacity: 0.15;
+  }
+}
+
+.piko-stream-cursor {
+  animation: piko-stream-blink 1s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .piko-logo-body,
   .piko-logo-eyes,
   .piko-logo-orbit,
+  .piko-stream-cursor,
   .typing-dot {
     animation: none !important;
   }

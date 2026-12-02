@@ -18,6 +18,7 @@ import { PikoLogo } from "@/components/PikoLogo";
 import { SoundToggle } from "@/components/SoundToggle";
 import { Badge } from "@/components/ui/badge";
 import { useConnectors } from "@/features/connectors/use-connectors";
+import { useMcpServers } from "@/features/connectors/use-mcp";
 import { USE_MOCK } from "@/lib/env";
 import { platformLabel } from "@/lib/platform";
 import { cn } from "@/lib/utils";
@@ -60,10 +61,16 @@ export function AppShell({ children }: { children: ReactNode }) {
   const resolvedTheme = useThemeStore((state) => state.resolved);
   const toggleTheme = useThemeStore((state) => state.toggle);
   const connectorsQuery = useConnectors();
+  const mcpQuery = useMcpServers();
 
   const connectedCount =
     connectorsQuery.data?.connectors.filter((c) => c.status === "connected")
       .length ?? 0;
+  const mcpAuthRequiredCount =
+    mcpQuery.data?.items.filter((s) => s.hasOAuth && s.authStatus === "auth_required")
+      .length ?? 0;
+  const mcpReadyCount =
+    mcpQuery.data?.items.filter((s) => s.available).length ?? 0;
 
   const conn = CONNECTION_META[sseState];
   const pulsing = sseState === "connecting" || sseState === "reconnecting";
@@ -115,9 +122,14 @@ export function AppShell({ children }: { children: ReactNode }) {
                     )}
                   />
                   <span>{item.shortLabel}</span>
-                  {item.path === "/connectors" && connectedCount > 0 && (
+                  {item.path === "/connectors" && mcpAuthRequiredCount > 0 ? (
+                    <span
+                      className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-attention animate-pulse"
+                      title={`${mcpAuthRequiredCount} 个 MCP 服务需授权`}
+                    />
+                  ) : item.path === "/connectors" && (connectedCount > 0 || mcpReadyCount > 0) ? (
                     <span className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-online" />
-                  )}
+                  ) : null}
                 </button>
               );
             })}

@@ -149,3 +149,37 @@ describe("parseServerEvent: steer", () => {
     expect(parseServerEvent("steer.done", null).type).toBe("ignored");
   });
 });
+
+describe("parseServerEvent: live.stream and mcp.changed", () => {
+  it("解析 live.stream 与 snapshot.live", () => {
+    const live = {
+      running: true,
+      text: "正在流式输出",
+      thinking: "分析中",
+      model: "deepseek/r1",
+      tools: [{ callId: "c1", name: "mcp_linear_update", status: "sleeping" as const }],
+      compacting: false,
+    };
+
+    expect(parseServerEvent("live.stream", live)).toEqual({
+      type: "live.stream",
+      live,
+    });
+
+    const snap = parseServerEvent("snapshot", {
+      activeRequest: { requestId: "req_1", status: "running" },
+      live,
+    });
+    expect(snap.type).toBe("snapshot");
+    if (snap.type === "snapshot") {
+      expect(snap.live).toEqual(live);
+    }
+  });
+
+  it("解析 mcp.changed 刷新事件", () => {
+    expect(parseServerEvent("mcp.changed", { serverName: "linear-mcp" }).type).toBe(
+      "mcp.changed",
+    );
+    expect(parseServerEvent("mcp.changed", null).type).toBe("ignored");
+  });
+});

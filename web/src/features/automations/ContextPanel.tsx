@@ -1,6 +1,7 @@
 import { useNavigate } from "react-router-dom";
 import type { ContextOccupancySnapshot } from "@/api/usage";
 import { useConnectors } from "@/features/connectors/use-connectors";
+import { useMcpServers } from "@/features/connectors/use-mcp";
 import { CONNECTOR_CATALOG, connectorName } from "@/features/connectors/catalog";
 import { formatCompactTokens, formatPercent } from "@/features/usage/format";
 import { cn } from "@/lib/utils";
@@ -45,6 +46,12 @@ export function ContextPanel({
 }) {
   const navigate = useNavigate();
   const connectorsQuery = useConnectors();
+  const mcpQuery = useMcpServers();
+  const mcpServers = mcpQuery.data?.items ?? [];
+  const mcpReadyCount = mcpServers.filter((s) => s.available).length;
+  const mcpAuthCount = mcpServers.filter(
+    (s) => s.hasOAuth && s.authStatus === "auth_required",
+  ).length;
   const { used, windowSize, ratio, model, rows } = contextRows(occupancy);
   const denom = windowSize != null && windowSize > 0 ? windowSize : Math.max(used, 1);
   const segments = [
@@ -164,6 +171,71 @@ export function ContextPanel({
           ))}
         </ul>
       </section>
+
+      {mcpServers.length > 0 && (
+        <section className="rounded-xl border border-border bg-card p-3.5">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <p className="text-[13px] font-medium text-foreground">
+              MCP 服务{" "}
+              <span className="font-mono text-[12px] text-text-secondary">
+                {mcpReadyCount}/{mcpServers.length}
+              </span>
+            </p>
+            <button
+              type="button"
+              onClick={() => navigate("/connectors/mcp")}
+              className={cn(
+                "text-[12px] font-medium transition-colors",
+                mcpAuthCount > 0
+                  ? "text-attention hover:opacity-85"
+                  : "text-text-secondary hover:text-foreground",
+              )}
+            >
+              {mcpAuthCount > 0 ? `去授权 (${mcpAuthCount}) ↗` : "管理 ↗"}
+            </button>
+          </div>
+          <ul>
+            {mcpServers.map((server, index) => {
+              const needsAuth = server.hasOAuth && server.authStatus === "auth_required";
+              return (
+                <li
+                  key={server.name}
+                  className={cn(
+                    "flex items-center justify-between gap-2 py-2 text-[12.5px]",
+                    index < mcpServers.length - 1 && "border-b border-hairline",
+                  )}
+                >
+                  <span className="min-w-0 truncate font-mono text-foreground" title={server.name}>
+                    {server.name}
+                  </span>
+                  <span
+                    className={cn(
+                      "inline-flex shrink-0 items-center gap-1.5 text-[11.5px]",
+                      needsAuth
+                        ? "text-attention"
+                        : server.available
+                          ? "text-online"
+                          : "text-text-muted",
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "size-1.5 rounded-full",
+                        needsAuth
+                          ? "bg-attention animate-pulse"
+                          : server.available
+                            ? "bg-online"
+                            : "bg-text-muted",
+                      )}
+                    />
+                    {needsAuth ? "需授权" : server.available ? `${server.toolCount} 工具` : "离线"}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
     </div>
   );
 }

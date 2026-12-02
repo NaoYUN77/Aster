@@ -4,9 +4,11 @@ import { PikoLogo } from "@/components/PikoLogo";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import type { LiveStreamSnapshot } from "@/api/events";
 import type { SseState } from "@/api/sse";
 import { MainApprovalInline } from "@/features/approvals/ApprovalActionCard";
 import { formatDayLabel } from "@/lib/time";
+import { LiveStreamCard } from "./LiveStreamCard";
 import { MessageItem, TypingIndicator } from "./MessageItem";
 import type { DisplayMessage } from "./use-display-messages";
 import { chatColumnClass } from "./chat-layout";
@@ -22,6 +24,8 @@ type MessageListProps = {
   onLoadEarlier: () => void;
   activeStatus: "queued" | "running" | null;
   activeModelLabel?: string;
+  liveStream?: LiveStreamSnapshot | null;
+  liveStreamStartedAt?: number | null;
   sseState: SseState;
   onRetryMessage: (message: DisplayMessage) => void;
   inspectorOpen?: boolean;
@@ -137,6 +141,8 @@ export function MessageList({
   onLoadEarlier,
   activeStatus,
   activeModelLabel,
+  liveStream = null,
+  liveStreamStartedAt = null,
   sseState,
   onRetryMessage,
   inspectorOpen = false,
@@ -190,7 +196,14 @@ export function MessageList({
     if (stickToBottom.current) {
       element.scrollTop = element.scrollHeight;
     }
-  }, [messages.length, activeStatus]);
+  }, [
+    messages.length,
+    activeStatus,
+    liveStream?.text.length,
+    liveStream?.thinking.length,
+    liveStream?.tools.length,
+    liveStream?.compacting,
+  ]);
 
   useEffect(() => {
     const element = scrollRef.current;
@@ -222,7 +235,15 @@ export function MessageList({
     );
   }
 
-  if (messages.length === 0) return <EmptyState />;
+  const hasLiveStream =
+    liveStream !== null &&
+    (liveStream.running ||
+      liveStream.compacting ||
+      liveStream.text.trim() !== "" ||
+      liveStream.thinking.trim() !== "" ||
+      liveStream.tools.length > 0);
+
+  if (messages.length === 0 && !hasLiveStream) return <EmptyState />;
 
   let previousDay = "";
 
@@ -278,9 +299,15 @@ export function MessageList({
             );
           })}
 
-          {activeStatus === "running" && (
+          {hasLiveStream && liveStream ? (
+            <LiveStreamCard
+              live={liveStream}
+              startedAt={liveStreamStartedAt}
+              activeModelLabel={activeModelLabel}
+            />
+          ) : activeStatus === "running" ? (
             <TypingIndicator modelLabel={activeModelLabel} />
-          )}
+          ) : null}
           <MainApprovalInline />
           <div className="h-1" />
         </div>
