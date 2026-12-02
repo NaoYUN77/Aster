@@ -1,0 +1,162 @@
+import { SUPPORTED_APIS } from "../provider-config.js";
+import { checkedBaseUrl, checkedCatalogPath, ModelConfigError } from "./store.js";
+import type { ProviderTestResult, SupportedApi } from "./types.js";
+
+const TEST_TIMEOUT_MS = 10_000;
+const DEFAULT_TEST_PATH = "/models";
+const ANTHROPIC_VERSION = "2023-06-01";
+const GOOGLE_NAME_PREFIX = "models/";
+
+export type ProviderTestEndpointInput = {
+  readonly baseUrl: string;
+  readonly catalogPath?: string;
+  readonly defaultApi: SupportedApi;
+  readonly apiKey?: string;
+  readonly testModelId?: string;
+};
+
+export type ProviderTestEndpointOptions = {
+  readonly fetch?: typeof fetch;
+  readonly signal?: AbortSignal;
+};
+
+/**
+ * The credential header the wire protocol actually reads. `anthropic-version` is protocol
+ * metadata, not a credential, so it is sent even when the provider needs no key.
+ */
+function probeHeaders(input: ProviderTestEndpointInput): Record<string, string> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  switch (input.defaultApi) {
+    case "anthropic-messages":
+      headers["anthropic-version"] = ANTHROPIC_VERSION;
+      if (input.apiKey !== undefined) headers["x-api-key"] = input.apiKey;
+      return headers;
+    case "google-generative-ai":
+      if (input.apiKey !== undefined) headers["x-goog-api-key"] = input.apiKey;
+      return headers;
+    default:
+      if (input.apiKey !== undefined) headers.authorization = `Bearer ${input.apiKey}`;
+      return headers;
+  }
+}
+
+/**
+ * The listing shape each protocol answers with. OpenAI-compatible and Anthropic endpoints
+ * return `{data:[...]}`; the Gemini listing is `{models:[...]}`.
+ */
+function listEntries(body: unknown, api: SupportedApi): unknown[] | undefined {
+  const list = api === "google-generative-ai"
+    ? (body as { models?: unknown }).models
+    : (body as { data?: unknown }).data;
+  return Array.isArray(list) ? list : undefined;
+}
+
+/** Model identity inside the listing: `id` for {data:[...]}, `name` ("models/<id>") for Gemini. */
+function entryListsModel(entry: unknown, api: SupportedApi, testModelId: string): boolean {
+  if (typeof entry !== "object" || entry === null) return false;
+  if (api === "google-generative-ai") {
+    const name = (entry as { name?: unknown }).name;
+    return typeof name === "string"
+      && (name === testModelId || name === `${GOOGLE_NAME_PREFIX}${testModelId}`);
+  }
+  return (entry as { id?: unknown }).id === testModelId;
+}
+
+/**
+ * Dry-run connectivity probe against a provider's model-listing endpoint — the same route the
+ * catalog refresh and the API traffic use, so a reachable listing is a meaningful health signal.
+ * Nothing is persisted and the request carries only the protocol's own credential header.
+ *
+ * `catalogPath` is validated before the join and the resolved URL is pinned to `baseUrl`'s
+ * origin: a crafted path must never redirect the probe to a different host.
+ *
+ * Every failure message is deliberately generic: no URL, header or credential may reach a log or
+ * a chat surface through this path.
+ */
+export async function testProviderEndpoint(
+  input: ProviderTestEndpointInput,
+  options: ProviderTestEndpointOptions = {},
+): Promise<ProviderTestResult> {
+  if (!(SUPPORTED_APIS as readonly string[]).includes(input.defaultApi)) {
+    throw new ModelConfigError(
+      "INVALID_PROVIDER_CONFIG",
+      `defaultApi must be one of: ${SUPPORTED_APIS.join(", ")}`,
+    );
+  }
+  const baseUrl = checkedBaseUrl(input.baseUrl, "baseUrl");
+  const path = input.catalogPath === undefined
+    ? DEFAULT_TEST_PATH
+    : checkedCatalogPath(input.catalogPath, "catalogPath");
+  // Defense in depth: checkedCatalogPath already rejects every character that could move the
+  // URL off baseUrl's origin; assert it anyway so a future relaxation cannot reopen SSRF.
+  const target = new URL(`${baseUrl}${path}`);
+  if (target.origin !== new URL(baseUrl).origin) {
+    throw new ModelConfigError("INVALID_BASE_URL", "catalogPath must resolve on the provider's own origin");
+  }
+
+  const deadline = AbortSignal.timeout(TEST_TIMEOUT_MS);
+  const signal = options.signal === undefined ? deadline : AbortSignal.any([options.signal, deadline]);
+  const started = Date.now();
+  let response: Response;
+  try {
+    response = await (options.fetch ?? fetch)(target, {
+      method: "GET",
+      // Inspect redirects instead of following them: the credential header must not leak to
+      // another origin, and a moved endpoint is a configuration problem to fix by hand.
+      redirect: "manual",
+      headers: probeHeaders(input),
+      signal,
+    });
+  } catch (error) {
+    const latencyMs = Date.now() - started;
+    if (options.signal?.aborted) {
+      return { ok: false, latencyMs, errorCode: "CANCELLED", message: "connectivity test was cancelled" };
+    }
+    if (deadline.aborted || (error instanceof Error && error.name === "TimeoutError")
+      || (error instanceof Error && error.name === "AbortError")) {
+      return { ok: false, latencyMs, errorCode: "TIMEOUT", message: "endpoint did not answer within 10 seconds" };
+    }
+    return { ok: false, latencyMs, errorCode: "NETWORK", message: "endpoint could not be reached" };
+  }
+
+  const latencyMs = Date.now() - started;
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    return { ok: false, latencyMs, errorCode: "REDIRECT", message: "endpoint answered with a redirect" };
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    return {
+      ok: false,
+      latencyMs,
+      errorCode: `HTTP_${response.status}`,
+      message: `endpoint answered with status ${response.status}`,
+    };
+  }
+
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    return { ok: false, latencyMs, errorCode: "PROTOCOL", message: "endpoint did not return a model list" };
+  }
+  const entries = listEntries(body, input.defaultApi);
+  if (entries === undefined) {
+    return { ok: false, latencyMs, errorCode: "PROTOCOL", message: "endpoint did not return a model list" };
+  }
+
+  const testModelId = input.testModelId;
+  if (testModelId !== undefined) {
+    const listed = entries.some((entry) => entryListsModel(entry, input.defaultApi, testModelId));
+    if (!listed) {
+      return {
+        ok: false,
+        latencyMs,
+        discoveredModels: entries.length,
+        errorCode: "MODEL_NOT_FOUND",
+        message: `model ${testModelId} not listed by endpoint`,
+      };
+    }
+  }
+  return { ok: true, latencyMs, discoveredModels: entries.length };
+}

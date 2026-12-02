@@ -431,6 +431,12 @@ export type ModelFailoverOptions = {
    * report the model that answered. Never called for an aborted or failed request.
    */
   readonly onModelUsed?: (event: ModelUsedEvent) => void;
+  /**
+   * Dynamically configured provider ids whose whole chat catalog joins the manual-selection
+   * scope. Their presence also activates the wrapper on its own: a single configured model is
+   * enough when the owner can still switch onto a dynamic provider's model.
+   */
+  readonly extraSelectableProviders?: ReadonlySet<string>;
 };
 
 type AttemptFailure = {
@@ -463,7 +469,9 @@ export function createModelFailover(
 ): Models {
   const log = options.log ?? ((line: string) => console.error(line));
   const state = options.state;
-  if (chain.length < 2) return models;
+  // The wrapper manages the chain; a selectable dynamic catalog activates it on its own so a
+  // manual head switch still has somewhere to live with a one-model chain.
+  if (chain.length < 2 && (options.extraSelectableProviders?.size ?? 0) === 0) return models;
 
   // Without a store the selection lives only in this wrapper; with one it is read on every call, so
   // a manual switch or switch back through another store instance takes effect at once.
@@ -482,7 +490,7 @@ export function createModelFailover(
       const selected = initial.kind === "manual"
         ? models.getModel(initial.provider, initial.modelId)
         : undefined;
-      if (selected !== undefined && isSelectableModel(selected)) {
+      if (selected !== undefined && isSelectableModel(selected, options.extraSelectableProviders)) {
         log(
           `Model failover: manual selection ${modelLabel(selected)} is active; `
           + "the default chain answers if it cannot take a request",
@@ -551,7 +559,7 @@ export function createModelFailover(
       return { models: chain };
     }
     // A manual selection is re-checked against the live scope, not only when the command set it.
-    if (!isSelectableModel(resolved)) {
+    if (!isSelectableModel(resolved, options.extraSelectableProviders)) {
       log(`Model failover: the stored manual selection ${modelLabel(resolved)} is outside the switch scope; starting from the primary`);
       persistSelection(undefined);
       return { models: chain };

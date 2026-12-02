@@ -32,6 +32,7 @@ type AgentRuntimeOptions = Pick<
   | "toolReviewLog"
   | "onModelUsed"
   | "onModelSelectionChanged"
+  | "modelConfig"
   | "approvals"
   | "hub"
   | "enableSubagents"

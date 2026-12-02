@@ -1046,6 +1046,13 @@ components:
             modelId:
               type: string
               minLength: 1
+            provider:
+              type: string
+              minLength: 1
+              description: |
+                Provider id of the target model. Required for models from
+                dynamic providers; when omitted the server resolves the id
+                against the primary provider.
         - type: object
           additionalProperties: false
           required: [action]

@@ -195,7 +195,12 @@ export type SubagentManagerOptions = {
   readonly dataDir: string;
   readonly workspace: string;
   readonly models: Models;
-  readonly defaultModel: { readonly provider: string; readonly modelId: string };
+  /**
+   * Fallback model for runs without an explicit override. A getter is resolved per run, so a
+   * routing change moves later spawns onto the new sub-agent role model without a restart.
+   */
+  readonly defaultModel: { readonly provider: string; readonly modelId: string }
+    | (() => { readonly provider: string; readonly modelId: string });
   /**
    * Business extensions available to sub-agents (array or late-bound getter).
    * Defaults to [CodingTools, personalTools].
@@ -367,7 +372,8 @@ export class SubagentManager {
   private readonly subagentsDir: string;
   private readonly workspace: string;
   private readonly models: Models;
-  private readonly defaultModel: { readonly provider: string; readonly modelId: string };
+  private readonly defaultModel: { readonly provider: string; readonly modelId: string }
+    | (() => { readonly provider: string; readonly modelId: string });
   private readonly extensionsProvider: readonly Extension[] | (() => readonly Extension[]);
   private readonly approvals: ApprovalService | undefined;
   /** approvals plus every extra wait source, in the order they pause the timeouts. */
@@ -1045,7 +1051,7 @@ export class SubagentManager {
     readonly model?: { readonly provider: string; readonly modelId: string };
   }): Promise<SubagentResult> {
     const { id, task, systemPrompt, extensions, residentToolNames, runCwd, holdsWriteLock, timeoutMs, unattended, controller, kind, model } = params;
-    const effectiveModel = model ?? this.defaultModel;
+    const effectiveModel = model ?? (typeof this.defaultModel === "function" ? this.defaultModel() : this.defaultModel);
     const startedAt = Date.now();
     const dbPath = join(this.subagentsDir, `${id}.sqlite`);
     let storage: Storage | undefined;

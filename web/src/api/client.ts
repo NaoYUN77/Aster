@@ -211,10 +211,21 @@ export async function listModels(): Promise<ModelsResponse> {
   );
 }
 
-export async function selectModel(modelId: string): Promise<ModelSelectResponse> {
+/**
+ * 手动切换模型。`provider` 定位动态厂商模型：后端按 `provider ?? primaryProvider`
+ * 解析，省略时只在主厂商目录里按 id 查找（找不到 → 404 MODEL_NOT_FOUND）。
+ */
+export async function selectModel(
+  modelId: string,
+  provider?: string,
+): Promise<ModelSelectResponse> {
   return unwrap<ModelSelectResponse>(
     api().POST("/api/v1/models/select", {
-      body: { action: "select", modelId },
+      body: {
+        action: "select",
+        modelId,
+        ...(provider !== undefined ? { provider } : {}),
+      },
       signal: timeout(15_000),
     }) as Promise<FetchResult<ModelSelectResponse>>,
   );

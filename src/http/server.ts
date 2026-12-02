@@ -23,6 +23,14 @@ import type { BrowserSessionManager, ScreencastFrame } from "../browser/session-
 import type { BrowserCursorTelemetry, BrowserHandoffResolveInput, BrowserHandoffView, BrowserInputEvent, BrowserStatusSnapshot } from "../browser/types.js";
 import { acceptWebSocketUpgrade, rejectUpgrade, type WsConnection } from "../browser/ws-stream.js";
 import type { SecretInjectionVault } from "../secrets/injection-vault.js";
+import { ModelConfigError } from "../model-config/index.js";
+import type {
+  ModelConfigApi,
+  ModelRoutingConfig,
+  ProviderCreateInput,
+  ProviderTestInput,
+  ProviderUpdateInput,
+} from "../model-config/types.js";
 
 import type { EventHub } from "./events.js";
 
@@ -76,6 +84,8 @@ export type WebServerOptions = {
   readonly worker: RequestWorker;
   readonly agent: WebAgent;
   readonly modelService: ModelSelectionService;
+  /** Multi-vendor provider registry; when absent the provider routes answer 404. */
+  readonly modelConfig?: ModelConfigApi;
   readonly modelVersion: () => number;
   readonly connectors?: ConnectorService;
   readonly mcpOAuth?: McpOAuthService;
@@ -233,7 +243,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       if (origin === undefined || origin === "") return callback(null, true);
       callback(null, config.allowedOrigins.includes(origin));
     },
-    methods: ["GET", "POST", "DELETE", "OPTIONS"],
+    methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
     allowedHeaders: ["Authorization", "Content-Type", "Cache-Control", "Last-Event-ID", "X-Aster-Client"],
     maxAge: 600,
   });
@@ -408,7 +418,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   app.get("/api/v1/models", async () => modelService.catalog());
 
   app.post("/api/v1/models/select", async (request, reply) => {
-    const body = request.body as { action?: unknown; modelId?: unknown } | undefined;
+    const body = request.body as { action?: unknown; modelId?: unknown; provider?: unknown } | undefined;
     const action = body?.action;
     if (action !== "select" && action !== "primary") {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
@@ -418,7 +428,9 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
         if (typeof body?.modelId !== "string" || body.modelId === "") {
           return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
         }
-        modelService.select(body.modelId);
+        // Dynamic-provider selections carry their provider id; the legacy scope omits it.
+        const provider = typeof body?.provider === "string" && body.provider !== "" ? body.provider : undefined;
+        modelService.select(body.modelId, provider);
       } else {
         modelService.primary();
       }
@@ -437,6 +449,128 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     }
     const running = store.active() !== undefined;
     return { ...modelService.catalog(), effective: running ? "next_request" : "immediate" };
+  });
+
+  // ------------------------------------------------------ provider config
+  // The multi-vendor registry owns these routes; its typed errors carry their HTTP status and
+  // everything else is one generic 500 — provider internals and credentials never leave the log.
+  const modelConfig = options.modelConfig;
+  const modelConfigUnavailable = (reply: FastifyReply) =>
+    reply.code(404).send(errorBody("MODEL_CONFIG_UNAVAILABLE", "model configuration is not available"));
+  const modelConfigReply = (error: unknown, reply: FastifyReply) => {
+    if (error instanceof ModelConfigError) {
+      return reply.code(error.statusCode).send(errorBody(error.code, error.message));
+    }
+    log(`Model config request failed: ${error instanceof Error ? error.message : String(error)}`);
+    return reply.code(500).send(errorBody("MODEL_CONFIG_FAILED", "模型配置操作失败"));
+  };
+  const isBodyObject = (body: unknown): body is Record<string, unknown> =>
+    typeof body === "object" && body !== null && !Array.isArray(body);
+
+  app.get("/api/v1/provider-presets", async (_request, reply) => {
+    if (modelConfig === undefined) return modelConfigUnavailable(reply);
+    return { presets: modelConfig.presets() };
+  });
+
+  app.get("/api/v1/providers", async (_request, reply) => {
+    if (modelConfig === undefined) return modelConfigUnavailable(reply);
+    // ProviderRecordView already masks credentials; views leave the service, never raw records.
+    return { items: modelConfig.listProviders() };
+  });
+
+  app.post("/api/v1/providers", async (request, reply) => {
+    if (modelConfig === undefined) return modelConfigUnavailable(reply);
+    if (!isBodyObject(request.body)) {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
+    }
+    try {
+      const provider = await modelConfig.createProvider(request.body as ProviderCreateInput);
+      return reply.code(201).send({ provider });
+    } catch (error) {
+      return modelConfigReply(error, reply);
+    }
+  });
+
+  app.patch("/api/v1/providers/:id", async (request, reply) => {
+    if (modelConfig === undefined) return modelConfigUnavailable(reply);
+    if (!isBodyObject(request.body)) {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
+    }
+    const { id } = request.params as { id: string };
+    try {
+      const provider = await modelConfig.updateProvider(id, request.body as ProviderUpdateInput);
+      return { provider };
+    } catch (error) {
+      return modelConfigReply(error, reply);
+    }
+  });
+
+  app.delete("/api/v1/providers/:id", async (request, reply) => {
+    if (modelConfig === undefined) return modelConfigUnavailable(reply);
+    const { id } = request.params as { id: string };
+    try {
+      await modelConfig.deleteProvider(id);
+      return reply.code(204).send();
+    } catch (error) {
+      return modelConfigReply(error, reply);
+    }
+  });
+
+  // Dry-run connectivity probe of a draft: nothing is persisted, diagnostics stay 200.
+  app.post("/api/v1/providers/test", async (request, reply) => {
+    if (modelConfig === undefined) return modelConfigUnavailable(reply);
+    if (!isBodyObject(request.body)) {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
+    }
+    try {
+      return await modelConfig.testProvider(request.body as ProviderTestInput);
+    } catch (error) {
+      return modelConfigReply(error, reply);
+    }
+  });
+
+  // Connectivity probe of a saved provider, using its stored credential server-side only.
+  app.post("/api/v1/providers/:id/test", async (request, reply) => {
+    if (modelConfig === undefined) return modelConfigUnavailable(reply);
+    const { id } = request.params as { id: string };
+    const body = request.body as { modelId?: unknown } | undefined;
+    const modelId = typeof body?.modelId === "string" && body.modelId !== "" ? body.modelId : undefined;
+    try {
+      return await modelConfig.testSavedProvider(id, modelId);
+    } catch (error) {
+      return modelConfigReply(error, reply);
+    }
+  });
+
+  app.post("/api/v1/providers/:id/models/refresh", async (request, reply) => {
+    if (modelConfig === undefined) return modelConfigUnavailable(reply);
+    const { id } = request.params as { id: string };
+    try {
+      return await modelConfig.refreshProviderModels(id);
+    } catch (error) {
+      return modelConfigReply(error, reply);
+    }
+  });
+
+  app.get("/api/v1/model-routing", async (_request, reply) => {
+    if (modelConfig === undefined) return modelConfigUnavailable(reply);
+    return modelConfig.routing();
+  });
+
+  app.put("/api/v1/model-routing", async (request, reply) => {
+    if (modelConfig === undefined) return modelConfigUnavailable(reply);
+    if (!isBodyObject(request.body)) {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
+    }
+    try {
+      const update = await modelConfig.setRouting(request.body as ModelRoutingConfig);
+      // Same running-state rule as /models/select: a request in flight keeps its model; the
+      // new routing takes effect on the next request.
+      const running = store.active() !== undefined;
+      return { ...update, effective: running ? "next_request" : "immediate" };
+    } catch (error) {
+      return modelConfigReply(error, reply);
+    }
   });
 
   // ------------------------------------------------------------- connectors

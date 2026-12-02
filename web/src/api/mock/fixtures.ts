@@ -75,9 +75,14 @@ export const MOCK_SELECTABLE: SelectableModel[] = [
 /** mock 中用于演示“手动模型不可用 → 降级”的模型。 */
 export const MOCK_UNSTABLE_MODEL_ID = "mock/opencode-glm";
 
-export function buildModelsResponse(selection: { id: string; kind: "manual" | "auto" } | null): ModelsResponse {
+export function buildModelsResponse(
+  selection: { id: string; provider: string; kind: "manual" | "auto" } | null,
+): ModelsResponse {
+  // 选中项按 (provider, id) 精确匹配；MOCK_SELECTABLE 的 provider 均为 "mock"。
   const selected = selection
-    ? MOCK_SELECTABLE.find((model) => model.id === selection.id)
+    ? MOCK_SELECTABLE.find(
+        (model) => model.provider === selection.provider && model.id === selection.id,
+      )
     : undefined;
 
   const current = selected

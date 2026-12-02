@@ -13,7 +13,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { toApiError, errorText } from "@/api/errors";
-import type { ModelKind, ModelsResponse, SelectableModel } from "@/api/types";
+import type { ProviderAwareSelectable } from "@/api/providers";
+import type { ModelKind, ModelsResponse } from "@/api/types";
 import { useMediaQuery } from "@/lib/use-media-query";
 import { cn, formatContextWindow } from "@/lib/utils";
 import { useChatStore } from "@/store/chat";
@@ -29,46 +30,68 @@ const FAMILY_LABEL: Record<string, string> = {
   deepseek: "DeepSeek",
   glm: "GLM",
   "gemini-flash": "Gemini Flash",
+  other: "其他",
 };
 
 type Group = {
-  supplier: string;
+  key: string;
   label: string;
-  families: Array<{ family: string; label: string; items: SelectableModel[] }>;
+  families: Array<{ family: string; label: string; items: ProviderAwareSelectable[] }>;
 };
 
+/**
+ * 两层分组：先按厂商，再按 family。
+ * - 携带 `providerLabel` 的条目（env/dynamic 厂商模型）归入该厂商分组；
+ * - 旧目录条目没有 providerLabel，退回 `supplier`（opencode/commandcode）分组，
+ *   分组顺序沿用 scope.suppliers，行为与之前完全一致。
+ */
 function groupSelectable(models: ModelsResponse): Group[] {
-  const suppliers =
-    models.scope.suppliers.length > 0
-      ? models.scope.suppliers
-      : [...new Set(models.selectable.map((model) => model.supplier))];
+  // schema.d.ts 尚未重新生成：supplier/family 放宽为 string，providerLabel/origin 可选。
+  const selectable = models.selectable as ProviderAwareSelectable[];
 
-  const groups: Group[] = [];
-  for (const supplier of suppliers) {
-    const supplierItems = models.selectable.filter((model) => model.supplier === supplier);
-    if (supplierItems.length === 0) continue;
+  const keyOf = (model: ProviderAwareSelectable) =>
+    model.providerLabel !== undefined && model.providerLabel !== ""
+      ? `provider:${model.providerLabel}`
+      : `supplier:${model.supplier}`;
+  const labelOf = (model: ProviderAwareSelectable) =>
+    model.providerLabel !== undefined && model.providerLabel !== ""
+      ? model.providerLabel
+      : (SUPPLIER_LABEL[model.supplier] ?? model.supplier);
 
-    const families =
-      models.scope.families.length > 0
-        ? models.scope.families
-        : [...new Set(supplierItems.map((model) => model.family))];
+  const byKey = new Map<string, Group>();
+  for (const model of selectable) {
+    const key = keyOf(model);
+    if (!byKey.has(key)) {
+      byKey.set(key, { key, label: labelOf(model), families: [] });
+    }
+  }
 
-    const familyGroups: Group["families"] = [];
-    for (const family of families) {
-      const items = supplierItems.filter((model) => model.family === family);
-      if (items.length === 0) continue;
-      familyGroups.push({
+  // scope.suppliers 的顺序优先；provider 分组按首次出现顺序排在后面。
+  const preferred = models.scope.suppliers.map((supplier) => `supplier:${supplier}`);
+  const groups = [...byKey.values()].sort((a, b) => {
+    const ai = preferred.indexOf(a.key);
+    const bi = preferred.indexOf(b.key);
+    if (ai === -1 && bi === -1) return 0;
+    if (ai === -1) return 1;
+    if (bi === -1) return -1;
+    return ai - bi;
+  });
+
+  for (const group of groups) {
+    const items = selectable.filter((model) => keyOf(model) === group.key);
+    // scope.families 只是建议顺序；厂商自有 family（如 "other"）按出现顺序补上。
+    const familyOrder = [
+      ...new Set([...models.scope.families, ...items.map((model) => model.family)]),
+    ];
+    for (const family of familyOrder) {
+      const familyItems = items.filter((model) => model.family === family);
+      if (familyItems.length === 0) continue;
+      group.families.push({
         family,
         label: FAMILY_LABEL[family] ?? family,
-        items,
+        items: familyItems,
       });
     }
-
-    groups.push({
-      supplier,
-      label: SUPPLIER_LABEL[supplier] ?? supplier,
-      families: familyGroups,
-    });
   }
   return groups;
 }
@@ -88,23 +111,25 @@ type PickerBodyProps = {
   loading: boolean;
   queryError: boolean;
   onReload: () => void;
-  onSelect: (modelId: string) => void;
+  onSelect: (modelId: string, provider: string) => void;
   onPrimary: () => void;
-  pendingModelId: string | null;
+  /** 形如 `provider/modelId`；provider 缺失的旧调用以通配符形式按 modelId 匹配。 */
+  pendingKey: string | null;
   pendingPrimary: boolean;
   mutationError: string | null;
   activeReply: boolean;
   onClose: () => void;
 };
 
-function PickerBody({
+// 导出供静态渲染契约测试使用（vitest 跑在 node 环境，见 ModelPicker.test.tsx）。
+export function PickerBody({
   data,
   loading,
   queryError,
   onReload,
   onSelect,
   onPrimary,
-  pendingModelId,
+  pendingKey,
   pendingPrimary,
   mutationError,
   activeReply,
@@ -190,7 +215,9 @@ function PickerBody({
               </h3>
               <ol className="space-y-1">
                 {data.chain.map((model, index) => {
-                  const isCurrent = model.id === current.id;
+                  // 跨厂商同 id 的模型不能同时高亮：provider + id 都匹配才算当前项。
+                  const isCurrent =
+                    model.provider === current.provider && model.id === current.id;
                   return (
                     <li
                       key={`${model.provider}/${model.id}/${index}`}
@@ -229,7 +256,7 @@ function PickerBody({
 
               <div className="space-y-3">
                 {groups.map((group) => (
-                  <div key={group.supplier}>
+                  <div key={group.key}>
                     <p className="mb-1 px-1 text-[11px] font-medium text-foreground/80">
                       {group.label}
                     </p>
@@ -241,14 +268,18 @@ function PickerBody({
                           </p>
                           <div className="space-y-1">
                             {family.items.map((model) => {
-                              const isCurrentItem = model.id === current.id;
-                              const isPending = pendingModelId === model.id;
+                              const isCurrentItem =
+                                model.provider === current.provider &&
+                                model.id === current.id;
+                              const modelKey = `${model.provider}/${model.id}`;
+                              const isPending =
+                                pendingKey === modelKey || pendingKey === `*/${model.id}`;
                               return (
                                 <button
-                                  key={`${model.provider}/${model.id}`}
+                                  key={modelKey}
                                   type="button"
-                                  disabled={pendingPrimary || pendingModelId !== null}
-                                  onClick={() => onSelect(model.id)}
+                                  disabled={pendingPrimary || pendingKey !== null}
+                                  onClick={() => onSelect(model.id, model.provider)}
                                   className={cn(
                                     "flex w-full items-center gap-2 rounded-md border px-2.5 py-2 text-left transition-colors",
                                     isCurrentItem
@@ -307,7 +338,7 @@ function PickerBody({
           variant="outline"
           size="sm"
           className="w-full"
-          disabled={!canSelect || current.kind === "primary" || pendingPrimary || pendingModelId !== null}
+          disabled={!canSelect || current.kind === "primary" || pendingPrimary || pendingKey !== null}
           onClick={onPrimary}
         >
           {pendingPrimary ? <Spinner className="size-3.5" /> : <RotateCcw className="size-3.5" />}
@@ -335,9 +366,12 @@ export function ModelPicker({
   const current = models.data?.current;
   const label = current ? current.name || current.label : models.isLoading ? "加载模型…" : "模型";
 
-  const pendingModelId =
-    mutation.isPending && mutation.variables?.action === "select"
-      ? mutation.variables.modelId
+  // 与后端 select(modelId, provider) 对齐：pending 也按 provider+id 定位，
+  // 不带 provider 的旧调用退化为按 id 通配所有厂商。
+  const variables = mutation.variables;
+  const pendingKey =
+    mutation.isPending && variables !== undefined && variables.action === "select"
+      ? `${variables.provider ?? "*"}/${variables.modelId}`
       : null;
   const pendingPrimary =
     mutation.isPending && mutation.variables?.action === "primary";
@@ -354,9 +388,9 @@ export function ModelPicker({
     }
   };
 
-  const select = (modelId: string) => {
+  const select = (modelId: string, provider: string) => {
     mutation.mutate(
-      { action: "select", modelId },
+      { action: "select", modelId, provider },
       { onSuccess: () => setOpen(false) },
     );
   };
@@ -373,7 +407,7 @@ export function ModelPicker({
       onReload={() => void models.refetch()}
       onSelect={select}
       onPrimary={primary}
-      pendingModelId={pendingModelId}
+      pendingKey={pendingKey}
       pendingPrimary={pendingPrimary}
       mutationError={mutationError}
       activeReply={activeStatus !== null}

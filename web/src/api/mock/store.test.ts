@@ -122,3 +122,101 @@ describe("mock connectors 真实契约", () => {
     unsubscribe();
   });
 });
+
+describe("mockSelectModel 的 provider 精确匹配", () => {
+  it("同一 modelId 出现在两个厂商时按 (provider, id) 选中正确条目", () => {
+    const created = store.mockCreateProvider({
+      id: "gw2",
+      baseUrl: "https://gw2.example.com/v1",
+      auth: { type: "none" },
+      models: [
+        {
+          id: "qwen3-8b",
+          name: "GW2 Qwen",
+          api: "openai-completions",
+          contextWindow: 64_000,
+          maxTokens: 8_192,
+        },
+      ],
+    });
+    expect(created.ok).toBe(true);
+
+    const result = store.mockSelectModel({
+      action: "select",
+      modelId: "qwen3-8b",
+      provider: "gw2",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // 选中的是 gw2 的副本而不是 ollama 的同名模型。
+    expect(result.models.current).toMatchObject({
+      provider: "gw2",
+      id: "qwen3-8b",
+      kind: "manual",
+    });
+    expect(store.mockModels().current.provider).toBe("gw2");
+  });
+
+  it("缺 provider 时只在旧目录按 id 匹配：dynamic 厂商模型 → 404", () => {
+    const missing = store.mockSelectModel({ action: "select", modelId: "qwen3-8b" });
+    expect(missing).toMatchObject({ ok: false, status: 404, code: "MODEL_NOT_FOUND" });
+  });
+
+  it("provider 配错同样 404；旧目录模型仍可只按 id 选择", () => {
+    const wrongProvider = store.mockSelectModel({
+      action: "select",
+      modelId: "qwen3-8b",
+      provider: "anthropic",
+    });
+    expect(wrongProvider).toMatchObject({
+      ok: false,
+      status: 404,
+      code: "MODEL_NOT_FOUND",
+    });
+
+    const legacy = store.mockSelectModel({ action: "select", modelId: "mock/opencode-glm" });
+    expect(legacy.ok).toBe(true);
+    if (!legacy.ok) return;
+    expect(legacy.models.current).toMatchObject({
+      provider: "mock",
+      id: "mock/opencode-glm",
+      kind: "manual",
+    });
+  });
+});
+
+describe("mockSetRouting 与后端校验对齐", () => {
+  const inherited = { subagent: null, dreaming: null, compaction: null };
+
+  it("fallback.contextWindow < primary → 422 FALLBACK_CONTEXT_TOO_SMALL", () => {
+    // anthropic/claude-sonnet-4-6 为 200k，ollama/qwen3-8b 只有 32k。
+    const result = store.mockSetRouting({
+      ...inherited,
+      chat: {
+        primary: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+        fallbacks: [{ provider: "ollama", modelId: "qwen3-8b" }],
+      },
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      status: 422,
+      code: "FALLBACK_CONTEXT_TOO_SMALL",
+    });
+  });
+
+  it("fallback.contextWindow >= primary → 保存成功", () => {
+    const result = store.mockSetRouting({
+      ...inherited,
+      chat: {
+        primary: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+        fallbacks: [{ provider: "anthropic", modelId: "claude-haiku-4-5" }],
+      },
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it("freshRouting 种子本身在新规则下是合法配置", () => {
+    const { routing } = store.mockGetModelRouting();
+    expect(store.mockSetRouting(routing).ok).toBe(true);
+  });
+});
