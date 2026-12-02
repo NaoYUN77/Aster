@@ -20,4 +20,7 @@ url = "2"
 # The compose sidecar uses easytier/easytier:v2.6.4. The published crate name at that tag is
 # `easytier` (the binary is named easytier-core). The later easytier-core 2.7+ control-plane
 # crate is a different split and is not used here, so clients stay compatible with the sidecar.
-easytier = { git = "https://github.com/EasyTier/EasyTier.git", tag = "v2.6.4", default-features = false, features = ["smoltcp"], optional = true }
+# EasyTier v2.6.4's `#[cfg(mobile)]` code (`setup_nic_ctx_for_mobile`) unconditionally references
+# `NicCtx` (gated by `tun`) and `create_magic_dns_runner` (gated by `magic-dns`), so both features
+# must be enabled to cross-compile for Android/iOS even though runtime uses `no_tun = true`.
+easytier = { git = "https://github.com/EasyTier/EasyTier.git", tag = "v2.6.4", default-features = false, features = ["smoltcp", "tun", "magic-dns"], optional = true }
