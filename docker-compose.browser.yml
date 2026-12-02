@@ -1,20 +1,24 @@
-# Gives the agent a real browser without running one inside this container: mounts the
-# agent-browser CLI (vercel-labs/agent-browser, a native Rust binary) into the image and points it
-# at a Chrome that runs on a separate browser host, reached over a port-forward-only SSH tunnel.
+# OPTIONAL override: point the agent at a Chrome running on a separate browser host
+# (reached over a port-forward-only SSH tunnel) instead of the built-in sidecar.
 #
-# Apply on top of docker-compose.yml once the browser host and the tunnel exist:
+# The main docker-compose.yml already ships a `browser` sidecar service that runs
+# Xvfb + headful desktop Chromium in the shared easytier network namespace, so no overlay is
+# needed for the default deployment. Use this file only to replace the sidecar's
+# endpoint with an external browser:
 #   docker compose -f docker-compose.yml -f docker-compose.browser.yml --env-file .env up -d
-# Rollback: remove `-f docker-compose.browser.yml`. The CLI leaves the container's PATH and nothing
-# else about the deployment changes; the app keeps using only /data and its own image.
+# Rollback: remove `-f docker-compose.browser.yml`.
 #
-# The mount source must be an existing regular file. A missing path makes Docker create a directory
-# in its place and the CLI becomes unusable, so point AGENT_BROWSER_BIN at the real binary.
+# The AGENT_BROWSER_BIN bind-mount is a leftover from the previous agent-browser CLI
+# integration; the runtime now speaks CDP over a native WebSocket and needs no
+# binary. The mount is kept so existing hosts that still ship the CLI keep working —
+# it is inert otherwise. If you do use it, the mount source must be an existing
+# regular file: a missing path makes Docker create a directory in its place.
 #
-# AGENT_BROWSER_CDP is the browser's HTTP discovery endpoint, supplied from the environment so no
-# command needs a --cdp flag. It addresses the browser host as seen from this container: the tunnel
-# binds the app bridge network's gateway (the host itself), and the browser's debugging port stays
-# on the browser host's loopback. Never point this at a publicly reachable address — CDP is
-# unauthenticated remote control of the browser.
+# AGENT_BROWSER_CDP is the browser's HTTP discovery endpoint. Here it addresses the
+# browser host as seen from this container: the tunnel binds the app bridge
+# network's gateway (the host itself), and the browser's debugging port stays on
+# the browser host's loopback. Never point this at a publicly reachable address —
+# CDP is unauthenticated remote control of the browser.
 services:
   personal-agent:
     volumes:

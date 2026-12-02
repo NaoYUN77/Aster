@@ -1,5 +1,6 @@
-# EasyTier two-service deployment (spec 02): the easytier sidecar owns the network namespace
-# and is the network relay; the app joins it. Layer docker-compose.browser.yml to give the agent a browser.
+# EasyTier deployment (spec 02): the easytier sidecar owns the network namespace
+# and is the network relay; the app and the Xvfb headful-Chromium `browser` sidecar both join it.
+# Layer docker-compose.browser.yml only to point the agent at an external Chrome host.
 services:
   # EasyTier sidecar (spec 02): owns the network namespace, runs the server node WITH tun inside
   # the container — the no-TUN rule only constrains clients, and a container tun does not fight
@@ -52,6 +53,11 @@ services:
       ASTER_NET_CONFIG_DIR: /net-config
       WEB_HOST: 0.0.0.0
       ASTER_ALLOW_UNSAFE_BIND: "1"
+      # Built-in Chromium sidecar (see the `browser` service): it shares this same
+      # easytier network namespace, so its loopback-bound CDP endpoint is reachable
+      # at 127.0.0.1:9222 from the app with zero host exposure. docker-compose.browser.yml
+      # overrides this to reach an external Chrome instead.
+      AGENT_BROWSER_CDP: ${AGENT_BROWSER_CDP:-http://127.0.0.1:9222}
     volumes:
       - personal-agent-data:/data
       - personal-agent-easytier:/net-config
@@ -68,12 +74,60 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Real desktop Headful Chromium sidecar running under Xvfb (1280x800x24) for the
+  # browser sub-agent — no --headless flag (better rendering fidelity & anti-bot posture),
+  # no VNC/public ports. Like the app it joins the easytier network namespace, so CDP binds
+  # strictly to in-namespace loopback 127.0.0.1:9222: reachable from personal-agent (which
+  # gets AGENT_BROWSER_CDP above), never published — this service declares no ports.
+  # Profile/cookie/login state goes to its own volume personal-agent-browser; it must never
+  # mount personal-agent-data, which would mark the data volume in-use and block backups.
+  browser:
+    image: ${ASTER_BROWSER_IMAGE:-mcr.microsoft.com/playwright:v1.52.0-noble}
+    restart: unless-stopped
+    depends_on:
+      - easytier
+    network_mode: "service:easytier"
+    environment:
+      DISPLAY: ":99"
+    command:
+      - "/bin/sh"
+      - "-c"
+      - >
+        CHROME_BIN="$$(command -v chromium || command -v chromium-browser || command -v google-chrome || find /ms-playwright -maxdepth 4 -type f -name chrome 2>/dev/null | head -n 1)" &&
+        exec xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24 -ac"
+        "$$CHROME_BIN"
+        --no-sandbox
+        --disable-dev-shm-usage
+        --disable-blink-features=AutomationControlled
+        --no-first-run
+        --no-default-browser-check
+        --window-size=1280,800
+        --window-position=0,0
+        --remote-debugging-address=127.0.0.1
+        --remote-debugging-port=9222
+        --user-data-dir=/browser-profile
+        about:blank
+    volumes:
+      - personal-agent-browser:/browser-profile
+    shm_size: 1gb
+    mem_limit: 1536m
+    init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   personal-agent-data:
     # Keep the deployed volume name across the Aster image rename. The deployment environment
     # check renders with ASTER_APP_VOLUME set from the environment description; the default
     # keeps the name existing deployments already use.
     name: ${ASTER_APP_VOLUME:-personal-agent-data}
+  personal-agent-browser:
+    # Browser profile volume: cookies/login state persist across restarts and the
+    # "清空登录态" reset clears them from inside. No fixed name — parallel
+    # deployments keep their own isolated browser state via the project prefix.
   personal-agent-easytier:
     # No explicit name on purpose: the content is a regenerable server.toml copy, and the
     # compose project prefix keeps parallel deployments (test/prod on one host) isolated —
