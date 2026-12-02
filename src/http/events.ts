@@ -19,10 +19,12 @@ export type SseEventName =
   | "model.changed"
   | "host.message"
   | "connector.changed"
+  | "mcp.changed"
   | "credential.request"
   | "approval.requested"
   | "approval.resolved"
   | "subagent.updated"
+  | "live.stream"
   | "heartbeat";
 
 type Client = { readonly id: number; readonly res: ServerResponse };

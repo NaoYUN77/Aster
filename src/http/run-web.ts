@@ -232,6 +232,7 @@ export async function runWebMode(
       modelService,
       modelVersion: () => modelVersion,
       ...(connectors === undefined ? {} : { connectors: connectors.service }),
+      mcpOAuth: agent.mcpOAuth,
       approvals,
       ...(agent.subagents === undefined ? {} : { subagents: agent.subagents }),
       usageLedger,

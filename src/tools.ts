@@ -268,11 +268,11 @@ export function createToolRegistry(
         if (rejected !== undefined) return rejected;
         const delegated: ToolExecutionApi = {
           ...api,
-          executeTool: (name, args, context, options) => {
+          executeTool: ((name, args, context, options) => {
             // Native resolution rejects missing nested names before hooks or an executor can run.
             if (!records.has(name)) review(name, { conversationId: api.conversationId, taskId: api.taskId, callId: api.callId });
-            return api.executeTool(name, args, context, options);
-          },
+            return api.executeTool(name, args, context, options as never);
+          }) as ToolExecutionApi["executeTool"],
           ...(tool.name === TOOL_SEARCH_TOOL_NAME ? {
             agent: async (context: Parameters<ToolExecutionApi["agent"]>[0]) => {
               const agent = await api.agent(context);
@@ -331,7 +331,11 @@ export function createToolRegistry(
         options.onToolLifecycle?.({ phase: "start", tool: tool.name });
         try {
           const result = await tool.execute(args, delegated, context);
-          execution.end(result.isError === true ? "error" : "ok", executionResultFields(result));
+          if (result.kind !== undefined) {
+            execution.end("ok", { parked: result.kind });
+          } else {
+            execution.end(result.isError === true ? "error" : "ok", executionResultFields(result));
+          }
           return result;
         } catch (error) {
           // A thrown executor is an unknown result for the caller; the trace still records that the
@@ -351,7 +355,7 @@ export function createToolRegistry(
       return () => { listeners.delete(listener); };
     },
     install(extension) {
-      if (extension.wraps?.some((wrap) => "tool" in wrap)) {
+      if (extension.wraps?.some((wrap) => wrap.kind === "tool")) {
         throw new Error(`Tool wrappers are not supported by the governed registry: ${extension.name}`);
       }
       const next = new Map<string, ToolRecord>();

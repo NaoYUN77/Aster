@@ -454,8 +454,9 @@ export class SubagentManager {
     for (const ext of pool) {
       const sourceTools = ext.tools;
       if (sourceTools === undefined) {
-        // Section-only extension (e.g. `mcp-servers` summary): include only when discovery is open.
-        if (allowDiscovery) prepared.push(ext);
+        // Hook-only safety extensions (such as `fit-images`) stay active even in lock-cage mode;
+        // section-only discovery summaries (such as `mcp-servers`) apply only when discovery is open.
+        if (allowDiscovery || ext.name === "fit-images") prepared.push(ext);
         continue;
       }
       const nextTools: ToolRegistration[] = [];

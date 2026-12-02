@@ -30,6 +30,7 @@ export type McpAuthConfig = {
   readonly clientId?: string;
   readonly clientSecret?: string;
   readonly redirectPort: number;
+  readonly callbackUrl?: string;
   readonly authorizationServerMetadataUrl?: string;
 };
 
@@ -257,7 +258,7 @@ function parseServer(value: unknown, env: NodeJS.ProcessEnv): McpServerConfig {
 
 function parseAuth(value: unknown, serverName: string, env: NodeJS.ProcessEnv): McpAuthConfig {
   if (!isRecord(value)) throw new McpConfigError(`${serverName}: auth must be an object`);
-  const allowed = new Set(["type", "scope", "clientId", "clientSecret", "redirectPort", "authorizationServerMetadataUrl"]);
+  const allowed = new Set(["type", "scope", "clientId", "clientSecret", "redirectPort", "callbackUrl", "authorizationServerMetadataUrl"]);
   const unknown = Object.keys(value).find((key) => !allowed.has(key));
   if (unknown !== undefined) throw new McpConfigError(`${serverName}: unknown auth key ${unknown}`);
   if (value.type !== "oauth") throw new McpConfigError(`${serverName}: auth.type must be "oauth"`);
@@ -267,6 +268,10 @@ function parseAuth(value: unknown, serverName: string, env: NodeJS.ProcessEnv): 
   const redirectPort = value.redirectPort ?? 8_765;
   if (typeof redirectPort !== "number" || !Number.isInteger(redirectPort) || redirectPort < 1_024 || redirectPort > 65_535) {
     throw new McpConfigError(`${serverName}: auth.redirectPort must be an integer between 1024 and 65535`);
+  }
+  const callbackUrl = optionalString(value.callbackUrl, `${serverName}.auth.callbackUrl`);
+  if (callbackUrl !== undefined && !isSafeHttpUrl(callbackUrl)) {
+    throw new McpConfigError(`${serverName}: auth.callbackUrl must be an https URL (http is allowed only on loopback)`);
   }
   const metadata = optionalString(value.authorizationServerMetadataUrl, `${serverName}.auth.authorizationServerMetadataUrl`);
   if (metadata !== undefined && !isSafeHttpUrl(metadata)) {
@@ -278,6 +283,7 @@ function parseAuth(value: unknown, serverName: string, env: NodeJS.ProcessEnv): 
     ...(clientId !== undefined ? { clientId } : {}),
     ...(clientSecret !== undefined ? { clientSecret: resolveReferences(clientSecret, env, `${serverName}.auth.clientSecret`) } : {}),
     redirectPort,
+    ...(callbackUrl !== undefined ? { callbackUrl } : {}),
     ...(metadata !== undefined ? { authorizationServerMetadataUrl: metadata } : {}),
   };
 }

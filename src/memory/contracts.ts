@@ -20,7 +20,7 @@
 // exclusive lower bound and an inclusive upper bound over EntryId. `after: null` starts at the
 // beginning of the conversation's visible history. Empty when `after === through`.
 
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { Context } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
 import {

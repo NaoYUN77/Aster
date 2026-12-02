@@ -43,7 +43,7 @@
 //   readCompactionSummary / readCompactionTurnCount
 //                     -> the persisted hook outcome / turn counter, for diagnosis and re-scan.
 //
-// Errors: every data or model failure inside `beforeCompact` is settled as `{ decline: true }`
+// Errors: every data or model failure inside `beforeCompact` is settled as `{ kind: "decline" }`
 // after the failure fact is persisted — the hook never throws an ordinary error, because the
 // native hook runner would report it and fall back to the DEFAULT summary, publishing a B this
 // adapter never validated (§2). The one exception is cancellation: when the context's abort
@@ -60,7 +60,7 @@
 //      into `UsageDoc.models["app/summary"]` through the host commit (§12.5: hook-internal
 //      calls get no native accounting, so this is the only record — and it cannot double-count).
 //   4. On success the result (narrative + rendered B + key + model + attempts) is persisted to
-//      the `personal.compaction.summary` doc family BEFORE `{ summary }` is returned, so the
+//      the `personal.compaction.summary` doc family BEFORE `{ kind: "summary", summary }` is returned, so the
 //      native placement that follows can never publish bytes the application has not saved.
 //      On failure the failure fact (error code + attempts) is persisted to the same family.
 //   Boundary anchor rule: the baseline is read at the LAST `personal.working.anchor` entry
@@ -711,7 +711,9 @@ export function createCompactionExtension(options: CompactionExtensionOptions): 
               errorCode: outcome.kind === "declined" ? outcome.error.code : null,
             });
           }
-          return outcome.kind === "declined" ? { decline: true as const } : { summary: outcome.rendered };
+          return outcome.kind === "declined"
+            ? { kind: "decline" as const }
+            : { kind: "summary" as const, summary: outcome.rendered };
         },
       }),
     ],

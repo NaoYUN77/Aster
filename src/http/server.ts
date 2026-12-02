@@ -18,6 +18,7 @@ import { DEFAULT_WATCH_DIGEST_TIME, DEFAULT_WATCH_QUIET_HOURS, DEFAULT_WATCH_TIM
 import { ModelSelectionError, type ModelSelectionService } from "../model-control.js";
 import { ConnectorError, connectorCode, safeConnectorMessage } from "../connectors/errors.js";
 import type { ConnectorService } from "../connectors/service.js";
+import { McpOAuthServiceError, type McpOAuthService } from "../mcp-oauth-service.js";
 
 import type { EventHub } from "./events.js";
 import type { WebRequestStore } from "./store.js";
@@ -42,6 +43,7 @@ export type WebServerOptions = {
   readonly modelService: ModelSelectionService;
   readonly modelVersion: () => number;
   readonly connectors?: ConnectorService;
+  readonly mcpOAuth?: McpOAuthService;
   readonly approvals?: ApprovalService;
   readonly subagents?: Pick<SubagentManager, "listSnapshots" | "cancel">;
   readonly usageLedger?: UsageLedger;
@@ -102,6 +104,25 @@ function connectorReply(error: unknown, reply: FastifyReply) {
   const code = connectorCode(error);
   const message = error instanceof ConnectorError ? error.message : safeConnectorMessage(code);
   return reply.code(connectorStatus(code)).send(errorBody(code, message));
+}
+
+function mcpOAuthReply(error: unknown, reply: FastifyReply) {
+  if (error instanceof McpOAuthServiceError) {
+    return reply.code(error.httpStatus).send(errorBody(error.code, error.message));
+  }
+  return reply.code(502).send(errorBody("MCP_OAUTH_FAILED", "MCP OAuth sign-in failed"));
+}
+
+function isSafeRedirectUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username || parsed.password || parsed.hash) return false;
+    if (parsed.protocol === "https:") return true;
+    return parsed.protocol === "http:"
+      && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]" || parsed.hostname === "::1");
+  } catch {
+    return false;
+  }
 }
 
 function escapeHtml(value: string): string {
@@ -471,6 +492,99 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     }
   });
 
+  // ------------------------------------------------------------------ mcp oauth
+  app.get("/api/v1/mcp/servers", async () => ({
+    items: options.mcpOAuth === undefined ? [] : await options.mcpOAuth.listServers(),
+  }));
+
+  app.post("/api/v1/mcp/servers/:name/oauth/start", async (request, reply) => {
+    if (options.mcpOAuth === undefined) {
+      return reply.code(503).send(errorBody("MCP_OAUTH_DISABLED", "MCP OAuth 服务未启用"));
+    }
+    const { name } = request.params as { name: string };
+    const body = request.body as { mode?: unknown; redirectUrl?: unknown } | undefined;
+    const mode = body?.mode;
+    if (mode !== undefined && mode !== "web" && mode !== "loopback") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "无效的 OAuth 模式，仅支持 web 或 loopback"));
+    }
+    try {
+      const server = options.mcpOAuth.getOAuthServer(name);
+      let redirectUrl: string;
+      if (typeof body?.redirectUrl === "string" && body.redirectUrl.trim() !== "") {
+        const candidate = body.redirectUrl.trim();
+        if (!isSafeRedirectUrl(candidate)) {
+          return reply.code(400).send(errorBody("INVALID_REQUEST", "redirectUrl 必须为 https 或本机 loopback 地址"));
+        }
+        redirectUrl = candidate;
+      } else if (mode === "loopback") {
+        redirectUrl = server.auth.callbackUrl ?? `http://127.0.0.1:${server.auth.redirectPort}/callback`;
+      } else if (server.auth.callbackUrl !== undefined) {
+        redirectUrl = server.auth.callbackUrl;
+      } else {
+        const host = typeof request.headers.host === "string" && request.headers.host !== ""
+          ? request.headers.host
+          : `${config.host}:${config.port}`;
+        const proto = request.protocol === "https" ? "https" : "http";
+        redirectUrl = `${proto}://${host}/api/v1/mcp/oauth/callback`;
+      }
+      return await options.mcpOAuth.startSignIn(name, { redirectUrl });
+    } catch (error) {
+      return mcpOAuthReply(error, reply);
+    }
+  });
+
+  app.get("/api/v1/mcp/oauth/callback", async (request, reply) => {
+    reply.type("text/html; charset=utf-8");
+    if (options.mcpOAuth === undefined) {
+      return reply.code(503).send(htmlPage("MCP OAuth 未启用", "服务器未启用 MCP OAuth 功能。"));
+    }
+    const query = request.query as { code?: unknown; state?: unknown; iss?: unknown; error?: unknown };
+    if (typeof query.error === "string" && query.error !== "") {
+      return reply.code(400).send(htmlPage("MCP 授权未完成", "授权被取消或被服务方拒绝，请重新发起授权。"));
+    }
+    if (typeof query.code !== "string" || query.code === "" || typeof query.state !== "string" || query.state === "") {
+      return reply.code(400).send(htmlPage("MCP 授权未完成", "缺少必要的授权参数，请重新发起授权。"));
+    }
+    try {
+      const result = await options.mcpOAuth.completeCallback({
+        state: query.state,
+        code: query.code,
+        ...(typeof query.iss === "string" && query.iss !== "" ? { iss: query.iss } : {}),
+      });
+      const detail = result.reconnected
+        ? `MCP 服务 ${result.serverName} 授权成功并已重新连接（${result.toolCount} 个工具可用），可以关闭此页面并返回 Aster。`
+        : `MCP 服务 ${result.serverName} 令牌已保存，可以关闭此页面并返回 Aster。`;
+      return reply.send(htmlPage("MCP 授权成功", detail));
+    } catch (error) {
+      const code = error instanceof McpOAuthServiceError ? error.code : "MCP_OAUTH_FAILED";
+      const status = error instanceof McpOAuthServiceError ? error.httpStatus : 502;
+      log(`MCP OAuth callback failed (${code})`);
+      const message = error instanceof McpOAuthServiceError ? error.message : "MCP 授权交换失败";
+      return reply.code(status >= 500 ? 502 : 400).send(htmlPage("MCP 授权未完成", `${code}: ${message}`));
+    }
+  });
+
+  app.post("/api/v1/mcp/servers/:name/oauth/complete", async (request, reply) => {
+    if (options.mcpOAuth === undefined) {
+      return reply.code(503).send(errorBody("MCP_OAUTH_DISABLED", "MCP OAuth 服务未启用"));
+    }
+    const { name } = request.params as { name: string };
+    const body = request.body as { state?: unknown; redirectUrl?: unknown } | undefined;
+    if (typeof body?.state !== "string" || body.state === ""
+      || typeof body?.redirectUrl !== "string" || body.redirectUrl.trim() === "") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "缺少 state 或 redirectUrl 参数"));
+    }
+    try {
+      return await options.mcpOAuth.completePastedUrl({
+        serverName: name,
+        state: body.state,
+        pastedUrl: body.redirectUrl.trim(),
+      });
+    } catch (error) {
+      return mcpOAuthReply(error, reply);
+    }
+  });
+
   // ------------------------------------------------------------------ approvals
   app.get("/api/v1/approvals", async () => ({
     items: options.approvals?.listPending() ?? [],
@@ -766,6 +880,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
         queue: store.listQueued(),
         pendingApprovals: options.approvals?.listPending() ?? [],
         activeSubagents: options.subagents?.listSnapshots() ?? [],
+        live: agent.liveSnapshot?.() ?? null,
         latestEventId: hub.latestEventId(),
       },
     }]);
