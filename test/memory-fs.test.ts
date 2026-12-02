@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import test from "node:test";
 import { buildInstructions } from "../src/agent.js";
 import { readMemoryFsConfig } from "../src/config.js";
@@ -290,11 +290,13 @@ test("memory-fs: buildInstructions appends the directory and fenced data at a fi
 test("memory-fs: config defaults, switch, and validation", () => {
   const defaults = readMemoryFsConfig({ DATA_DIR: "/var/lib/aster" });
   assert.equal(defaults.enabled, true);
-  assert.equal(defaults.dir, "/var/lib/aster/memory-fs");
+  assert.equal(defaults.dir, join(resolve("/var/lib/aster"), "memory-fs"));
   assert.equal(defaults.coreTokens, 4_096);
 
-  const explicit = readMemoryFsConfig({ MEMORY_FS_DIR: "/srv/memory" });
-  assert.equal(explicit.dir, "/srv/memory");
+  // resolve() yields a platform-absolute path ("/srv/memory" on POSIX, "C:\srv\memory" on win32).
+  const explicitDir = resolve("/srv/memory");
+  const explicit = readMemoryFsConfig({ MEMORY_FS_DIR: explicitDir });
+  assert.equal(explicit.dir, explicitDir);
   assert.equal(isAbsolute(explicit.dir), true);
 
   assert.equal(readMemoryFsConfig({ MEMORY_FS_ENABLED: "0" }).enabled, false);

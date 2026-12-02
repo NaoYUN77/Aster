@@ -1,4 +1,10 @@
 import { HttpResponse, delay, http } from "msw";
+import type {
+  ModelRoutingConfig,
+  ProviderCreateInput,
+  ProviderTestInput,
+  ProviderUpdateInput,
+} from "../providers";
 import {
   mockAbort,
   mockActiveRequest,
@@ -7,24 +13,34 @@ import {
   mockCompleteMcpOAuth,
   mockConnectors,
   mockCreateConnector,
+  mockCreateProvider,
   mockDeleteConnector,
+  mockDeleteProvider,
   mockDeleteRoutine,
   mockFlushWatchDigest,
   mockGetAutomations,
+  mockGetModelRouting,
   mockListMcpServers,
+  mockListProviders,
   mockMessages,
   mockModels,
+  mockProviderPresets,
+  mockRefreshProviderModels,
   mockRequestCredential,
   mockResolveApproval,
   mockRunRoutineNow,
   mockSelectModel,
   mockSendMessage,
   mockSetRoutineStatus,
+  mockSetRouting,
   mockSnapshot,
+  mockTestProviderDraft,
+  mockTestSavedProvider,
   mockStartConnectorOAuth,
   mockStartMcpOAuth,
   mockStopWatcher,
   mockUpdateDailyTokenBudget,
+  mockUpdateProvider,
   mockUsageSummary,
   subscribeMockEvents,
 } from "./store";
@@ -102,11 +118,16 @@ export const handlers = [
   http.post(`${API}/models/select`, async ({ request }) => {
     await delay(220);
     const body = (await request.json().catch(() => null)) as
-      | { action?: unknown; modelId?: unknown }
+      | { action?: unknown; modelId?: unknown; provider?: unknown }
       | null;
 
     if (body?.action === "select" && typeof body.modelId === "string") {
-      const result = mockSelectModel({ action: "select", modelId: body.modelId });
+      const result = mockSelectModel({
+        action: "select",
+        modelId: body.modelId,
+        // 动态厂商模型必须带 provider 才能命中（与后端 select 语义一致）。
+        ...(typeof body.provider === "string" ? { provider: body.provider } : {}),
+      });
       if (!result.ok) {
         return apiError(result.code, result.message, result.status);
       }
@@ -122,6 +143,83 @@ export const handlers = [
     }
 
     return apiError("INVALID_REQUEST", "action 不合法", 400);
+  }),
+
+  /* ---------------- 多厂商模型配置 ---------------- */
+
+  http.get(`${API}/provider-presets`, async () => {
+    await delay(120);
+    return HttpResponse.json(mockProviderPresets());
+  }),
+
+  http.get(`${API}/providers`, async () => {
+    await delay(140);
+    return HttpResponse.json(mockListProviders());
+  }),
+
+  http.post(`${API}/providers`, async ({ request }) => {
+    await delay(220);
+    const body = (await request.json().catch(() => null)) as ProviderCreateInput | null;
+    if (!body) return apiError("INVALID_REQUEST", "请求不合法", 400);
+    const result = mockCreateProvider(body);
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json({ provider: result.provider }, { status: 201 });
+  }),
+
+  // 注意：/providers/test 是一段子路径，不会被 /providers/:id/*（两段子路径）拦截。
+  http.post(`${API}/providers/test`, async ({ request }) => {
+    await delay(300);
+    const body = (await request.json().catch(() => null)) as ProviderTestInput | null;
+    if (!body) return apiError("INVALID_REQUEST", "请求不合法", 400);
+    return HttpResponse.json(mockTestProviderDraft(body));
+  }),
+
+  http.patch(`${API}/providers/:id`, async ({ request, params }) => {
+    await delay(200);
+    const body = (await request.json().catch(() => null)) as ProviderUpdateInput | null;
+    if (!body) return apiError("INVALID_REQUEST", "请求不合法", 400);
+    const result = mockUpdateProvider(String(params.id), body);
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json({ provider: result.provider });
+  }),
+
+  http.delete(`${API}/providers/:id`, async ({ params }) => {
+    await delay(200);
+    const result = mockDeleteProvider(String(params.id));
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return new HttpResponse(null, { status: 204 });
+  }),
+
+  http.post(`${API}/providers/:id/test`, async ({ params }) => {
+    await delay(280);
+    const result = mockTestSavedProvider(String(params.id));
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json(result.result);
+  }),
+
+  http.post(`${API}/providers/:id/models/refresh`, async ({ params }) => {
+    await delay(320);
+    const result = mockRefreshProviderModels(String(params.id));
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json({
+      provider: result.provider,
+      added: result.added,
+      skipped: result.skipped,
+    });
+  }),
+
+  http.get(`${API}/model-routing`, async () => {
+    await delay(120);
+    return HttpResponse.json(mockGetModelRouting());
+  }),
+
+  http.put(`${API}/model-routing`, async ({ request }) => {
+    await delay(240);
+    const body = (await request.json().catch(() => null)) as ModelRoutingConfig | null;
+    if (!body) return apiError("INVALID_REQUEST", "请求不合法", 400);
+    const result = mockSetRouting(body);
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json({ ...result.update, effective: result.effective });
   }),
 
   http.get(`${API}/connectors`, async ({ request }) => {

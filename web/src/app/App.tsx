@@ -82,7 +82,7 @@ function WorkspaceShell() {
   const needsServer = useConnectionStore((state) => state.needsServer);
   const location = useLocation();
 
-  if (needsServer && location.pathname !== "/settings") {
+  if (needsServer && !location.pathname.startsWith("/settings")) {
     return <Navigate to="/settings" replace />;
   }
 
@@ -167,6 +167,7 @@ export function App() {
         <Route path="/connectors/mcp" element={<ConnectorsPage />} />
         <Route path="/usage" element={<UsagePage />} />
         <Route path="/settings" element={<SettingsPage />} />
+        <Route path="/settings/models" element={<SettingsPage />} />
       </Route>
       <Route path="/setup" element={<Navigate to="/settings" replace />} />
       <Route path="/login" element={<Navigate to="/" replace />} />

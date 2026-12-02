@@ -8,7 +8,7 @@ import { useConnectionStore } from "@/store/connection";
 import { markLocalSelection } from "./selection-origin";
 
 export type ModelSelectionInput =
-  | { action: "select"; modelId: string }
+  | { action: "select"; modelId: string; provider?: string }
   | { action: "primary" };
 
 export function modelsQueryKey(baseUrl: string) {
@@ -37,7 +37,9 @@ export function useModelSelection() {
 
   return useMutation({
     mutationFn: async (input: ModelSelectionInput) =>
-      input.action === "select" ? selectModel(input.modelId) : selectPrimaryModel(),
+      input.action === "select"
+        ? selectModel(input.modelId, input.provider)
+        : selectPrimaryModel(),
     onMutate: () => {
       markLocalSelection();
     },

@@ -581,6 +581,12 @@ export interface components {
             /** @constant */
             action: "select";
             modelId: string;
+            /**
+             * @description Provider id of the target model. Required for models from
+             *     dynamic providers; when omitted the server resolves the id
+             *     against the primary provider.
+             */
+            provider?: string;
         } | {
             /** @constant */
             action: "primary";

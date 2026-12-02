@@ -230,6 +230,12 @@ const hostMessageSchema = z.object({
 /** Connector 连接状态变化；只用于让前端刷新列表，不信任 payload。 */
 const connectorChangedSchema = z.object({}).passthrough();
 
+/** 厂商配置生命周期事件；payload 只携带动作与 id，详情重新拉列表。 */
+const providersChangedSchema = z.object({
+  action: z.enum(["created", "updated", "deleted", "refreshed"]),
+  providerId: z.string(),
+});
+
 function connectorDisplayName(provider: string): string {
   if (provider === "github") return "GitHub";
   if (provider === "gmail") return "Gmail";
@@ -267,6 +273,11 @@ export type ParsedServerEvent =
     }
   | { type: "steer.done"; requestId: string; steerId: string; message: UiMessage }
   | { type: "model.changed"; current: ModelRef; version?: number }
+  | {
+      type: "providers.changed";
+      action: "created" | "updated" | "deleted" | "refreshed";
+      providerId: string;
+    }
   | { type: "host.message"; message: UiMessage; source?: HostMessageSource }
   | { type: "connector.changed" }
   | { type: "mcp.changed" }
@@ -385,6 +396,16 @@ export function parseServerEvent(event: string, data: unknown): ParsedServerEven
         },
         ...(parsed.data.version !== undefined ? { version: parsed.data.version } : {}),
       };
+    }
+    case "providers.changed": {
+      const parsed = providersChangedSchema.safeParse(data);
+      return parsed.success
+        ? {
+            type: "providers.changed",
+            action: parsed.data.action,
+            providerId: parsed.data.providerId,
+          }
+        : { type: "ignored", event };
     }
     case "connector.changed": {
       const parsed = connectorChangedSchema.safeParse(data);

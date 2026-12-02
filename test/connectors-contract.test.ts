@@ -13,7 +13,8 @@ function sliceBetween(text: string, start: string, end: string): string {
 }
 
 test("the connector contract documents the routes and fields the server implements", async () => {
-  const contract = await readFile(CONTRACT, "utf8");
+  // Normalize line endings: a CRLF checkout (core.autocrlf) must not break the contract scan.
+  const contract = (await readFile(CONTRACT, "utf8")).replace(/\r\n/g, "\n");
 
   const connectors = sliceBetween(contract, "  /api/v1/connectors:\n", "  /api/v1/connectors/{slug}");
   assert.match(connectors, /operationId: listConnectors/);

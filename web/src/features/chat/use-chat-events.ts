@@ -6,6 +6,7 @@ import { getQueue } from "@/api/client";
 import { AUTOMATIONS_QUERY_ROOT } from "@/api/automations";
 import { CONNECTORS_QUERY_ROOT } from "@/api/connectors";
 import { MCP_SERVERS_QUERY_ROOT } from "@/api/mcp";
+import { MODEL_ROUTING_QUERY_ROOT, PROVIDERS_QUERY_ROOT } from "@/api/providers";
 import { refreshConnectorsFromServer } from "@/features/connectors/connector-refresh";
 import { parseServerEvent } from "@/api/events";
 import { errorText, toApiError } from "@/api/errors";
@@ -445,6 +446,14 @@ export function useChatEvents(): void {
           break;
         }
 
+        case "providers.changed": {
+          // 厂商增删改/模型刷新都会改变可选模型目录，连同 catalog 一起失效。
+          void queryClient.invalidateQueries({ queryKey: [PROVIDERS_QUERY_ROOT] });
+          void queryClient.invalidateQueries({ queryKey: modelKey });
+          void queryClient.invalidateQueries({ queryKey: [MODEL_ROUTING_QUERY_ROOT] });
+          break;
+        }
+
         case "model.changed": {
           const local = consumeLocalSelection();
           const cached = queryClient.getQueryData<ModelsResponse>(modelKey);
@@ -454,6 +463,8 @@ export function useChatEvents(): void {
             });
           }
           void queryClient.invalidateQueries({ queryKey: modelKey });
+          // 路由变更（主对话/角色绑定）也会触发 model.changed。
+          void queryClient.invalidateQueries({ queryKey: [MODEL_ROUTING_QUERY_ROOT] });
           useChatStore.getState().bumpModelVersion();
           break;
         }

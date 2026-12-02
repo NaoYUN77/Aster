@@ -1,6 +1,23 @@
 import type { ModelRef, ModelUsage, ModelsResponse, SelectableModel, UiMessage } from "../types";
 import type { LiveStreamSnapshot } from "../events";
 import type {
+  ConfiguredModel,
+  ModelRole,
+  ModelRoutingConfig,
+  ModelRoutingUpdate,
+  ProviderAuthInput,
+  ProviderAuthView,
+  ProviderAwareSelectable,
+  ProviderCreateInput,
+  ProviderModelRef,
+  ProviderPreset,
+  ProviderRecordView,
+  ProviderTestInput,
+  ProviderTestResult,
+  ProviderUpdateInput,
+  ProvidersChangedAction,
+} from "../providers";
+import type {
   McpServerSummary,
   McpSignInCompleteResult,
   McpSignInStartResult,
@@ -47,7 +64,8 @@ export type MockRequest = {
   errorCode?: string;
 };
 
-type Selection = { id: string; kind: "manual" | "auto" } | null;
+/** 选中的模型按 (provider, id) 精确定位：跨厂商可能出现同名 modelId。 */
+type Selection = { id: string; provider: string; kind: "manual" | "auto" } | null;
 
 export type MockConnectorStatus = "pending" | "connected" | "error" | "revoked";
 
@@ -80,6 +98,9 @@ type MockState = {
   seededAt: number;
   /** 按 slug 保存；没有记录 = 尚未创建连接。 */
   connectors: Record<string, MockConnectorConnection>;
+  /** 多厂商模型配置：env（只读）+ dynamic（可增删改）。 */
+  providers: ProviderRecordView[];
+  routing: ModelRoutingConfig;
 };
 
 const CONNECTOR_DEFS = [
@@ -178,6 +199,240 @@ function freshConnectors(): Record<string, MockConnectorConnection> {
   return {};
 }
 
+/* ------------------------------------------------------------------ */
+/* 多厂商模型配置（mock 种子数据）                                        */
+/* ------------------------------------------------------------------ */
+
+const MOCK_PROVIDER_PRESETS: ProviderPreset[] = [
+  {
+    presetId: "openai",
+    label: "OpenAI",
+    category: "official",
+    defaultApi: "openai-responses",
+    supportedApis: ["openai-responses", "openai-completions"],
+    defaultBaseUrl: "https://api.openai.com",
+    defaultAuthType: "api_key",
+    supportsCatalogFetch: true,
+    defaultCatalogPath: "/v1/models",
+    defaultModels: [
+      {
+        id: "gpt-5.4-mini",
+        name: "GPT-5.4 mini",
+        api: "openai-responses",
+        contextWindow: 400_000,
+        maxTokens: 128_000,
+        origin: "preset",
+      },
+    ],
+  },
+  {
+    presetId: "anthropic",
+    label: "Anthropic",
+    category: "official",
+    defaultApi: "anthropic-messages",
+    supportedApis: ["anthropic-messages"],
+    defaultBaseUrl: "https://api.anthropic.com",
+    defaultAuthType: "api_key",
+    supportsCatalogFetch: true,
+    defaultCatalogPath: "/v1/models",
+    defaultModels: [
+      {
+        id: "claude-sonnet-4-6",
+        name: "Claude Sonnet 4.6",
+        api: "anthropic-messages",
+        contextWindow: 200_000,
+        maxTokens: 64_000,
+        origin: "preset",
+      },
+      {
+        id: "claude-haiku-4-5",
+        name: "Claude Haiku 4.5",
+        api: "anthropic-messages",
+        contextWindow: 200_000,
+        maxTokens: 16_000,
+        origin: "preset",
+      },
+    ],
+  },
+  {
+    presetId: "deepseek",
+    label: "DeepSeek",
+    category: "official",
+    defaultApi: "openai-completions",
+    supportedApis: ["openai-completions"],
+    defaultBaseUrl: "https://api.deepseek.com",
+    defaultAuthType: "api_key",
+    supportsCatalogFetch: true,
+    defaultCatalogPath: "/models",
+    defaultModels: [
+      {
+        id: "deepseek-chat",
+        name: "DeepSeek V3",
+        api: "openai-completions",
+        contextWindow: 128_000,
+        maxTokens: 8_192,
+        origin: "preset",
+      },
+      {
+        id: "deepseek-reasoner",
+        name: "DeepSeek R1",
+        api: "openai-completions",
+        contextWindow: 128_000,
+        maxTokens: 8_192,
+        reasoning: true,
+        origin: "preset",
+      },
+    ],
+  },
+  {
+    presetId: "openrouter",
+    label: "OpenRouter",
+    category: "gateway",
+    defaultApi: "openai-completions",
+    supportedApis: ["openai-completions"],
+    defaultBaseUrl: "https://openrouter.ai/api",
+    defaultAuthType: "api_key",
+    supportsCatalogFetch: true,
+    defaultCatalogPath: "/v1/models",
+    defaultModels: [],
+  },
+  {
+    presetId: "ollama",
+    label: "Ollama（本地）",
+    category: "local",
+    defaultApi: "openai-completions",
+    supportedApis: ["openai-completions"],
+    defaultBaseUrl: "http://127.0.0.1:11434",
+    defaultAuthType: "none",
+    supportsCatalogFetch: true,
+    defaultCatalogPath: "/v1/models",
+    defaultModels: [],
+  },
+  {
+    presetId: "custom-openai",
+    label: "自定义 OpenAI 兼容",
+    category: "gateway",
+    defaultApi: "openai-completions",
+    supportedApis: ["openai-completions", "openai-responses"],
+    defaultBaseUrl: "",
+    defaultAuthType: "api_key",
+    supportsCatalogFetch: true,
+    defaultCatalogPath: "/v1/models",
+    defaultModels: [],
+  },
+];
+
+function freshProviders(): ProviderRecordView[] {
+  const now = new Date().toISOString();
+  return [
+    {
+      id: "anthropic",
+      presetId: "anthropic",
+      label: "Anthropic",
+      source: "env",
+      enabled: true,
+      baseUrl: "https://api.anthropic.com",
+      defaultApi: "anthropic-messages",
+      auth: {
+        type: "api_key",
+        mode: "env",
+        envVar: "ANTHROPIC_API_KEY",
+        hasCredential: true,
+      },
+      models: [
+        {
+          id: "claude-sonnet-4-6",
+          name: "Claude Sonnet 4.6",
+          api: "anthropic-messages",
+          contextWindow: 200_000,
+          maxTokens: 64_000,
+          origin: "preset",
+        },
+        {
+          id: "claude-haiku-4-5",
+          name: "Claude Haiku 4.5",
+          api: "anthropic-messages",
+          contextWindow: 200_000,
+          maxTokens: 16_000,
+          origin: "preset",
+        },
+      ],
+      updatedAt: now,
+    },
+    {
+      id: "ollama",
+      presetId: "ollama",
+      label: "Ollama 本地",
+      source: "dynamic",
+      enabled: true,
+      baseUrl: "http://127.0.0.1:11434",
+      defaultApi: "openai-completions",
+      auth: { type: "none", hasCredential: true },
+      catalog: { path: "/v1/models" },
+      models: [
+        {
+          id: "qwen3-8b",
+          name: "Qwen3 8B",
+          api: "openai-completions",
+          contextWindow: 32_768,
+          maxTokens: 8_192,
+          origin: "catalog",
+        },
+        {
+          id: "llama3.1-8b",
+          name: "Llama 3.1 8B",
+          api: "openai-completions",
+          contextWindow: 131_072,
+          maxTokens: 8_192,
+          origin: "catalog",
+        },
+      ],
+      updatedAt: now,
+    },
+  ];
+}
+
+function freshRouting(): ModelRoutingConfig {
+  return {
+    chat: {
+      primary: { provider: "anthropic", modelId: "claude-sonnet-4-6" },
+      // 后端要求 fallback.contextWindow >= primary.contextWindow（422
+      // FALLBACK_CONTEXT_TOO_SMALL）；qwen3-8b 只有 32k，种子改用同厂商 200k 模型。
+      fallbacks: [{ provider: "anthropic", modelId: "claude-haiku-4-5" }],
+    },
+    subagent: null,
+    dreaming: null,
+    compaction: null,
+  };
+}
+
+function sanitizeProviders(value: unknown): ProviderRecordView[] | null {
+  if (!Array.isArray(value)) return null;
+  const items = value.filter(
+    (item): item is ProviderRecordView =>
+      typeof item === "object" &&
+      item !== null &&
+      typeof (item as ProviderRecordView).id === "string" &&
+      Array.isArray((item as ProviderRecordView).models),
+  );
+  return items;
+}
+
+function sanitizeRouting(value: unknown): ModelRoutingConfig | null {
+  if (typeof value !== "object" || value === null) return null;
+  const routing = value as Partial<ModelRoutingConfig>;
+  const primary = routing.chat?.primary;
+  if (
+    !primary ||
+    typeof primary.provider !== "string" ||
+    typeof primary.modelId !== "string" ||
+    !Array.isArray(routing.chat?.fallbacks)
+  ) {
+    return null;
+  }
+  return value as ModelRoutingConfig;
+}
+
 type MockEvent = { event: string; data: unknown };
 type Listener = (event: MockEvent) => void;
 
@@ -194,6 +449,8 @@ function freshState(): MockState {
     modelVersion: 1,
     seededAt: now,
     connectors: freshConnectors(),
+    providers: freshProviders(),
+    routing: freshRouting(),
   };
 }
 
@@ -229,6 +486,8 @@ function load(): MockState {
           );
         }),
       ) as Record<string, MockConnectorConnection>,
+      providers: sanitizeProviders(parsed.providers) ?? freshProviders(),
+      routing: sanitizeRouting(parsed.routing) ?? freshRouting(),
     };
     // 模拟后端重启恢复：未完成的请求置为失败，不自动重放。
     for (const request of state.requests) {
@@ -306,32 +565,94 @@ export function mockAuthorized(authorization: string | null): { token: string; o
 /* 模型                                                                */
 /* ------------------------------------------------------------------ */
 
-function selectableById(modelId: string): SelectableModel | undefined {
-  return MOCK_SELECTABLE.find((model) => model.id === modelId);
+/** 厂商池（env + dynamic）里的模型 → catalog selectable 条目，供 ModelPicker 按厂商分组。 */
+function providerSelectable(): ProviderAwareSelectable[] {
+  return state.providers
+    .filter((provider) => provider.enabled)
+    .flatMap((provider) =>
+      provider.models.map((model) => ({
+        provider: provider.id,
+        id: model.id,
+        name: model.name ?? model.id,
+        label: model.name ?? model.id,
+        supplier: "other",
+        family: "other",
+        ...(model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
+        providerLabel: provider.label,
+        origin: provider.source,
+      })),
+    );
+}
+
+function allSelectable(): ProviderAwareSelectable[] {
+  return [...MOCK_SELECTABLE, ...providerSelectable()];
+}
+
+function selectableById(modelId: string): ProviderAwareSelectable | undefined {
+  return allSelectable().find((model) => model.id === modelId);
+}
+
+function selectableByRef(
+  provider: string,
+  modelId: string,
+): ProviderAwareSelectable | undefined {
+  return allSelectable().find(
+    (model) => model.provider === provider && model.id === modelId,
+  );
 }
 
 function activeModelRef(): ModelRef {
   if (!state.selection) return MOCK_PRIMARY;
-  const model = selectableById(state.selection.id);
+  const model = selectableByRef(state.selection.provider, state.selection.id);
   if (!model) return MOCK_PRIMARY;
   return { provider: model.provider, id: model.id, label: model.label, name: model.name };
 }
 
 export function mockModels(): ModelsResponse {
-  return buildModelsResponse(state.selection);
+  const base = buildModelsResponse(state.selection);
+  // fixtures.buildModelsResponse 只认识 MOCK_SELECTABLE；选中厂商池模型时补齐 current。
+  const selected = state.selection
+    ? selectableByRef(state.selection.provider, state.selection.id)
+    : undefined;
+  const current =
+    state.selection && selected
+      ? {
+          provider: selected.provider,
+          id: selected.id,
+          name: selected.name,
+          label: selected.label,
+          kind: state.selection.kind,
+        }
+      : base.current;
+  return {
+    ...base,
+    current,
+    selectable: [
+      ...base.selectable,
+      ...(providerSelectable() as SelectableModel[]),
+    ],
+  };
 }
 
 export function mockSelectModel(
-  input: { action: "select"; modelId: string } | { action: "primary" },
+  input:
+    | { action: "select"; modelId: string; provider?: string }
+    | { action: "primary" },
 ):
   | { ok: true; models: ModelsResponse; effective: "immediate" | "next_request" }
   | { ok: false; status: number; code: string; message: string } {
   if (input.action === "select") {
-    const model = selectableById(input.modelId);
+    // 与后端 select(modelId, provider ?? primaryProvider) 对齐：
+    // 带 provider → 全目录 (provider, id) 精确匹配；不带 → 只在旧目录按 id 查找，
+    // 动态厂商模型必须显式带 provider，否则 404。
+    const model =
+      input.provider !== undefined
+        ? selectableByRef(input.provider, input.modelId)
+        : MOCK_SELECTABLE.find((item) => item.id === input.modelId);
     if (!model) {
-      return { ok: false, status: 400, code: "MODEL_NOT_FOUND", message: "模型不存在" };
+      return { ok: false, status: 404, code: "MODEL_NOT_FOUND", message: "模型不存在" };
     }
-    state.selection = { id: model.id, kind: "manual" };
+    state.selection = { id: model.id, provider: model.provider, kind: "manual" };
   } else {
     state.selection = null;
   }
@@ -383,7 +704,7 @@ export function mockMessages(
 
 const REPLY_POOL = [
   "收到。这是 **MSW mock** 的回复，用于在真实后端就绪前验证 UI。\n\n- 消息列表与状态更新正常\n- 停止按钮可用\n- 历史分页按 entry cursor 工作",
-  "已处理完成。\n\n```ts\n// 选择模型不产生聊天消息，也不调用模型\nexport async function selectModel(modelId: string) {\n  return api.POST(\"/models/select\", {\n    body: { action: \"select\", modelId },\n  });\n}\n```",
+  "已处理完成。\n\n```ts\n// 选择模型不产生聊天消息，也不调用模型\nexport async function selectModel(modelId: string, provider?: string) {\n  return api.POST(\"/models/select\", {\n    body: { action: \"select\", modelId, provider },\n  });\n}\n```",
   "明白。补充两点：\n\n1. 三端共用同一份 `web/dist`\n2. 模型列表只信 `/api/v1/models`，不硬编码 id\n\n> 当前回复来自 mock，未调用真实模型。",
   "这是一个 mock 回复。你可以试试右上角的 **模型** 按钮，切换到「GLM Mock」再发一条消息，会看到一次手动模型降级的提示。",
 ];
@@ -394,9 +715,11 @@ function nextReply(text: string): { text: string; tool?: { name: string; status:
   const command = text.trim();
   if (command.startsWith("$model")) {
     if (command === "$model list") {
+      const catalog = allSelectable();
       return {
-        text: `可切模型（实时目录，共 ${MOCK_SELECTABLE.length} 个）：\n\n${MOCK_SELECTABLE.map(
-          (model) => `- \`[${model.supplier}]\` ${model.id}（${model.name}）`,
+        text: `可切模型（实时目录，共 ${catalog.length} 个）：\n\n${catalog.map(
+          (model) =>
+            `- \`[${model.providerLabel ?? model.supplier}]\` ${model.id}（${model.name}）`,
         ).join("\n")}`,
       };
     }
@@ -416,7 +739,7 @@ function nextReply(text: string): { text: string; tool?: { name: string; status:
     const target = command.slice("$model".length).trim();
     const model = selectableById(target);
     if (model) {
-      state.selection = { id: model.id, kind: "manual" };
+      state.selection = { id: model.id, provider: model.provider, kind: "manual" };
       state.modelVersion += 1;
       const models = mockModels();
       emit("model.changed", { current: models.current, version: state.modelVersion });
@@ -556,7 +879,9 @@ function finishRequest(request: MockRequest): void {
   const requestedKind = state.selection?.kind ?? "primary";
 
   // 演示：手动选择的“GLM Mock”模拟不可用，由主模型回答，degraded=true。
-  const degraded = state.selection?.id === MOCK_UNSTABLE_MODEL_ID;
+  const degraded =
+    state.selection?.provider === MOCK_PRIMARY.provider &&
+    state.selection.id === MOCK_UNSTABLE_MODEL_ID;
   const actual: ModelRef = degraded ? MOCK_PRIMARY : requestedRef;
   const kind = requestedKind;
 
@@ -1820,6 +2145,353 @@ export function mockCompleteMcpOAuth(
       reconnected: true,
       toolCount: server.toolCount,
     },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* 多厂商模型配置（providers / presets / routing / test / refresh）      */
+/* ------------------------------------------------------------------ */
+
+const PROVIDER_ID_PATTERN = /^[a-z][a-z0-9-]{0,23}$/;
+
+type MockFailure = { ok: false; status: number; code: string; message: string };
+
+function fail(status: number, code: string, message: string): MockFailure {
+  return { ok: false, status, code, message };
+}
+
+function findProvider(id: string): ProviderRecordView | undefined {
+  return state.providers.find((item) => item.id === id);
+}
+
+function cloneProvider(provider: ProviderRecordView): ProviderRecordView {
+  return {
+    ...provider,
+    apiBaseUrls: provider.apiBaseUrls ? { ...provider.apiBaseUrls } : undefined,
+    catalog: provider.catalog ? { ...provider.catalog } : undefined,
+    models: provider.models.map((model) => ({ ...model })),
+  };
+}
+
+function cloneRouting(routing: ModelRoutingConfig): ModelRoutingConfig {
+  return {
+    chat: {
+      primary: { ...routing.chat.primary },
+      fallbacks: routing.chat.fallbacks.map((ref) => ({ ...ref })),
+    },
+    subagent: routing.subagent ? { ...routing.subagent } : null,
+    dreaming: routing.dreaming ? { ...routing.dreaming } : null,
+    compaction: routing.compaction ? { ...routing.compaction } : null,
+  };
+}
+
+function emitProvidersChanged(action: ProvidersChangedAction, providerId: string): void {
+  emit("providers.changed", { action, providerId });
+}
+
+function authViewFromInput(auth: ProviderAuthInput): ProviderAuthView {
+  if (auth.type === "none") return { type: "none", hasCredential: true };
+  if ("envVar" in auth) {
+    return { type: "api_key", mode: "env", envVar: auth.envVar, hasCredential: true };
+  }
+  const key = auth.apiKey;
+  return {
+    type: "api_key",
+    mode: "stored",
+    hasCredential: true,
+    hint: key.length > 7 ? `${key.slice(0, 3)}···${key.slice(-4)}` : `${key.slice(0, 1)}···`,
+  };
+}
+
+function validBaseUrl(value: unknown): value is string {
+  return typeof value === "string" && /^https?:\/\/\S+$/.test(value.trim());
+}
+
+export function mockProviderPresets(): { presets: ProviderPreset[] } {
+  return {
+    presets: MOCK_PROVIDER_PRESETS.map((preset) => ({
+      ...preset,
+      supportedApis: [...preset.supportedApis],
+      defaultModels: preset.defaultModels.map((model) => ({ ...model })),
+    })),
+  };
+}
+
+export function mockListProviders(): { items: ProviderRecordView[] } {
+  return { items: state.providers.map(cloneProvider) };
+}
+
+export function mockCreateProvider(
+  input: ProviderCreateInput,
+): { ok: true; provider: ProviderRecordView } | MockFailure {
+  if (!input || typeof input.id !== "string" || !PROVIDER_ID_PATTERN.test(input.id)) {
+    return fail(400, "INVALID_PROVIDER_CONFIG", "厂商 ID 不合法（小写字母/数字/短横线，不超过 24 字符）");
+  }
+  if (findProvider(input.id)) {
+    return fail(409, "PROVIDER_ID_CONFLICT", `厂商 ID「${input.id}」已被占用`);
+  }
+  if (!validBaseUrl(input.baseUrl)) {
+    return fail(400, "INVALID_BASE_URL", "Base URL 必须是合法的 http(s) 地址");
+  }
+  if (!input.auth || (input.auth.type !== "none" && input.auth.type !== "api_key")) {
+    return fail(400, "INVALID_PROVIDER_CONFIG", "认证方式不合法");
+  }
+  if (
+    input.auth.type === "api_key" &&
+    "apiKey" in input.auth &&
+    input.auth.apiKey.trim() === ""
+  ) {
+    return fail(400, "INVALID_PROVIDER_CONFIG", "API Key 不能为空");
+  }
+
+  const provider: ProviderRecordView = {
+    id: input.id,
+    presetId: input.presetId ?? null,
+    label: input.label?.trim() || input.id,
+    source: "dynamic",
+    enabled: input.enabled ?? true,
+    baseUrl: input.baseUrl.trim(),
+    apiBaseUrls: input.apiBaseUrls ? { ...input.apiBaseUrls } : undefined,
+    defaultApi: input.defaultApi ?? "openai-completions",
+    auth: authViewFromInput(input.auth),
+    catalog: input.catalog ? { ...input.catalog } : undefined,
+    models: (input.models ?? []).map((model) => ({ ...model })),
+    updatedAt: new Date().toISOString(),
+  };
+  state.providers.push(provider);
+  persist();
+  emitProvidersChanged("created", provider.id);
+  return { ok: true, provider: cloneProvider(provider) };
+}
+
+export function mockUpdateProvider(
+  id: string,
+  patch: ProviderUpdateInput,
+): { ok: true; provider: ProviderRecordView } | MockFailure {
+  const provider = findProvider(id);
+  if (!provider) return fail(404, "PROVIDER_NOT_FOUND", "厂商不存在");
+  if (provider.source === "env") {
+    return fail(409, "PROVIDER_READONLY", "该厂商由环境变量配置，为只读");
+  }
+  if (patch.baseUrl !== undefined && !validBaseUrl(patch.baseUrl)) {
+    return fail(400, "INVALID_BASE_URL", "Base URL 必须是合法的 http(s) 地址");
+  }
+
+  if (patch.label !== undefined) provider.label = patch.label.trim() || provider.label;
+  if (patch.baseUrl !== undefined) provider.baseUrl = patch.baseUrl.trim();
+  if (patch.defaultApi !== undefined) provider.defaultApi = patch.defaultApi;
+  if (patch.enabled !== undefined) provider.enabled = patch.enabled;
+  if (patch.presetId !== undefined) provider.presetId = patch.presetId;
+  if (patch.apiBaseUrls !== undefined) {
+    provider.apiBaseUrls = { ...patch.apiBaseUrls };
+  }
+  if (patch.catalog !== undefined) {
+    provider.catalog = patch.catalog ? { ...patch.catalog } : undefined;
+  }
+  if (patch.models !== undefined) {
+    provider.models = patch.models.map((model) => ({ ...model }));
+  }
+  if (patch.auth !== undefined) {
+    provider.auth = authViewFromInput(patch.auth);
+  }
+  provider.updatedAt = new Date().toISOString();
+  persist();
+  emitProvidersChanged("updated", provider.id);
+  return { ok: true, provider: cloneProvider(provider) };
+}
+
+function routingRefs(routing: ModelRoutingConfig): ProviderModelRef[] {
+  const refs: ProviderModelRef[] = [routing.chat.primary, ...routing.chat.fallbacks];
+  for (const ref of [routing.subagent, routing.dreaming, routing.compaction]) {
+    if (ref) refs.push(ref);
+  }
+  return refs;
+}
+
+export function mockDeleteProvider(id: string): { ok: true } | MockFailure {
+  const provider = findProvider(id);
+  if (!provider) return fail(404, "PROVIDER_NOT_FOUND", "厂商不存在");
+  if (provider.source === "env") {
+    return fail(409, "PROVIDER_READONLY", "该厂商由环境变量配置，为只读");
+  }
+  if (routingRefs(state.routing).some((ref) => ref.provider === id)) {
+    return fail(409, "PROVIDER_IN_USE", "该厂商正被模型路由引用，请先调整路由");
+  }
+  state.providers = state.providers.filter((item) => item.id !== id);
+  persist();
+  emitProvidersChanged("deleted", id);
+  return { ok: true };
+}
+
+/** Dry-run 测试：不校验凭据真伪，只校验 baseUrl 形态。 */
+export function mockTestProviderDraft(input: ProviderTestInput): ProviderTestResult {
+  if (!input || !validBaseUrl(input.baseUrl)) {
+    return {
+      ok: false,
+      latencyMs: 4,
+      errorCode: "INVALID_BASE_URL",
+      message: "Base URL 必须是合法的 http(s) 地址",
+    };
+  }
+  if (input.auth?.type === "api_key" && "apiKey" in input.auth && input.auth.apiKey.trim() === "") {
+    return {
+      ok: false,
+      latencyMs: 4,
+      errorCode: "INVALID_PROVIDER_CONFIG",
+      message: "API Key 不能为空",
+    };
+  }
+  return { ok: true, latencyMs: 87, discoveredModels: 2 };
+}
+
+export function mockTestSavedProvider(
+  id: string,
+): { ok: true; result: ProviderTestResult } | MockFailure {
+  const provider = findProvider(id);
+  if (!provider) return fail(404, "PROVIDER_NOT_FOUND", "厂商不存在");
+  if (provider.auth.type === "api_key" && !provider.auth.hasCredential) {
+    return {
+      ok: true,
+      result: {
+        ok: false,
+        latencyMs: 5,
+        errorCode: "PROVIDER_TEST_FAILED",
+        message:
+          provider.auth.mode === "env"
+            ? `环境变量 ${provider.auth.envVar} 未设置`
+            : "未保存凭据",
+      },
+    };
+  }
+  return {
+    ok: true,
+    result: { ok: true, latencyMs: 87, discoveredModels: provider.models.length },
+  };
+}
+
+const REFRESH_CANDIDATES: ConfiguredModel[] = [
+  {
+    id: "llama3.2-3b",
+    name: "Llama 3.2 3B",
+    api: "openai-completions",
+    contextWindow: 131_072,
+    maxTokens: 8_192,
+    origin: "catalog",
+  },
+  {
+    id: "mistral-7b",
+    name: "Mistral 7B",
+    api: "openai-completions",
+    contextWindow: 32_768,
+    maxTokens: 8_192,
+    origin: "catalog",
+  },
+  {
+    id: "qwen3-4b",
+    name: "Qwen3 4B",
+    api: "openai-completions",
+    contextWindow: 32_768,
+    maxTokens: 8_192,
+    origin: "catalog",
+  },
+];
+
+export function mockRefreshProviderModels(
+  id: string,
+): { ok: true; provider: ProviderRecordView; added: number; skipped: number } | MockFailure {
+  const provider = findProvider(id);
+  if (!provider) return fail(404, "PROVIDER_NOT_FOUND", "厂商不存在");
+  if (provider.source === "env") {
+    return fail(409, "PROVIDER_READONLY", "该厂商由环境变量配置，为只读");
+  }
+
+  // 每次刷新从远端目录发现一个新模型；已有的记为 skipped。
+  const missing = REFRESH_CANDIDATES.filter(
+    (candidate) => !provider.models.some((model) => model.id === candidate.id),
+  );
+  const skipped = REFRESH_CANDIDATES.length - missing.length;
+  let added = 0;
+  if (missing.length > 0) {
+    provider.models.push({ ...missing[0]! });
+    added = 1;
+  }
+  provider.updatedAt = new Date().toISOString();
+  persist();
+  emitProvidersChanged("refreshed", provider.id);
+  return { ok: true, provider: cloneProvider(provider), added, skipped };
+}
+
+/* ------------------------------------------------------------------ */
+/* 角色路由                                                            */
+/* ------------------------------------------------------------------ */
+
+function resolveRouting(
+  routing: ModelRoutingConfig,
+): Record<ModelRole, ProviderModelRef> {
+  return {
+    chat: routing.chat.primary,
+    subagent: routing.subagent ?? routing.chat.primary,
+    dreaming: routing.dreaming ?? routing.chat.primary,
+    compaction: routing.compaction ?? routing.chat.primary,
+  };
+}
+
+function findConfiguredModel(ref: ProviderModelRef): ConfiguredModel | undefined {
+  const provider = findProvider(ref.provider);
+  if (!provider || !provider.enabled) return undefined;
+  return provider.models.find((model) => model.id === ref.modelId);
+}
+
+export function mockGetModelRouting(): ModelRoutingUpdate {
+  return {
+    routing: cloneRouting(state.routing),
+    resolved: resolveRouting(state.routing),
+  };
+}
+
+export function mockSetRouting(
+  input: ModelRoutingConfig,
+): { ok: true; update: ModelRoutingUpdate; effective: "immediate" | "next_request" } | MockFailure {
+  if (
+    !input?.chat?.primary ||
+    typeof input.chat.primary.provider !== "string" ||
+    !Array.isArray(input.chat.fallbacks)
+  ) {
+    return fail(400, "INVALID_PROVIDER_CONFIG", "路由配置不合法：缺少主对话模型");
+  }
+  for (const ref of routingRefs(input)) {
+    const model = findConfiguredModel(ref);
+    if (!model) {
+      return fail(
+        404,
+        "MODEL_NOT_FOUND",
+        `模型不存在或所属厂商已停用：${ref.provider}/${ref.modelId}`,
+      );
+    }
+  }
+  // 与后端 registry.setRouting 一致：每个 fallback 的 contextWindow 必须 >=
+  // chat.primary 的 contextWindow，违反 → 422 FALLBACK_CONTEXT_TOO_SMALL。
+  const primaryModel = findConfiguredModel(input.chat.primary)!;
+  for (const ref of input.chat.fallbacks) {
+    const model = findConfiguredModel(ref)!;
+    if (model.contextWindow < primaryModel.contextWindow) {
+      return fail(
+        422,
+        "FALLBACK_CONTEXT_TOO_SMALL",
+        `备选模型 ${ref.provider}/${ref.modelId} 的上下文窗口（${model.contextWindow}）小于主模型（${primaryModel.contextWindow}），无法作为降级兜底`,
+      );
+    }
+  }
+
+  state.routing = cloneRouting(input);
+  state.modelVersion += 1;
+  persist();
+  const models = mockModels();
+  emit("model.changed", { current: models.current, version: state.modelVersion });
+  return {
+    ok: true,
+    update: { routing: cloneRouting(input), resolved: resolveRouting(input) },
+    effective: hasActiveRequest() ? "next_request" : "immediate",
   };
 }
 
