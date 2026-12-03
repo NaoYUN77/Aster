@@ -7,6 +7,8 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
 import android.os.Build;
 import android.util.Log;
 
@@ -24,7 +26,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AsterNotificationPoster {
 
     private static final String TAG = "AsterNotificationPoster";
-    private static final String CHANNEL_ALERTS = "aster_alerts";
+    /** Mirrors {@link AsterKeepAliveService#CHANNEL_ALERTS_V2} — fresh id, explicit sound + vibration. */
+    private static final String CHANNEL_ALERTS_V2 = AsterKeepAliveService.CHANNEL_ALERTS_V2;
     private static final String CHANNEL_ALERTS_SILENT = "aster_alerts_silent";
     private static final AtomicInteger nextId = new AtomicInteger(5000);
 
@@ -53,7 +56,7 @@ public final class AsterNotificationPoster {
         }
         PendingIntent openApp = PendingIntent.getActivity(context, 0, launch, flags);
 
-        String channelId = muted ? CHANNEL_ALERTS_SILENT : CHANNEL_ALERTS;
+        String channelId = muted ? CHANNEL_ALERTS_SILENT : CHANNEL_ALERTS_V2;
         NotificationCompat.Builder builder = new NotificationCompat.Builder(context, channelId)
             .setSmallIcon(context.getApplicationInfo().icon)
             .setContentTitle(title)
@@ -79,14 +82,22 @@ public final class AsterNotificationPoster {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager == null) return;
-        if (manager.getNotificationChannel(CHANNEL_ALERTS) == null) {
+        if (manager.getNotificationChannel(CHANNEL_ALERTS_V2) == null) {
             NotificationChannel alerts = new NotificationChannel(
-                CHANNEL_ALERTS,
+                CHANNEL_ALERTS_V2,
                 "Aster 提醒",
                 NotificationManager.IMPORTANCE_HIGH
             );
             alerts.setDescription("敏感操作审批、定时提醒与后台任务通知");
+            alerts.setSound(
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+                new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            );
             alerts.enableVibration(true);
+            alerts.setVibrationPattern(new long[]{0, 180, 120, 220});
             manager.createNotificationChannel(alerts);
         }
         if (manager.getNotificationChannel(CHANNEL_ALERTS_SILENT) == null) {

@@ -301,9 +301,51 @@ class PikoApiClient(
         delete("/api/v1/connectors/${enc(slug)}")
     }
 
+    suspend fun getConnectorOAuthConfig(provider: String): ConnectorOAuthConfig =
+        decode(get("/api/v1/connectors/${enc(provider)}/oauth-config"))
+
+    suspend fun putConnectorOAuthConfig(
+        provider: String,
+        clientId: String,
+        clientSecret: String? = null,
+        callbackBaseUrl: String? = null,
+    ): ConnectorOAuthConfig =
+        decode(
+            put(
+                "/api/v1/connectors/${enc(provider)}/oauth-config",
+                PikoJson.encodeToString(
+                    ConnectorOAuthConfigRequest(clientId, clientSecret, callbackBaseUrl)
+                ),
+            )
+        )
+
+    suspend fun completeConnectorOAuth(provider: String, callbackUrl: String): ConnectorOAuthCompleteResponse =
+        decode(
+            post(
+                "/api/v1/connectors/${enc(provider)}/oauth/complete",
+                PikoJson.encodeToString(ConnectorOAuthCompleteRequest(callbackUrl)),
+            )
+        )
+
     /* ---------------- mcp servers ---------------- */
 
     suspend fun listMcpServers(): McpServersResponse = decode(get("/api/v1/mcp/servers"))
+
+    suspend fun createMcpServer(request: McpServerUpsertRequest): McpServerMutationResponse =
+        decode(post("/api/v1/mcp/servers", PikoJson.encodeToString(request)))
+
+    suspend fun updateMcpServer(name: String, request: McpServerUpsertRequest): McpServerMutationResponse =
+        decode(patch("/api/v1/mcp/servers/${enc(name)}", PikoJson.encodeToString(request)))
+
+    suspend fun deleteMcpServer(name: String): McpServerDeleteResponse =
+        decode(delete("/api/v1/mcp/servers/${enc(name)}"))
+
+    suspend fun importMcpServers(rawJson: String): McpImportResponse =
+        decode(post("/api/v1/mcp/servers/import", PikoJson.encodeToString(McpImportRequest(rawJson))))
+
+    /** Dry-run connectivity probe — nothing is persisted server-side. */
+    suspend fun testMcpServer(request: McpServerUpsertRequest): McpTestResponse =
+        decode(post("/api/v1/mcp/servers/test", PikoJson.encodeToString(request)))
 
     suspend fun startMcpOAuth(
         serverName: String,
@@ -335,6 +377,19 @@ class PikoApiClient(
 
     suspend fun revokeSecret(secretId: String): RevokeSecretResponse =
         decode(delete("/api/v1/secrets/${enc(secretId)}"))
+
+    /* ---------------- skills ---------------- */
+
+    suspend fun listSkills(): SkillsListResponse = decode(get("/api/v1/skills"))
+
+    suspend fun getSkill(name: String): SkillDetailResponse =
+        decode(get("/api/v1/skills/${enc(name)}"))
+
+    /** Hot-reload the server-side skill index, then return the fresh list. */
+    suspend fun reloadSkills(): SkillsListResponse = decode(post("/api/v1/skills/reload"))
+
+    suspend fun deleteSkill(name: String): SkillDeleteResponse =
+        decode(delete("/api/v1/skills/${enc(name)}"))
 
     /* ---------------- providers & model routing ---------------- */
 

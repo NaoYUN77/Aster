@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.aster.mobile.AsterEasyTier
 import com.aster.mobile.AsterKeepAliveService
 import com.aster.mobile.AsterSyncWorker
+import com.aster.mobile.PikoSoundPlayer
+import com.aster.mobile.PikoSynthesis
 import com.aster.mobile.net.ApiException
 import com.aster.mobile.net.ApprovalRequestView
 import com.aster.mobile.net.BrowserHandoffView
@@ -74,6 +76,9 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         val themeMode: ThemeMode = ThemeMode.DARK,
         val subagents: List<com.aster.mobile.net.SubagentSnapshot> = emptyList(),
         val automations: com.aster.mobile.net.AutomationsResponse? = null,
+        val skillsVersion: Int = 0,
+        val soundEnabled: Boolean = true,
+        val hapticsEnabled: Boolean = true,
         val toast: String? = null,
     )
 
@@ -92,11 +97,22 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
     private var historyJob: Job? = null
 
     /**
+     * Cursor snapshot taken at (re)subscribe time. Frames arriving with
+     * `id <= sseResumeCursor` are server replays of events that already fired —
+     * they update state but must never re-trigger the audible cues.
+     */
+    @Volatile
+    private var sseResumeCursor: Long = 0
+
+    /**
      * Lazy-by-provider: resolves `api` at each use, so it is safe to touch while
      * CONNECTING (api still null) and always follows the newest connection after
      * a re-pair instead of pinning the first PikoApiClient forever.
      */
     val browserStream = BrowserStreamClient(apiProvider = { api }, scope = viewModelScope)
+
+    /** Foreground cue engine (synthesized bells + haptics) shared by SSE triggers and 试听. */
+    val soundPlayer = PikoSoundPlayer(app)
 
     /** Live REST client for native screens (usage / connectors / providers). Null while unpaired. */
     fun apiClient(): PikoApiClient? = api
@@ -118,6 +134,8 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
             s.copy(
                 themeMode = ThemeMode.fromStorage(uiPrefs.getString(ThemeMode.KEY_THEME_MODE, null)),
                 notifBannerDismissed = uiPrefs.getBoolean(ThemeMode.KEY_NOTIF_BANNER_DISMISSED, false),
+                soundEnabled = soundPlayer.soundEnabled,
+                hapticsEnabled = soundPlayer.hapticsEnabled,
             )
         }
         // SWR: paint the last snapshot immediately, before any network touches glass.
@@ -271,10 +289,11 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
                 keepAlivePrefs.edit().putLong(KEY_LAST_EVENT_ID, id).apply()
             }
         }
+        sseResumeCursor = AsterKeepAliveService.lastEventIdFromPreferences(app)
         val client = PikoSseClient(
             baseUrlProvider = { _ui.value.baseUrl },
             cursorStore = cursorStore,
-            onEvent = { ev, _ -> handleEvent(ev) },
+            onEvent = { ev, id -> handleEvent(ev, id) },
         )
         sse = client
         client.start(viewModelScope)
@@ -284,7 +303,21 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun handleEvent(ev: ServerEvent) {
+    private fun handleEvent(ev: ServerEvent, eventId: Long = 0) {
+        // Replay guard: server replays everything after the durable cursor on
+        // reconnect — state updates are wanted, audible re-notification is not.
+        if (eventId <= 0 || eventId > sseResumeCursor) {
+            when (ev) {
+                is ServerEvent.RequestDone, is ServerEvent.HostMessage ->
+                    soundPlayer.play(PikoSynthesis.SoundCue.REPLY_DONE)
+                is ServerEvent.ApprovalRequested, is ServerEvent.SecretInjectionRequested,
+                is ServerEvent.BrowserHandoffRequested ->
+                    soundPlayer.play(PikoSynthesis.SoundCue.ATTENTION)
+                is ServerEvent.RequestFailed ->
+                    soundPlayer.play(PikoSynthesis.SoundCue.ERROR)
+                else -> Unit
+            }
+        }
         when (ev) {
             is ServerEvent.Snapshot -> {
                 update { s ->
@@ -388,6 +421,8 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
             is ServerEvent.CredentialRequest -> update { it.copy(credentialRequest = ev.request) }
             is ServerEvent.ConnectorChanged -> Unit
             is ServerEvent.McpChanged -> Unit
+            // The skills tab watches this counter to re-pull /api/v1/skills on hot reloads.
+            is ServerEvent.SkillsChanged -> update { it.copy(skillsVersion = it.skillsVersion + 1) }
             is ServerEvent.ProvidersChanged -> refreshModels()
             is ServerEvent.SubagentUpdated -> update { s ->
                 val finished = ev.subagent.status == "done" || ev.subagent.status == "failed" ||
@@ -726,6 +761,19 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
 
     /* ============================ theme & notifications ============================ */
 
+    fun setSoundEnabled(enabled: Boolean) {
+        soundPlayer.soundEnabled = enabled
+        update { it.copy(soundEnabled = enabled) }
+    }
+
+    fun setHapticsEnabled(enabled: Boolean) {
+        soundPlayer.hapticsEnabled = enabled
+        update { it.copy(hapticsEnabled = enabled) }
+    }
+
+    /** Settings 「试听」— always audible, vibration still honors its own toggle. */
+    fun previewSound(cue: PikoSynthesis.SoundCue) = soundPlayer.preview(cue)
+
     fun setThemeMode(mode: ThemeMode) {
         uiPrefs.edit().putString(ThemeMode.KEY_THEME_MODE, mode.storageKey).apply()
         update { it.copy(themeMode = mode) }
@@ -824,6 +872,7 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         sse?.stop()
         browserStream.stop()
+        soundPlayer.close()
         super.onCleared()
     }
 }

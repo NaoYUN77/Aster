@@ -48,6 +48,7 @@ sealed interface ServerEvent {
     data class HostMessage(val message: UiMessage, val source: String?) : ServerEvent
     data object ConnectorChanged : ServerEvent
     data object McpChanged : ServerEvent
+    data object SkillsChanged : ServerEvent
     data class LiveStream(val live: LiveStreamSnapshot) : ServerEvent
     data class CredentialRequest(val request: CredentialRequestView) : ServerEvent
     data class ApprovalRequested(val approval: ApprovalRequestView) : ServerEvent
@@ -178,6 +179,7 @@ object ServerEventParser {
             ?.let { ServerEvent.ProvidersChanged(it.action, it.providerId) } ?: ServerEvent.Ignored(event)
         "connector.changed" -> ServerEvent.ConnectorChanged
         "mcp.changed" -> ServerEvent.McpChanged
+        "skills.changed" -> ServerEvent.SkillsChanged
         "live.stream" -> decode<LiveStreamSnapshot>(data)
             ?.let { ServerEvent.LiveStream(it) } ?: ServerEvent.Ignored(event)
         "host.message" -> decode<HostMessagePayload>(data)
