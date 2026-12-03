@@ -1,15 +1,15 @@
 # 部署与运维手册
 
-本文件是 Aster 部署与运维的**唯一入口文档**：`docs/` 已移除，主机准备、部署、备份与发布校验步骤以本文为准。生产交付统一使用 Docker 镜像 **Aster**（镜像仓库名 `aster`）；服务器只需要 Docker Engine 24+ 和 Compose 2.24.4+，不需要主机 Node.js 或 Go，开发运行仍可用 README 的 npm 命令。原 systemd 部署已退役，迁移见第 9 节。标注【生产机】的步骤必须在生产服务器（139）上执行，其余在构建机或运维机执行。
+本文件是 Aster 部署与运维的**高级手册**。普通用户请直接用仓库根目录的 `./deploy.sh`（远程一键：`curl -fsSL https://raw.githubusercontent.com/NaoYUN77/Aster/main/deploy.sh | bash`）：它覆盖环境检测、Docker 安装引导、模型提供商向导、`.env` 生成、镜像构建（含 Web UI）、健康检查与配对引导；日常运维用 `./deploy.sh update | status | pair | logs | doctor | stop | restart`。本手册保留生产运维细节：镜像交付、Compose 拓扑、卷备份与还原、离线预检、迁移与上线判定。生产交付统一使用 Docker 镜像 **Aster**（镜像仓库名 `aster`）；服务器只需要 Docker Engine 24+ 和 Compose 2.24.4+，不需要主机 Node.js 或 Go，开发运行仍可用 README 的 npm 命令。原 systemd 部署已退役，迁移见第 9 节。标注【生产机】的步骤必须在生产服务器上执行，其余在构建机或运维机执行。
 
 ## 1. 交付物与镜像
 
 | 文件 | 用途 |
 | --- | --- |
-| `docker-compose.yml` | 基础部署：只运行应用，镜像为 `${ASTER_IMAGE:-aster:local}`，不含 `build` |
+| `docker-compose.yml` | 基础部署三服务：`easytier`（组网，唯一公网端口 11010 tcp/udp + 回环发布 Web 端口）、`personal-agent`（应用，`network_mode: service:easytier` 零暴露）、`browser`（按需 Chromium sidecar）；应用镜像 `${ASTER_IMAGE:-aster:local}`，不含 `build` |
 | `docker-compose.build.yml` | 本地构建覆盖：为应用添加 `build: .` |
 
-镜像仓库目前没有发布 Aster 的公共镜像，示例中的 `aster:local` 是本地标签，生产应替换为你自己的镜像仓库引用。资源上限（配置值，不是实测峰值）：`personal-agent` 内存 1 GB、进程/线程 128；停止宽限 45 秒（`stop_grace_period`）。应用容器以 uid 1000 运行，可写卷 `/data`，根文件系统并非只读；镜像内置 Bash、`flock`、npm 和 Node 24.19.0，并设置 `HOME=/data`、`NPM_CONFIG_CACHE=/data/.npm`。
+镜像仓库目前没有发布 Aster 的公共镜像，示例中的 `aster:local` 是本地标签，生产应替换为你自己的镜像仓库引用。资源上限（配置值，不是实测峰值）：`personal-agent` 内存 1 GB、进程/线程 128；停止宽限 45 秒（`stop_grace_period`）。应用容器以 uid 1000 运行，可写卷 `/data`，根文件系统并非只读；镜像内置 Bash、`flock`、npm 和 Node 24.19.0，并设置 `HOME=/data`、`NPM_CONFIG_CACHE=/data/.npm`；多阶段构建同时产出后端 `dist/` 与前端 `web/dist`（`WEB_STATIC_DIR` 默认值），镜像开箱即可服务 Web UI；`--build-arg NPM_REGISTRY=` / `APT_MIRROR=` 可注入国内镜像加速（`deploy.sh --cn-mirror` 走前者）。
 
 ### 同一数据卷的单实例保护
 
@@ -25,7 +25,7 @@ vi .env
 chmod 600 .env
 ```
 
-必填项：`MODEL_PROVIDER`（`src/providers.ts` 注册表内的 id）、`MODEL_ID`（该提供商在 pi-ai 1.7.0 模型目录中的 id）、当前提供商对应的 API key 变量（如 `ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`，其他提供商的 key 留空）。入口固定为 web/http，没有渠道二选一；`WEB_OWNER_ID`、`WEB_PORT` 等 `WEB_*` 全部可选，默认值见 `.env.example`。web 启动前还必须在数据目录里设置一次所有者密码（`npm run web:set-password`，`DATA_DIR` 与部署一致）；这属于 web 入口的上线步骤，本手册尚未定稿，原因和数据目录迁移检查见 [ADR 0002](../../docs/adr/0002-web-is-the-only-entry.md)。**本分支不能按本手册直接部署**：现有生产仍运行旧的 Slack DM 入口。旧版本的 `CHANNEL`、`TELEGRAM_*`、`SLACK_*`、`STYLE_LEARNING` 不再被读取，启动时只打印一次变量名提示。
+必填项：`MODEL_PROVIDER`（`src/providers.ts` 注册表内的 id）、`MODEL_ID`（该提供商在 pi-ai 1.7.0 模型目录中的 id）、当前提供商对应的 API key 变量（如 `ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`，其他提供商的 key 留空）。入口固定为 web/http，没有渠道二选一；访问面由 EasyTier 私网控制：首次启动自动生成 `pairing.json`（network name/secret）并在日志打印 `aster://pair` 配对链接与二维码，客户端粘贴或扫码即可入私网（`./deploy.sh pair` 可随时重打）；旧版 `web-auth.json` 与 `npm run web:set-password` 已废弃。部署在 NAT 后时设 `ASTER_NET_PEER_URL=tcp://<公网IP>:11010` 让配对链接携带中继地址；安全组只需放行 TCP/UDP 11010，Web 端口仅绑定 `127.0.0.1`，绝不要公网暴露。`WEB_OWNER_ID`、`WEB_PORT` 等 `WEB_*` 全部可选，默认值见 `.env.example`；`.env` 中也可写 `ASTER_WEB_PORT` 调整回环发布端口。旧版本的 `CHANNEL`、`TELEGRAM_*`、`SLACK_*`、`STYLE_LEARNING` 不再被读取，启动时只打印一次变量名提示。
 
 只检查键是否存在，不要在终端或日志中回显值：
 
@@ -76,7 +76,7 @@ docker compose logs --tail 50 personal-agent
 docker compose exec personal-agent ls -la /data /data/workspace
 ```
 
-预期日志出现 `Web adapter listening on <host>:<port>; owner <ownerId>; data <dir>`，且无持续报错；**`docker compose ps` 显示 `running` 只表示进程存在，不代表已通过入口验收**。web 入口的验收还需要浏览器/客户端登录、TLS 与端口暴露方式，这些尚未定稿（见 ADR 0002）；本分支不得按本节上线。`web.sqlite`、`agent.sqlite`、`workspace/` 应出现在卷中。
+预期日志出现 `Web adapter listening on <host>:<port>; owner <ownerId>; data <dir>`，且无持续报错；**`docker compose ps` 显示 `running` 只表示进程存在，不代表已通过入口验收**。健康验收：轮询 `curl -fsS http://127.0.0.1:${ASTER_WEB_PORT:-8787}/api/v1/health` 应返回 `{"ok":true}`；随后从日志提取 `aster://pair` 配对链接接入客户端（`./deploy.sh pair` 可重打）。`web.sqlite`、`agent.sqlite`、`workspace/` 应出现在卷中。
 
 ### 生产更新与回滚
 
@@ -200,7 +200,7 @@ docker compose up -d --no-build
 docker compose logs --tail 50 personal-agent
 ```
 
-迁移必须保留：`agent.sqlite` 及其 WAL/SHM（底座会话与执行恢复状态）、`inbox.sqlite` 及其 WAL/SHM（请求消费位置、身份绑定和投递状态）、`workspace/`（记忆和任务文件）、`mcp.json`（可选，MCP 配置）、`mcp-oauth/`（可选，MCP OAuth token 与动态注册信息）、`.npm/`（可选，stdio MCP 缓存）。配置迁移应在启动前完成：MCP 的 `cwd` 改为容器内路径（例如 `/data/workspace`），宿主 `/opt` 或用户目录下的命令不可直接复用、应在派生镜像中安装依赖并更新绝对路径；从 `/etc/personal-agent.env` 摘取 `MODEL_PROVIDER`、`MODEL_ID` 和对应 API key 到 `.env`（旧的 `CHANNEL`、`TELEGRAM_*`、`SLACK_*` 不再读取）；若目标版本是 web-only 分支，还要按 ADR 0002 设置所有者密码；不要复制 `DATA_DIR=/var/lib/personal-agent`（容器内固定 `/data`）；旧 systemd 专用的 `ProtectHome`、`MemoryMax`、`ReadWritePaths` 不再适用，资源限制由 Compose 提供。已有卷名必须保留 `personal-agent-data`；如果旧 Compose 创建的是带项目前缀的卷（如 `<目录名>_personal-agent-data`），把内容复制到显式命名的卷后再启动，不要改名或新建空卷。迁移验收通过并保留一段回滚窗口后，再删除旧 unit 和旧数据目录；在此之前不要删除 `/var/lib/personal-agent`。
+迁移必须保留：`agent.sqlite` 及其 WAL/SHM（底座会话与执行恢复状态）、`inbox.sqlite` 及其 WAL/SHM（请求消费位置、身份绑定和投递状态）、`workspace/`（记忆和任务文件）、`mcp.json`（可选，MCP 配置）、`mcp-oauth/`（可选，MCP OAuth token 与动态注册信息）、`.npm/`（可选，stdio MCP 缓存）。配置迁移应在启动前完成：MCP 的 `cwd` 改为容器内路径（例如 `/data/workspace`），宿主 `/opt` 或用户目录下的命令不可直接复用、应在派生镜像中安装依赖并更新绝对路径；从 `/etc/personal-agent.env` 摘取 `MODEL_PROVIDER`、`MODEL_ID` 和对应 API key 到 `.env`（旧的 `CHANNEL`、`TELEGRAM_*`、`SLACK_*` 不再读取）；web-only 入口无需密码：迁移完成后按第 2 节用 `aster://pair` 配对链接接入；不要复制 `DATA_DIR=/var/lib/personal-agent`（容器内固定 `/data`）；旧 systemd 专用的 `ProtectHome`、`MemoryMax`、`ReadWritePaths` 不再适用，资源限制由 Compose 提供。已有卷名必须保留 `personal-agent-data`；如果旧 Compose 创建的是带项目前缀的卷（如 `<目录名>_personal-agent-data`），把内容复制到显式命名的卷后再启动，不要改名或新建空卷。迁移验收通过并保留一段回滚窗口后，再删除旧 unit 和旧数据目录；在此之前不要删除 `/var/lib/personal-agent`。
 
 ## 10. CI
 
@@ -221,7 +221,7 @@ npm run release:preflight -- \
 
 - 找不到镜像 / `pull access denied`：镜像未构建、未 `load` 或引用写错 —— 核对 `ASTER_IMAGE`，重新分发或拉取。
 - 启动即退出，`Missing configuration`：`.env` 缺项 —— 补齐对应键。
-- 启动即退出，`Web password is not configured`：数据卷里还没有所有者密码 —— 用同一 `DATA_DIR` 运行 `npm run web:set-password`。
+- 健康检查超时、日志无配对横幅：先看 `docker compose logs personal-agent` 是否还在初始化；可用 `./deploy.sh status` / `./deploy.sh pair` 复核。
 - 日志出现 `REMOVED_CONFIG: ...`：`.env` 里还留着旧渠道变量 —— 它们已被忽略，从文件里删掉即可，不影响启动。
 - 启动即退出，`flock` 无法加锁：同一数据卷已有实例 —— 停掉旧容器，不要并行运行。
 - `EACCES` / `Unable to open the database file`：卷内文件属主不是 uid 1000 —— `chown -R 1000:1000 /data`。
@@ -231,6 +231,6 @@ npm run release:preflight -- \
 
 ## 12. 上线判定与验证边界
 
-全部满足才算部署验收完成：配置检查输出 `Configuration OK`；所有者登录后的 web 会话、会话连续、工具调用、记忆跨重启均通过；正常重启、执行中断、强杀三种场景通过；`deliveries.js list` 可用且输出可读；未触发 OOM、重启次数稳定；备份归档包含 SQLite、WAL、`workspace/` 和 `mcp-oauth/`、整卷还原演练成功；日志中没有凭据或完整消息内容。
+全部满足才算部署验收完成：配置检查输出 `Configuration OK`；配对接入后的 web 会话、会话连续、工具调用、记忆跨重启均通过；正常重启、执行中断、强杀三种场景通过；`deliveries.js list` 可用且输出可读；未触发 OOM、重启次数稳定；备份归档包含 SQLite、WAL、`workspace/` 和 `mcp-oauth/`、整卷还原演练成功；日志中没有凭据或完整消息内容。
 
 仓库里能核对的范围：应用镜像可构建、基础 Compose 与 build 覆盖可渲染、主机测试和 GitHub Actions 的单服务拓扑通过。**拓扑不覆盖真实渠道／模型链路，离线预检退出 0 不构成上线授权。** 上面的清单是可选核对项，未勾选不否定已部署；生产事实以所有者确认为准。
