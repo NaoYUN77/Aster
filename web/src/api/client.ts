@@ -58,8 +58,16 @@ export function createApiClient(options: ApiConfig): ApiClient {
   });
 }
 
+// openapi-fetch client 是纯无状态封装：按 baseUrl 缓存单例，避免每条 API
+// 调用都重新构造 Headers 闭包与路径映射。
+let cachedClient: { baseUrl: string; client: ApiClient } | null = null;
+
 function api(): ApiClient {
-  return createApiClient(config);
+  const baseUrl = config.baseUrl.replace(/\/+$/, "");
+  if (cachedClient === null || cachedClient.baseUrl !== baseUrl) {
+    cachedClient = { baseUrl, client: createApiClient(config) };
+  }
+  return cachedClient.client;
 }
 
 type FetchResult<T> = {

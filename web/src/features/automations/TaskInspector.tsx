@@ -755,8 +755,12 @@ export function TaskInspector({
   const [dragging, setDragging] = useState(false);
   const dragStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
 
+  const prevOpenRef = useRef(open);
   useEffect(() => {
-    if (open) void query.refetch();
+    // 只在 open 从 false→true 切换时按需拉新；首次挂载（桌面常驻侧栏）
+    // 不再无条件 refetch——React Query 自身的 staleTime/fetch 策略已覆盖。
+    if (open && !prevOpenRef.current) void query.refetch();
+    prevOpenRef.current = open;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 

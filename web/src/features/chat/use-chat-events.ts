@@ -23,6 +23,7 @@ import { useSubagentStore } from "@/store/subagents";
 import { useConnectionStore } from "@/store/connection";
 import { useCredentialStore } from "@/store/credential";
 import { useNotificationStore } from "@/store/notifications";
+import { createLiveStreamBatcher } from "./live-stream-batch";
 import { reduceQueue } from "./queue-state";
 
 /**
@@ -34,7 +35,13 @@ export function useChatEvents(): void {
   const [wakeTick, setWakeTick] = useState(0);
 
   useEffect(() => {
-    const poke = () => setWakeTick((tick) => tick + 1);
+    // 切回前台/恢复网络时：若 SSE 仍处 open，连接本身健康（半开连接由 40s
+    // 心跳看门狗兜底），不必强杀重建——否则每次回到 App 都会闪「正在连接
+    // 实时通道…」并触发一轮无效的重连+全量刷新。
+    const poke = () => {
+      if (useChatStore.getState().sseState === "open") return;
+      setWakeTick((tick) => tick + 1);
+    };
     const onVisible = () => {
       if (document.visibilityState === "visible") poke();
     };
@@ -110,6 +117,24 @@ export function useChatEvents(): void {
         });
     };
 
+    // SSE open 后 snapshot.queue / queue.changed 通常几毫秒内就到；先等 800ms，
+    // 期间若已拿到权威快照就取消兜底 GET /queue，省一次多余请求。
+    const scheduleQueueFallback = () => {
+      const timer = window.setTimeout(() => {
+        timers.delete(timer);
+        if (!snapshotQueueSeen && !queueEventSeen) refreshQueue();
+      }, 800);
+      timers.add(timer);
+    };
+
+    // 高频 live.stream：rAF 合批，每帧至多写一次 store；请求收尾前
+    // cancel() 丢弃未落盘帧，防止延迟帧把已结束的流重新写回。
+    const liveBatcher = createLiveStreamBatcher((live) =>
+      useChatStore.getState().setLiveStream(live),
+    );
+    const scheduleLiveWrite = liveBatcher.schedule;
+    const cancelLiveBatch = liveBatcher.cancel;
+
     const historyKey = ["messages", baseUrl] as const;
     const modelKey = modelsQueryKey(baseUrl);
 
@@ -135,6 +160,8 @@ export function useChatEvents(): void {
 
       switch (event.type) {
         case "snapshot": {
+          // 快照是全量权威状态：先丢弃排队的合批帧，防止旧 live 覆盖快照。
+          cancelLiveBatch();
           if (event.activeRequest) {
             const activeStatus =
               event.activeRequest.status === "queued" ? "queued" : "running";
@@ -235,11 +262,12 @@ export function useChatEvents(): void {
         }
 
         case "live.stream": {
-          chat.setLiveStream(event.live);
+          scheduleLiveWrite(event.live);
           break;
         }
 
         case "request.done": {
+          cancelLiveBatch();
           const state = useChatStore.getState();
           state.clearLiveStream();
           state.addLiveMessage(event.message);
@@ -261,6 +289,7 @@ export function useChatEvents(): void {
         }
 
         case "request.failed": {
+          cancelLiveBatch();
           const state = useChatStore.getState();
           state.clearLiveStream();
           state.updateByRequestId(event.requestId, { status: "failed" });
@@ -285,6 +314,7 @@ export function useChatEvents(): void {
         }
 
         case "request.aborted": {
+          cancelLiveBatch();
           const state = useChatStore.getState();
           state.clearLiveStream();
           const queued =
@@ -535,7 +565,7 @@ export function useChatEvents(): void {
       onOpen: () => {
         snapshotQueueSeen = false;
         queueEventSeen = false;
-        refreshQueue();
+        scheduleQueueFallback();
         if (openedOnce) {
           void queryClient.invalidateQueries({ queryKey: historyKey });
           void queryClient.invalidateQueries({ queryKey: modelKey });
@@ -558,6 +588,7 @@ export function useChatEvents(): void {
 
     return () => {
       controller.abort();
+      cancelLiveBatch();
       for (const timer of timers) window.clearTimeout(timer);
       timers.clear();
     };

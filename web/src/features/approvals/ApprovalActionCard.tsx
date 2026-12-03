@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
-import asterIdleUrl from "@/assets/companion/aster-idle.png";
+import { PikoLogo } from "@/components/PikoLogo";
 import {
   resolveApproval,
   type ApprovalDecision,
@@ -317,12 +317,7 @@ export function MainApprovalInline() {
 
   return (
     <div className="animate-fade-up flex items-start gap-2.5" role="region" aria-label="主对话敏感操作审批">
-      <img
-        src={asterIdleUrl}
-        alt="Aster"
-        className="mt-1 size-7 shrink-0 select-none object-contain"
-        draggable={false}
-      />
+      <PikoLogo mode="idle" size={28} className="mt-1 shrink-0 select-none text-foreground" />
       <div className="min-w-0 flex-1 max-w-xl">
         <ApprovalCapsuleItem approvals={mainApprovals} defaultExpanded={false} />
       </div>

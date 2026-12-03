@@ -507,13 +507,24 @@ export async function subscribeBrowserStream(options: BrowserStreamHandlers): Pr
     };
     armWatchdog();
 
+    // 只规范化新解码的 chunk（tailCR 处理 \r\n 跨 chunk 边界），
+    // 避免对整段 buffer 反复 O(N²) 重分配。
+    let tailCR = false;
     try {
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
         armWatchdog();
-        buffer += decoder.decode(value, { stream: true });
-        buffer = buffer.replace(/\r\n/g, "\n");
+        let chunk = decoder.decode(value, { stream: true });
+        if (tailCR) {
+          chunk = `\r${chunk}`;
+          tailCR = false;
+        }
+        if (chunk.endsWith("\r")) {
+          tailCR = true;
+          chunk = chunk.slice(0, -1);
+        }
+        buffer += chunk.replace(/\r\n/g, "\n");
 
         let boundary = buffer.indexOf("\n\n");
         while (boundary !== -1) {

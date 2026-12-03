@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { memo, useState, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
@@ -131,12 +131,15 @@ const components: Components = {
   del: ({ children }) => <del className="text-muted-foreground line-through">{children}</del>,
 };
 
-export function Markdown({ text }: { text: string }) {
+// 提升为模块级常量：避免每次渲染新建数组导致 ReactMarkdown 重建插件管线。
+const REMARK_PLUGINS = [remarkGfm];
+
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className="text-[14.5px] leading-[1.7] text-foreground/95 [overflow-wrap:anywhere]">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={components}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} skipHtml components={components}>
         {text}
       </ReactMarkdown>
     </div>
   );
-}
+});
