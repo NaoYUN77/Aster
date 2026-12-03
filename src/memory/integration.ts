@@ -89,6 +89,7 @@ import {
   type SummaryModelSource,
 } from "./compaction.js";
 import { buildActivityDigest, type ActivitySource } from "./activity.js";
+import { planToolResultPruning, pruneRequestId, TOOL_PRUNE_ENTRY_KIND, toolPruneWrite } from "./pruning.js";
 
 export type MemoryIntegrationOptions = {
   /** Host data root; activity and dream state live under it. */
@@ -153,6 +154,10 @@ export type MemoryLogEvent = {
   /** A short content digest (prefix fingerprint, memory hash) when an event reports identity. */
   readonly digest?: string;
   readonly durationMs?: number;
+  /** A `memory.prune` event's fold size: how many results folded and how much text was saved. */
+  readonly prunedCount?: number;
+  readonly savedChars?: number;
+  readonly savedTokensEst?: number;
 };
 
 export type PreparedRequest =
@@ -359,6 +364,27 @@ export class MemoryIntegration {
       cycle = scanCycle(view.entries);
       compactable = compactableTokens(view, this.#options.budget.recentVerbatimTokens);
       this.#log({ event: "memory.prepare", conversationId: root.id, requestId: request.requestId, action: "facts-restart" });
+    }
+    // Stale oversized tool outputs fold in one batched write once the recoverable total crosses
+    // the batch bound — folding rewrites old content, so it must land rarely to keep the request
+    // prefix stable. The plan below then measures the pruned context.
+    const prune = planToolResultPruning(view);
+    if (prune !== undefined) {
+      const tokensBefore = measureRequest(view.messages);
+      const submission = await root.submit(
+        { type: "write", entry: toolPruneWrite(prune), requestId: pruneRequestId(request.requestId, prune) },
+        context,
+      );
+      if ((await submission.status(context)).status === "done") {
+        view = await root.context(context);
+        cycle = scanCycle(view.entries);
+        compactable = compactableTokens(view, this.#options.budget.recentVerbatimTokens);
+        this.#log({
+          event: "memory.prune", conversationId: root.id, requestId: request.requestId,
+          action: "folded", prunedCount: prune.candidates.length, savedChars: prune.savedChars,
+          savedTokensEst: Math.max(0, tokensBefore - measureRequest(view.messages)),
+        });
+      }
     }
     const plan = planRequest({
       budget: this.#options.budget,
@@ -768,7 +794,7 @@ function compactableTokens(
   let compactable = 0;
   for (let index = view.entries.length - 1; index >= 0; index -= 1) {
     const entry = view.entries[index]!;
-    if (entry.kind === "pi.compaction" || entry.kind === CYCLE_SNAPSHOT_KIND || entry.kind === REVISION_PROJECTION_KIND || entry.kind === CORE_MEMORY_PROJECTION_KIND || entry.kind === "pi.reset") continue;
+    if (entry.kind === "pi.compaction" || entry.kind === CYCLE_SNAPSHOT_KIND || entry.kind === REVISION_PROJECTION_KIND || entry.kind === CORE_MEMORY_PROJECTION_KIND || entry.kind === "pi.reset" || entry.kind === TOOL_PRUNE_ENTRY_KIND) continue;
     const tokens = estimateTextTokens(messageText(view.contributions[index] ?? []));
     if (tail < recentVerbatimTokens) tail += tokens;
     else compactable += tokens;

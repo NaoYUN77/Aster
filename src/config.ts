@@ -16,6 +16,7 @@ import {
   MEMORY_BUDGET_DEFAULTS,
   MemoryBudgetSchema,
   MemoryError,
+  SOFT_CONTEXT_CAP_TOKENS_DEFAULT,
   type MemoryBudget,
 } from "./memory/contracts.js";
 
@@ -888,6 +889,7 @@ export function readMemoryConfig(env: NodeJS.ProcessEnv = process.env): MemoryCo
     narrativeTokens: memoryInteger(env, "MEMORY_NARRATIVE_TOKENS", MEMORY_BUDGET_DEFAULTS.narrativeTokens, 128, 262_144),
     instructionsTokens: memoryInteger(env, "MEMORY_INSTRUCTIONS_TOKENS", MEMORY_BUDGET_DEFAULTS.instructionsTokens, 256, 1_048_576),
     evaluateAfterUserTurns: memoryInteger(env, "MEMORY_EVALUATE_AFTER_USER_TURNS", MEMORY_BUDGET_DEFAULTS.evaluateAfterUserTurns, 1, 1_000),
+    softContextCapTokens: memoryInteger(env, "MEMORY_SOFT_CONTEXT_CAP_TOKENS", SOFT_CONTEXT_CAP_TOKENS_DEFAULT, 1_024, 1_048_576),
   };
   try {
     assertSchema<MemoryBudget>(MemoryBudgetSchema, budget, "invalid-input");
