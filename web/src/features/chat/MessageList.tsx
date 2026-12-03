@@ -148,7 +148,6 @@ export function MessageList({
   activeModelLabel,
   liveStream = null,
   liveStreamStartedAt = null,
-  sseState,
   onRetryMessage,
   inspectorOpen = false,
   hasTopBanner = false,
@@ -266,15 +265,6 @@ export function MessageList({
 
   return (
     <div className="relative flex h-full min-h-0 flex-col">
-      {(sseState === "reconnecting" || sseState === "connecting") && (
-        <div className="pointer-events-none absolute inset-x-0 top-14 z-20 flex justify-center">
-          <div className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-attention-border bg-attention-bg px-3 py-1 text-[11px] font-medium text-attention backdrop-blur">
-            <Spinner className="size-3" />
-            {sseState === "connecting" ? "正在连接实时通道…" : "连接中断，正在重连…"}
-          </div>
-        </div>
-      )}
-
       {showBrowserDock && (
         <div
           data-browser-dock-pinned="true"

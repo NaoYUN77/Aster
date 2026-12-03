@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { userFacingMessage } from "@/api/errors";
+import { Spinner } from "@/components/ui/spinner";
 import {
   TaskInspector,
   type InspectorSection,
@@ -23,7 +24,6 @@ import {
   INSPECTOR_DEFAULT_WIDTH_PX,
   INSPECTOR_PIN_MIN_VIEWPORT_PX,
   INSPECTOR_WIDTH_STORAGE_KEY,
-  chatColumnClass,
   clampInspectorWidth,
   resolveInspectorMaxWidth,
   resolveInspectorWidth,
@@ -147,12 +147,6 @@ export function ChatPage() {
           onOpenMobileInspector={() => setMobileInspectorOpen(true)}
         />
 
-        {notifyBannerVisible && (
-          <div className="z-10 shrink-0 border-b border-hairline/80 bg-stage pt-12 md:pt-[52px]">
-            <NotificationPromptBanner className={chatColumnClass(true, "banner")} />
-          </div>
-        )}
-
         <main className="relative min-h-0 min-w-0 flex-1">
           <MessageList
             messages={messages}
@@ -170,7 +164,7 @@ export function ChatPage() {
             sseState={sseState}
             onRetryMessage={(message) => void retry(message)}
             inspectorOpen={isInspectorPinned || mobileInspectorOpen}
-            hasTopBanner={notifyBannerVisible}
+            hasTopBanner={false}
           />
         </main>
 
@@ -182,6 +176,28 @@ export function ChatPage() {
           onCancel={cancel}
           inspectorOpen={isInspectorPinned || mobileInspectorOpen}
         />
+
+        {(sseState === "reconnecting" || sseState === "connecting" || notifyBannerVisible) && (
+          <div
+            data-composer-capsules="true"
+            className="z-10 shrink-0 bg-stage"
+          >
+            <div className="mx-auto flex w-full max-w-[780px] flex-col gap-1.5 px-3 pb-1.5 pt-1 sm:px-5 lg:px-6">
+              {(sseState === "reconnecting" || sseState === "connecting") && (
+                <div className="flex justify-center">
+                  <div
+                    data-sse-status-capsule="true"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-attention-border bg-attention-bg px-3 py-1 text-[11px] font-medium text-attention backdrop-blur"
+                  >
+                    <Spinner className="size-3" />
+                    {sseState === "connecting" ? "正在连接实时通道…" : "连接中断，正在重连…"}
+                  </div>
+                </div>
+              )}
+              {notifyBannerVisible && <NotificationPromptBanner />}
+            </div>
+          </div>
+        )}
 
         <Composer
           onSend={send}
