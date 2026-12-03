@@ -21,6 +21,7 @@ export type SseEventName =
   | "host.message"
   | "connector.changed"
   | "mcp.changed"
+  | "skills.changed"
   | "credential.request"
   | "approval.requested"
   | "approval.resolved"

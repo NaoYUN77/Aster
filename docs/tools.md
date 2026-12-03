@@ -108,7 +108,7 @@
 
 ### 连接器 provider 工具（全部 deferred，经 `tool_search` 发现）
 
-`CONNECTORS_ENABLED=1` 时注册。OAuth 连接在客户端 UI 里授权（github / gmail / outlook / linear / notion / google_calendar / google_drive），另支持 `mcp_stdio` 本地连接器（命令须经 `CONNECTOR_STDIO_ALLOWLIST` 白名单）。调用时凭据由服务端注入上游，工具参数/结果/错误里不出现凭据。
+`CONNECTORS_ENABLED=1` 时注册。OAuth 连接在客户端 UI 里授权（github / gmail / outlook / linear / notion / google_calendar / google_drive / feishu / slack / discord / spotify），另支持 `mcp_stdio` 本地连接器（命令须经 `CONNECTOR_STDIO_ALLOWLIST` 白名单）。调用时凭据由服务端注入上游，工具参数/结果/错误里不出现凭据。
 
 | Provider | 读工具（`read`） | 写工具（`write`，触发审批门评估） |
 | --- | --- | --- |
@@ -119,13 +119,27 @@
 | Notion | `connector_notion_search`、`connector_notion_get_page` | `connector_notion_create_page`、`connector_notion_append_blocks` |
 | Google Calendar | `connector_google_calendar_list_events`、`connector_google_calendar_get_event` | `connector_google_calendar_create_event`、`connector_google_calendar_update_event` |
 | Google Drive | `connector_google_drive_search_files`、`connector_google_drive_get_file` | `connector_google_drive_create_file`、`connector_google_drive_update_file` |
+| 飞书 | `connector_feishu_list_chats`、`connector_feishu_get_messages`、`connector_feishu_read_doc`、`connector_feishu_list_events` | `connector_feishu_send_message`、`connector_feishu_update_message`、`connector_feishu_create_doc`、`connector_feishu_update_doc`、`connector_feishu_create_event`、`connector_feishu_update_event` |
+| Slack | `connector_slack_list_channels`、`connector_slack_get_messages` | `connector_slack_send_message`、`connector_slack_update_message`、`connector_slack_delete_message` |
+| Discord | `connector_discord_list_guilds`、`connector_discord_list_channels`、`connector_discord_get_messages` | `connector_discord_send_message`、`connector_discord_update_message`、`connector_discord_delete_message` |
+| Spotify | `connector_spotify_search`、`connector_spotify_get_playback`、`connector_spotify_list_playlists` | `connector_spotify_control_playback`、`connector_spotify_create_playlist`、`connector_spotify_update_playlist` |
 
 ### MCP 接入
 
 - 配置文件 `DATA_DIR/mcp.json`（`MCP_CONFIG` 可换路径）：stdio 与 HTTP 两种 transport。
+- 运行时经 `GET/POST/PATCH/DELETE /api/v1/mcp/servers`、`/api/v1/mcp/servers/import`、`/api/v1/mcp/servers/test` 增删改查并原子写盘热重载，广播 `mcp.changed`，无需重启。
 - 远程 HTTP server 的 OAuth 走 `npm run mcp:auth`（或 web UI），token 存 `mcp-oauth/<server>.json`（属主 0600）。
 - 连接失败不阻塞启动：server 标记 unavailable，其工具调用返回固定错误码；恢复后自动重连并刷新声明。
 - 子代理可继承 MCP 工具（经 `extraTools` 提权）；`mcp_stdio` 本地连接器的命令白名单由 `CONNECTOR_STDIO_ALLOWLIST` 限定。
+
+### Skills 管理
+
+- `GET /api/v1/skills`、`GET /api/v1/skills/:name`、`POST /api/v1/skills/reload`、`DELETE /api/v1/skills/:name`：技能索引的查看、热重载与安全移除（realpath 限定在 skills 根目录内），广播 `skills.changed`。
+
+### 连接器 OAuth 应用配置
+
+- `GET/PUT /api/v1/connectors/:provider/oauth-config`：查看（脱敏）与保存各 provider 的 OAuth 应用凭据；存入数据目录加密文件（0600），优先于环境变量/secret 文件。
+- `POST /api/v1/connectors/:provider/oauth/complete`：粘贴浏览器回调 URL（或 `{code,state}`）手动完成授权，与系统回调同一换票路径。
 
 ## 统计
 
@@ -137,6 +151,6 @@
 | 浏览器（子代理授予） | — | 10 | 10 |
 | 常驻任务/提醒/事件 | 13 | — | 13 |
 | 技能/子代理/凭据/tool_search | 10 | — | 10 |
-| 连接器 | 1 | 35 | 36 |
+| 连接器 | 1 | 62 | 63 |
 | MCP | 按 pin | 按配置 | 动态 |
-| **内置合计** | **34**（tool_search/connector_list 按条件注册） | **45 + MCP** | **79 + MCP** |
+| **内置合计** | **34**（tool_search/connector_list 按条件注册） | **72 + MCP** | **106 + MCP** |

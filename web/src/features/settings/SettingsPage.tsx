@@ -8,6 +8,7 @@ import {
   Copy,
   Link2,
   Menu,
+  Play,
   PlugZap,
   Server,
   Smartphone,
@@ -27,8 +28,10 @@ import {
   requestAndroidBatteryExemption,
   type AndroidKeepAliveStatus,
 } from "@/lib/android-keepalive";
+import { parsePairLink, type PairLink } from "@/lib/pair-link";
 import { isCapacitor, isNative, isTauri, platformLabel } from "@/lib/platform";
-import { playCue } from "@/lib/sound";
+import { playCue, type SoundCue } from "@/lib/sound";
+import { storageGet } from "@/lib/storage";
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/store/auth";
 import { useChatStore } from "@/store/chat";
@@ -118,6 +121,23 @@ export function SettingsPage() {
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [keepAliveStatus, setKeepAliveStatus] = useState<AndroidKeepAliveStatus | null>(null);
+  const [pairInfo, setPairInfo] = useState<PairLink | null>(null);
+
+  // EasyTier 配对连接时 baseUrl 是本地 127.0.0.1 转发口，主显示要换成真实 Peer 节点。
+  useEffect(() => {
+    let active = true;
+    void storageGet("pairLink").then((stored) => {
+      if (!active) return;
+      const parsed = stored ? parsePairLink(stored) : null;
+      setPairInfo(parsed?.ok === true ? parsed.params : null);
+    });
+    return () => {
+      active = false;
+    };
+  }, [baseUrl]);
+
+  const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(baseUrl);
+  const peerDisplay = pairInfo !== null && isLoopback ? pairInfo : null;
 
   useEffect(() => {
     if (!isCapacitor()) return;
@@ -257,14 +277,16 @@ export function SettingsPage() {
               <div className="space-y-3.5">
                 <div>
                   <span className="mb-1.5 block text-[11.5px] font-medium text-text-muted">
-                    当前网关地址
+                    当前节点
                   </span>
                   <div className="flex items-center gap-2 rounded-xl border border-border bg-shell px-2.5 py-2">
                     <code
                       className="min-w-0 flex-1 truncate font-mono text-xs text-foreground"
-                      title={baseUrl || "同源直连"}
+                      title={peerDisplay ? `${peerDisplay.peerUrl}` : baseUrl || "同源直连"}
                     >
-                      {baseUrl || "同源直连"}
+                      {peerDisplay
+                        ? peerDisplay.peerUrl
+                        : baseUrl || "同源直连"}
                     </code>
                     {baseUrl && (
                       <button
@@ -292,6 +314,11 @@ export function SettingsPage() {
                       测试连接
                     </Button>
                   </div>
+                  {peerDisplay && (
+                    <p className="mt-1.5 font-mono text-[11px] leading-relaxed text-online">
+                      网络 {peerDisplay.networkName} · Peer {peerDisplay.peerUrl}
+                    </p>
+                  )}
                 </div>
 
                 {testResult && (
@@ -377,6 +404,26 @@ export function SettingsPage() {
                     <p className="mt-0.5 text-xs leading-relaxed text-text-muted">
                       审批请求、授权完成或异常时播放轻提示音
                     </p>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { cue: "success", label: "完成" },
+                          { cue: "attention", label: "提醒" },
+                          { cue: "error", label: "失败" },
+                        ] as Array<{ cue: SoundCue; label: string }>
+                      ).map((item) => (
+                        <button
+                          key={item.cue}
+                          type="button"
+                          disabled={muted}
+                          onClick={() => playCue(item.cue)}
+                          className="inline-flex h-7 items-center gap-1 rounded-full border border-border bg-shell px-2.5 text-[11.5px] font-medium text-text-secondary transition-colors hover:bg-selected hover:text-foreground disabled:opacity-50"
+                        >
+                          <Play className="size-3" />
+                          试听 · {item.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                   <button
                     type="button"

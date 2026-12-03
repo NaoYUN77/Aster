@@ -19,6 +19,8 @@ import { ModelSelectionError, type ModelSelectionService } from "../model-contro
 import { ConnectorError, connectorCode, safeConnectorMessage } from "../connectors/errors.js";
 import type { ConnectorService } from "../connectors/service.js";
 import { McpOAuthServiceError, type McpOAuthService } from "../mcp-oauth-service.js";
+import { McpManagerError, type McpManager } from "../mcp-manager.js";
+import { SkillError, type SkillIndex } from "../skills.js";
 import type { BrowserSessionManager, ScreencastFrame } from "../browser/session-manager.js";
 import type { BrowserCursorTelemetry, BrowserHandoffResolveInput, BrowserHandoffView, BrowserInputEvent, BrowserStatusSnapshot } from "../browser/types.js";
 import { acceptWebSocketUpgrade, rejectUpgrade, type WsConnection } from "../browser/ws-stream.js";
@@ -89,6 +91,10 @@ export type WebServerOptions = {
   readonly modelVersion: () => number;
   readonly connectors?: ConnectorService;
   readonly mcpOAuth?: McpOAuthService;
+  /** Runtime MCP server CRUD + hot reload; when absent the list route falls back to mcpOAuth. */
+  readonly mcpManager?: McpManager;
+  /** Installed skills index + its on/off flag; display and management routes. */
+  readonly skills?: { readonly index: SkillIndex; readonly enabled: boolean };
   readonly approvals?: ApprovalService;
   readonly subagents?: Pick<SubagentManager, "listSnapshots" | "cancel">;
   readonly usageLedger?: UsageLedger;
@@ -165,6 +171,21 @@ function mcpOAuthReply(error: unknown, reply: FastifyReply) {
     return reply.code(error.httpStatus).send(errorBody(error.code, error.message));
   }
   return reply.code(502).send(errorBody("MCP_OAUTH_FAILED", "MCP OAuth sign-in failed"));
+}
+
+function mcpManagerReply(error: unknown, reply: FastifyReply) {
+  if (error instanceof McpManagerError) {
+    return reply.code(error.status).send(errorBody(error.code, error.message));
+  }
+  return reply.code(500).send(errorBody("MCP_FAILED", "MCP operation failed"));
+}
+
+function skillReply(error: unknown, reply: FastifyReply) {
+  if (error instanceof SkillError) {
+    const status = error.code === "SKILL_NOT_FOUND" ? 404 : error.code === "SKILL_TOO_LARGE" ? 413 : 400;
+    return reply.code(status).send(errorBody(error.code, error.message));
+  }
+  return reply.code(500).send(errorBody("SKILL_FAILED", "skill operation failed"));
 }
 
 function isSafeRedirectUrl(raw: string): boolean {
@@ -670,10 +691,121 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     }
   });
 
-  // ------------------------------------------------------------------ mcp oauth
-  app.get("/api/v1/mcp/servers", async () => ({
-    items: options.mcpOAuth === undefined ? [] : await options.mcpOAuth.listServers(),
-  }));
+  /** Masked OAuth-app view for one provider; the client secret never leaves the server. */
+  app.get("/api/v1/connectors/:provider/oauth-config", async (request, reply) => {
+    if (options.connectors === undefined) {
+      return reply.code(503).send(errorBody("CONNECTORS_DISABLED", "connectors are not enabled"));
+    }
+    const { provider } = request.params as { provider: string };
+    try {
+      return await options.connectors.oauthConfig(provider);
+    } catch (error) {
+      return connectorReply(error, reply);
+    }
+  });
+
+  /** Store a provider's OAuth app credentials; stored values win over provisioned secret files. */
+  app.put("/api/v1/connectors/:provider/oauth-config", async (request, reply) => {
+    if (options.connectors === undefined) {
+      return reply.code(503).send(errorBody("CONNECTORS_DISABLED", "connectors are not enabled"));
+    }
+    const { provider } = request.params as { provider: string };
+    try {
+      return await options.connectors.setOAuthConfig(provider, request.body);
+    } catch (error) {
+      return connectorReply(error, reply);
+    }
+  });
+
+  /**
+   * Manual completion for installs without a public callback: the user pastes the URL the
+   * provider redirected to (or code/state directly) and the session lookup + exchange run exactly
+   * as the redirect route does.
+   */
+  app.post("/api/v1/connectors/:provider/oauth/complete", async (request, reply) => {
+    if (options.connectors === undefined) {
+      return reply.code(503).send(errorBody("CONNECTORS_DISABLED", "connectors are not enabled"));
+    }
+    const { provider } = request.params as { provider: string };
+    try {
+      const connection = await options.connectors.completeOAuthUrl(provider, request.body);
+      return { connection: connectorView(connection) };
+    } catch (error) {
+      return connectorReply(error, reply);
+    }
+  });
+
+  // ------------------------------------------------------------------ mcp servers
+  app.get("/api/v1/mcp/servers", async (request, reply) => {
+    if (options.mcpManager !== undefined) {
+      try {
+        return await options.mcpManager.list();
+      } catch (error) {
+        return mcpManagerReply(error, reply);
+      }
+    }
+    return { items: options.mcpOAuth === undefined ? [] : await options.mcpOAuth.listServers() };
+  });
+
+  app.post("/api/v1/mcp/servers", async (request, reply) => {
+    if (options.mcpManager === undefined) {
+      return reply.code(503).send(errorBody("MCP_DISABLED", "MCP 管理未启用"));
+    }
+    try {
+      const result = await options.mcpManager.create(request.body);
+      return reply.code(201).send(result);
+    } catch (error) {
+      return mcpManagerReply(error, reply);
+    }
+  });
+
+  app.patch("/api/v1/mcp/servers/:name", async (request, reply) => {
+    if (options.mcpManager === undefined) {
+      return reply.code(503).send(errorBody("MCP_DISABLED", "MCP 管理未启用"));
+    }
+    const { name } = request.params as { name: string };
+    try {
+      return await options.mcpManager.update(name, request.body);
+    } catch (error) {
+      return mcpManagerReply(error, reply);
+    }
+  });
+
+  app.delete("/api/v1/mcp/servers/:name", async (request, reply) => {
+    if (options.mcpManager === undefined) {
+      return reply.code(503).send(errorBody("MCP_DISABLED", "MCP 管理未启用"));
+    }
+    const { name } = request.params as { name: string };
+    try {
+      return await options.mcpManager.remove(name);
+    } catch (error) {
+      return mcpManagerReply(error, reply);
+    }
+  });
+
+  app.post("/api/v1/mcp/servers/import", async (request, reply) => {
+    if (options.mcpManager === undefined) {
+      return reply.code(503).send(errorBody("MCP_DISABLED", "MCP 管理未启用"));
+    }
+    const body = request.body as { rawJson?: unknown } | undefined;
+    try {
+      return await options.mcpManager.importServers(body?.rawJson);
+    } catch (error) {
+      return mcpManagerReply(error, reply);
+    }
+  });
+
+  /** Dry-run connectivity probe; validates and probes without touching mcp.json or the host. */
+  app.post("/api/v1/mcp/servers/test", async (request, reply) => {
+    if (options.mcpManager === undefined) {
+      return reply.code(503).send(errorBody("MCP_DISABLED", "MCP 管理未启用"));
+    }
+    try {
+      return await options.mcpManager.test(request.body);
+    } catch (error) {
+      return mcpManagerReply(error, reply);
+    }
+  });
 
   app.post("/api/v1/mcp/servers/:name/oauth/start", async (request, reply) => {
     if (options.mcpOAuth === undefined) {
@@ -760,6 +892,71 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       });
     } catch (error) {
       return mcpOAuthReply(error, reply);
+    }
+  });
+
+  // ------------------------------------------------------------------ skills
+  const skillsView = async () => {
+    const skills = options.skills;
+    if (skills === undefined) {
+      return { enabled: false, dir: "", items: [] as const };
+    }
+    return { enabled: skills.enabled, dir: skills.index.root, items: await skills.index.items() };
+  };
+
+  app.get("/api/v1/skills", async (_request, reply) => {
+    try {
+      return await skillsView();
+    } catch (error) {
+      return skillReply(error, reply);
+    }
+  });
+
+  /** One skill's full SKILL.md body plus bundled-file list; name lookup and confinement live in the index. */
+  app.get("/api/v1/skills/:name", async (request, reply) => {
+    if (options.skills === undefined) {
+      return reply.code(404).send(errorBody("SKILL_NOT_FOUND", "no skill has that name"));
+    }
+    const { name } = request.params as { name: string };
+    try {
+      const skill = await options.skills.index.load(name);
+      return {
+        name: skill.name,
+        description: skill.description,
+        body: skill.body,
+        files: skill.files,
+        updatedAt: skill.updatedAt,
+      };
+    } catch (error) {
+      return skillReply(error, reply);
+    }
+  });
+
+  app.post("/api/v1/skills/reload", async (_request, reply) => {
+    if (options.skills === undefined) {
+      return reply.code(503).send(errorBody("SKILLS_DISABLED", "skills are not enabled"));
+    }
+    try {
+      await options.skills.index.reload();
+      hub.broadcast("skills.changed", {});
+      return await skillsView();
+    } catch (error) {
+      return skillReply(error, reply);
+    }
+  });
+
+  app.delete("/api/v1/skills/:name", async (request, reply) => {
+    if (options.skills === undefined) {
+      return reply.code(503).send(errorBody("SKILLS_DISABLED", "skills are not enabled"));
+    }
+    const { name } = request.params as { name: string };
+    try {
+      await options.skills.index.remove(name);
+      hub.broadcast("skills.changed", { deleted: name });
+      const view = await skillsView();
+      return { deleted: true, name, items: view.items };
+    } catch (error) {
+      return skillReply(error, reply);
     }
   });
 

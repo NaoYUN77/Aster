@@ -20,7 +20,7 @@ function remote(overrides: Partial<Connector> & Pick<Connector, "id">): Connecto
 }
 
 describe("catalog", () => {
-  it("七个 provider 都有 meta，且不再出现只读文案", () => {
+  it("十一个 provider 都有 meta，且不再出现只读文案", () => {
     expect(CONNECTOR_CATALOG.map((meta) => meta.id)).toEqual([
       "github",
       "gmail",
@@ -29,6 +29,10 @@ describe("catalog", () => {
       "notion",
       "google_calendar",
       "google_drive",
+      "feishu",
+      "slack",
+      "discord",
+      "spotify",
     ]);
     for (const meta of CONNECTOR_CATALOG) {
       expect(connectorMeta(meta.id)).toBe(meta);
@@ -59,17 +63,17 @@ describe("catalog", () => {
   });
 
   it("未知 id 返回 null，mergeCatalog 忽略且不崩", () => {
-    expect(connectorMeta("slack")).toBeNull();
+    expect(connectorMeta("wechat" as Connector["id"])).toBeNull();
     const merged = mergeCatalog([
-      remote({ id: "slack" as Connector["id"], status: "connected" }),
+      remote({ id: "wechat" as Connector["id"], status: "connected" }),
     ]);
-    expect(merged).toHaveLength(7);
+    expect(merged).toHaveLength(11);
     expect(merged.every((connector) => connector.status === "disconnected")).toBe(true);
   });
 });
 
 describe("mergeCatalog", () => {
-  it("始终展示七个 provider，并补齐服务端缺失项", () => {
+  it("始终展示十一个 provider，并补齐服务端缺失项", () => {
     const merged = mergeCatalog([]);
     expect(merged.map((connector) => connector.id)).toEqual([
       "github",
@@ -79,6 +83,10 @@ describe("mergeCatalog", () => {
       "notion",
       "google_calendar",
       "google_drive",
+      "feishu",
+      "slack",
+      "discord",
+      "spotify",
     ]);
     expect(merged.every((connector) => connector.status === "disconnected")).toBe(true);
     expect(merged.every((connector) => !connector.description.includes("只读"))).toBe(
@@ -96,12 +104,12 @@ describe("mergeCatalog", () => {
         scopes: ["gmail.modify"],
         connectedAt: "2026-01-01T00:00:00.000Z",
       }),
-      remote({ id: "slack" as Connector["id"], status: "connected" }),
+      remote({ id: "wechat" as Connector["id"], status: "connected" }),
     ]);
 
     const gmail = merged.find((connector) => connector.id === "gmail");
     expect(gmail?.status).toBe("connected");
     expect(gmail?.account?.label).toBe("a@b.c");
-    expect(merged.some((connector) => (connector.id as string) === "slack")).toBe(false);
+    expect(merged.some((connector) => (connector.id as string) === "wechat")).toBe(false);
   });
 });

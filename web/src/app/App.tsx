@@ -235,6 +235,8 @@ export function App() {
           <Route path="/browser" element={<LegacyBrowserRedirect />} />
           <Route path="/connectors" element={<ConnectorsPage />} />
           <Route path="/connectors/mcp" element={<ConnectorsPage />} />
+          <Route path="/connectors/skills" element={<ConnectorsPage />} />
+          <Route path="/connectors/secrets" element={<ConnectorsPage />} />
           <Route path="/usage" element={<UsagePage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/settings/models" element={<SettingsPage />} />

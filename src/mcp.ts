@@ -116,6 +116,19 @@ export type McpServerReconnectResult = {
   readonly toolCount: number;
 };
 
+/**
+ * The registry-level delta of a hot-reloaded configuration. Per-server extensions that produced no
+ * usable tools were never installed, so `removedExtensions` only lists extensions that exist.
+ */
+export type McpApplyResult = {
+  readonly installed: readonly { readonly name: string; readonly extension: Extension }[];
+  readonly removedExtensions: readonly string[];
+  /** Present when the summary extension was not installed before and is now needed. */
+  readonly summaryExtension?: Extension;
+  /** Present when the first deferred tool search surface appears after boot. */
+  readonly toolSearchExtension?: Extension;
+};
+
 export type McpHost = {
   readonly extensions: readonly Extension[];
   readonly pins?: ToolPinConfig;
@@ -125,6 +138,12 @@ export type McpHost = {
   servers?(): readonly McpServerRuntimeInfo[];
   /** Reconnect one configured server (e.g. after completing OAuth) and return its updated extensions. */
   reconnectServer?(name: string, options?: { readonly signal?: AbortSignal }): Promise<McpServerReconnectResult>;
+  /**
+   * Hot-reload: diff a new validated configuration against the live set. Changed servers are dropped
+   * then reconnected; failed servers stay configured and surface through `servers()` with an error
+   * code. Extensions are returned, never installed, so the caller applies them to its registry.
+   */
+  applyConfig?(next: McpFileConfig, options?: { readonly signal?: AbortSignal }): Promise<McpApplyResult>;
   close(): Promise<void>;
 };
 
@@ -395,8 +414,11 @@ export async function connectMcp(
   const connect = options.connect ?? openMcpConnection;
   const env = options.env ?? process.env;
 
-  const servers = config?.servers ?? [];
-  const serverConfigs = new Map(servers.map((s) => [s.name, s]));
+  let liveServers = config?.servers ?? [];
+  const serverConfigs = new Map(liveServers.map((s) => [s.name, s]));
+  // Host-owned per-tool options and the pins view follow the latest applied configuration.
+  let toolsConfig = config?.tools;
+  let pinsValue: ToolPinConfig = { tools: config?.tools, residentToolBudgetTokens: config?.residentToolBudgetTokens };
   const lastErrorByServer = new Map<string, string>();
   const lastChallengeByServer = new Map<string, OAuthChallenge>();
 
@@ -411,20 +433,19 @@ export async function connectMcp(
     log,
   });
 
-  const results = await Promise.all(servers.map(async (server) => {
+  const connectAndList = async (
+    server: McpServerConfig,
+    signal?: AbortSignal,
+  ): Promise<{ connection: McpConnection; tools: McpToolInfo[] }> => {
+    const connection = await connect(server, buildConnectContext(server.name, signal));
     try {
-      const connection = await connect(server, buildConnectContext(server.name, options.signal));
-      try {
-        const tools = await connection.listTools({ signal: options.signal });
-        return { server, connection, tools };
-      } catch (error) {
-        await connection.close().catch(() => {});
-        throw error;
-      }
+      const tools = await connection.listTools({ signal });
+      return { connection, tools };
     } catch (error) {
-      return { server, error };
+      await connection.close().catch(() => {});
+      throw error;
     }
-  }));
+  };
 
   const used = new Set(options.reserved);
   const extensions: Extension[] = [];
@@ -461,7 +482,7 @@ export async function connectMcp(
         log(`MCP server ${server.name}: tool skipped (name collision)`);
         continue;
       }
-      const tool = buildMcpTool(server, connection, info, name, config?.tools?.[name]?.authz);
+      const tool = buildMcpTool(server, connection, info, name, toolsConfig?.[name]?.authz);
       if (tool === undefined) {
         log(`MCP server ${server.name}: tool skipped (unsupported schema)`);
         continue;
@@ -478,17 +499,71 @@ export async function connectMcp(
     sections: [{
       key: "mcp",
       render: () => {
+        if (summaryCounts.size === 0) return "";
         const parts = [...summaryCounts.entries()].map(([name, count]) => `${name} (${count})`);
         return `MCP servers connected: ${parts.join(", ")}. Their tools are loaded on demand: call tool_search with a task or tool name before calling one.`;
       },
     }],
   });
 
+  const watchServer = (server: McpServerConfig, connection: McpConnection): (() => void) =>
+    connection.subscribeAvailability((state) => {
+      const previous = availability.get(server.name);
+      update(server.name, state);
+      if (previous !== state && (previous !== undefined || state === "unavailable")) {
+        log(`MCP server ${server.name} ${state === "available" ? "reconnected" : "disconnected"}`);
+      }
+    });
+
+  const installLiveServer = (
+    server: McpServerConfig,
+    connection: McpConnection,
+    names: string[],
+    toolCount: number,
+  ): void => {
+    const health = watchServer(server, connection);
+    liveByServer.set(server.name, {
+      connection,
+      unsubscribe: () => { health(); },
+      toolNames: names,
+      toolCount,
+    });
+    summaryCounts.set(server.name, toolCount);
+  };
+
+  /** Drop a server completely: close the connection, free its tool names, clear its status. */
+  const dropServer = async (name: string): Promise<void> => {
+    const record = liveByServer.get(name);
+    if (record !== undefined) {
+      record.unsubscribe();
+      await record.connection.close().catch(() => {});
+      liveByServer.delete(name);
+      for (const toolName of record.toolNames) used.delete(toolName);
+      summaryCounts.delete(name);
+    }
+    availability.delete(name);
+    lastErrorByServer.delete(name);
+    lastChallengeByServer.delete(name);
+  };
+
+  const recordFailure = (server: McpServerConfig, error: unknown): void => {
+    const code = mcpErrorCode(error);
+    lastErrorByServer.set(server.name, code);
+    log(`MCP server ${server.name} unavailable (${code})`);
+  };
+
+  const results = await Promise.all(liveServers.map(async (server) => {
+    try {
+      const { connection, tools } = await connectAndList(server, options.signal);
+      return { server, connection, tools };
+    } catch (error) {
+      return { server, error };
+    }
+  }));
+
   for (const result of results) {
     if ("error" in result) {
-      const code = mcpErrorCode(result.error);
-      lastErrorByServer.set(result.server.name, code);
-      log(`MCP server ${result.server.name} unavailable (${code})`);
+      recordFailure(result.server, result.error);
       continue;
     }
     const { server, connection } = result;
@@ -500,57 +575,113 @@ export async function connectMcp(
     }
     lastErrorByServer.delete(server.name);
     lastChallengeByServer.delete(server.name);
-    const health = connection.subscribeAvailability((state) => {
-      const previous = availability.get(server.name);
-      update(server.name, state);
-      if (previous !== state && (previous !== undefined || state === "unavailable")) {
-        log(`MCP server ${server.name} ${state === "available" ? "reconnected" : "disconnected"}`);
-      }
-    });
-    liveByServer.set(server.name, {
-      connection,
-      unsubscribe: () => { health(); },
-      toolNames: names,
-      toolCount: registrations.length,
-    });
+    installLiveServer(server, connection, names, registrations.length);
     // Installing an extension with an existing name replaces it, so the server-derived names must never
     // coincide with the summary extension below. SERVER_NAME allows "info", and the prefix differs.
     extensions.push(defineExtension({ name: `mcp-server-${server.name}`, tools: registrations }));
-    summaryCounts.set(server.name, registrations.length);
   }
 
+  let hasSummary = false;
   let hasToolSearch = false;
   if (summaryCounts.size > 0) {
     extensions.push(buildSummaryExtension());
     extensions.push(createToolSearchExtension());
+    hasSummary = true;
     hasToolSearch = true;
   }
+
+  const listServers = (): readonly McpServerRuntimeInfo[] => liveServers.map((server) => {
+    const record = liveByServer.get(server.name);
+    const state = availability.get(server.name);
+    const lastErrorCode = lastErrorByServer.get(server.name);
+    const lastChallenge = lastChallengeByServer.get(server.name);
+    return {
+      name: server.name,
+      transport: server.transport,
+      hasOAuth: server.transport === "http" && server.auth !== undefined,
+      available: state === "available",
+      toolCount: record?.toolCount ?? 0,
+      ...(lastErrorCode === undefined ? {} : { lastErrorCode }),
+      ...(lastChallenge === undefined ? {} : { lastChallenge }),
+    };
+  });
 
   let closed = false;
   return {
     extensions,
-    pins: { tools: config?.tools, residentToolBudgetTokens: config?.residentToolBudgetTokens },
+    get pins() { return pinsValue; },
     subscribeAvailability(listener) {
       listeners.add(listener);
       for (const [server, state] of availability) listener(server, state);
       return () => { listeners.delete(listener); };
     },
     servers(): readonly McpServerRuntimeInfo[] {
-      return servers.map((server) => {
-        const record = liveByServer.get(server.name);
-        const state = availability.get(server.name);
-        const lastErrorCode = lastErrorByServer.get(server.name);
-        const lastChallenge = lastChallengeByServer.get(server.name);
-        return {
-          name: server.name,
-          transport: server.transport,
-          hasOAuth: server.transport === "http" && server.auth !== undefined,
-          available: state === "available",
-          toolCount: record?.toolCount ?? 0,
-          ...(lastErrorCode === undefined ? {} : { lastErrorCode }),
-          ...(lastChallenge === undefined ? {} : { lastChallenge }),
-        };
-      });
+      return listServers();
+    },
+    async applyConfig(next: McpFileConfig, applyOptions?: { readonly signal?: AbortSignal }): Promise<McpApplyResult> {
+      if (closed) throw coded("MCP host is closed", "MCP_CLOSED");
+      const nextByName = new Map(next.servers.map((server) => [server.name, server]));
+      const sameConfig = (left: McpServerConfig | undefined, right: McpServerConfig | undefined) =>
+        left !== undefined && right !== undefined && JSON.stringify(left) === JSON.stringify(right);
+
+      // Drop removed and changed servers; unchanged ones keep their live connection and tool names.
+      const removedExtensions: string[] = [];
+      for (const [name, previous] of [...serverConfigs]) {
+        const incoming = nextByName.get(name);
+        if (sameConfig(previous, incoming)) continue;
+        const hadExtension = liveByServer.has(name);
+        await dropServer(name);
+        if (hadExtension) removedExtensions.push(`mcp-server-${name}`);
+      }
+
+      // Connect new and changed servers. A failure keeps the server configured with an error code;
+      // it never blocks the rest of the reload.
+      const installed: { name: string; extension: Extension }[] = [];
+      for (const server of next.servers) {
+        if (sameConfig(serverConfigs.get(server.name), server) && liveByServer.has(server.name)) continue;
+        let connection: McpConnection;
+        let rawTools: McpToolInfo[];
+        try {
+          ({ connection, tools: rawTools } = await connectAndList(server, applyOptions?.signal));
+        } catch (error) {
+          recordFailure(server, error);
+          continue;
+        }
+        const { registrations, names } = buildRegistrations(server, connection, rawTools, used);
+        if (registrations.length === 0) {
+          await connection.close().catch(() => {});
+          log(`MCP server ${server.name} provides no usable tools`);
+          continue;
+        }
+        lastErrorByServer.delete(server.name);
+        lastChallengeByServer.delete(server.name);
+        installLiveServer(server, connection, names, registrations.length);
+        installed.push({ name: server.name, extension: defineExtension({ name: `mcp-server-${server.name}`, tools: registrations }) });
+        log(`MCP server ${server.name} connected (${registrations.length} tools)`);
+      }
+
+      serverConfigs.clear();
+      for (const server of next.servers) serverConfigs.set(server.name, server);
+      liveServers = [...next.servers];
+      toolsConfig = next.tools;
+      pinsValue = { tools: next.tools, residentToolBudgetTokens: next.residentToolBudgetTokens };
+
+      let summaryExtension: Extension | undefined;
+      let toolSearchExtension: Extension | undefined;
+      if (summaryCounts.size > 0 && !hasSummary) {
+        summaryExtension = buildSummaryExtension();
+        hasSummary = true;
+      }
+      if (summaryCounts.size > 0 && !hasToolSearch) {
+        toolSearchExtension = createToolSearchExtension();
+        hasToolSearch = true;
+      }
+      return {
+        installed,
+        removedExtensions,
+        ...(summaryExtension === undefined ? {} : { summaryExtension }),
+        ...(toolSearchExtension === undefined ? {} : { toolSearchExtension }),
+      };
     },
     async reconnectServer(name: string, reconnectOptions?: { readonly signal?: AbortSignal }): Promise<McpServerReconnectResult> {
       if (closed) throw coded("MCP host is closed", "MCP_CLOSED");

@@ -1,4 +1,4 @@
-import { ExternalLink, Globe, KeyRound, Terminal } from "lucide-react";
+import { ExternalLink, Globe, KeyRound, Pencil, Terminal, Trash2 } from "lucide-react";
 import type { McpServerSummary } from "@/api/mcp";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -6,9 +6,16 @@ import { cn } from "@/lib/utils";
 export function McpServerCard({
   server,
   onAuthorize,
+  onEdit,
+  onDelete,
+  deleting = false,
 }: {
   server: McpServerSummary;
   onAuthorize: (server: McpServerSummary) => void;
+  /** managed 条目才有：编辑 mcp.json 配置。 */
+  onEdit?: (server: McpServerSummary) => void;
+  onDelete?: (server: McpServerSummary) => void;
+  deleting?: boolean;
 }) {
   const needsAuth = server.hasOAuth && server.authStatus === "auth_required";
   const isAuthorized = server.hasOAuth && server.authStatus === "authorized";
@@ -72,6 +79,13 @@ export function McpServerCard({
           >
             {server.url}
           </p>
+        ) : server.command ? (
+          <p
+            className="mt-3 truncate font-mono text-[11.5px] text-text-muted"
+            title={[server.command, ...(server.args ?? [])].join(" ")}
+          >
+            {[server.command, ...(server.args ?? [])].join(" ")}
+          </p>
         ) : (
           <p className="mt-3 text-[12px] text-text-secondary">
             本地子进程直连，无需 OAuth 认证。
@@ -86,9 +100,34 @@ export function McpServerCard({
       </div>
 
       <div className="mt-4 flex items-center justify-between gap-2 border-t border-hairline pt-3">
-        <span className="font-mono text-[11px] text-text-muted">
-          {server.hasOAuth ? "OAuth 2.0" : "本地进程"}
-        </span>
+        <div className="flex min-w-0 items-center gap-1">
+          <span className="font-mono text-[11px] text-text-muted">
+            {server.hasOAuth ? "OAuth 2.0" : "本地进程"}
+          </span>
+          {onEdit && (
+            <button
+              type="button"
+              aria-label={`编辑 ${server.name}`}
+              title="编辑配置"
+              onClick={() => onEdit(server)}
+              className="ml-1 flex size-7 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-selected hover:text-foreground"
+            >
+              <Pencil className="size-3" />
+            </button>
+          )}
+          {onDelete && (
+            <button
+              type="button"
+              aria-label={`删除 ${server.name}`}
+              title="移除服务"
+              disabled={deleting}
+              onClick={() => onDelete(server)}
+              className="flex size-7 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
+            >
+              <Trash2 className="size-3" />
+            </button>
+          )}
+        </div>
 
         {server.hasOAuth ? (
           needsAuth ? (

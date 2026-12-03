@@ -40,7 +40,11 @@ export type ConnectorId =
   | "linear"
   | "notion"
   | "google_calendar"
-  | "google_drive";
+  | "google_drive"
+  | "feishu"
+  | "slack"
+  | "discord"
+  | "spotify";
 
 export type ConnectorStatus = "disconnected" | "pending" | "connected" | "error";
 
@@ -122,6 +126,10 @@ const UI_PROVIDERS: ConnectorId[] = [
   "notion",
   "google_calendar",
   "google_drive",
+  "feishu",
+  "slack",
+  "discord",
+  "spotify",
 ];
 
 function timeoutSignal(ms: number): AbortSignal {
@@ -222,6 +230,10 @@ const DISPLAY_NAMES: Record<ConnectorId, string> = {
   notion: "Notion",
   google_calendar: "Google Calendar",
   google_drive: "Google Drive",
+  feishu: "飞书",
+  slack: "Slack",
+  discord: "Discord",
+  spotify: "Spotify",
 };
 
 function displayNameOf(
@@ -305,6 +317,45 @@ export async function deleteConnector(id: ConnectorId): Promise<void> {
   await connectorRequest<undefined>(
     `/api/v1/connectors/${encodeURIComponent(id)}`,
     { method: "DELETE" },
+  );
+}
+
+/** OAuth 应用配置的回显视图；clientSecret 永不下发，只有 hasClientSecret。 */
+export type ConnectorOAuthConfig = {
+  provider: ConnectorId;
+  configured: boolean;
+  source: "stored" | "env" | "none";
+  clientId: string | null;
+  hasClientSecret: boolean;
+  callbackUrl: string;
+};
+
+export async function getConnectorOAuthConfig(
+  id: ConnectorId,
+): Promise<ConnectorOAuthConfig> {
+  return connectorRequest<ConnectorOAuthConfig>(
+    `/api/v1/connectors/${encodeURIComponent(id)}/oauth-config`,
+  );
+}
+
+export async function putConnectorOAuthConfig(
+  id: ConnectorId,
+  input: { clientId: string; clientSecret?: string; callbackBaseUrl?: string },
+): Promise<ConnectorOAuthConfig> {
+  return connectorRequest<ConnectorOAuthConfig>(
+    `/api/v1/connectors/${encodeURIComponent(id)}/oauth-config`,
+    { method: "PUT", body: JSON.stringify(input) },
+  );
+}
+
+/** 手动回调：粘贴浏览器地址栏中的回调 URL 完成授权（与系统回调同一条换票路径）。 */
+export async function completeConnectorOAuthUrl(
+  id: ConnectorId,
+  callbackUrl: string,
+): Promise<ApiCreateConnectorResponse> {
+  return connectorRequest<ApiCreateConnectorResponse>(
+    `/api/v1/connectors/${encodeURIComponent(id)}/oauth/complete`,
+    { method: "POST", body: JSON.stringify({ callbackUrl }) },
   );
 }
 
