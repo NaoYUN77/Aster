@@ -314,10 +314,10 @@ export function BrowserViewport({
     mode !== "idle";
 
   const cursorStyle =
-    stageSize.width > 0 && stageSize.height > 0
+    cursor !== null && stageSize.width > 0 && stageSize.height > 0
       ? {
-          left: `${drawnBox.left + cursor!.x * drawnBox.width}px`,
-          top: `${drawnBox.top + cursor!.y * drawnBox.height}px`,
+          left: `${drawnBox.left + cursor.x * drawnBox.width}px`,
+          top: `${drawnBox.top + cursor.y * drawnBox.height}px`,
         }
       : {
           left: `${(cursor?.x ?? 0.5) * 100}%`,
