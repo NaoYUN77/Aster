@@ -818,7 +818,8 @@ test("06-F: evaluateCompaction is token-first and rounds only evaluate", () => {
   const reserve = 16_000;
   const { blocking, background } = compactionThresholds(window, reserve, budget);
   assert.equal(blocking, 184_000);
-  assert.equal(background, 184_000 - 64 * 1024);
+  // The raw distance would be 118_464; the 64Ki soft context cap sits below it and binds.
+  assert.equal(background, 64 * 1024);
   const base = { contextWindow: window, reserveTokens: reserve, budget, completedUserTurns: 0, compactableTokens: 0 };
   // One large tool turn triggers on tokens alone — no waiting for the round count.
   assert.deepEqual(evaluateCompaction({ ...base, inputTokens: blocking }), { kind: "token", level: "blocking" });
@@ -836,13 +837,39 @@ test("06-F: evaluateCompaction is token-first and rounds only evaluate", () => {
   );
 });
 
+// 06-F: the soft context cap — a 1M window's background trigger sits at the cap, not ~918Ki.
+test("06-F: the soft context cap bounds the background trigger for large windows", () => {
+  const budget = MEMORY_BUDGET_DEFAULTS;
+  const million = compactionThresholds(1_000_000, 16_384, budget);
+  assert.equal(million.blocking, 983_616);
+  assert.equal(million.background, 64 * 1024, "a 1M window's raw distance (~918Ki) is capped at 64Ki");
+  const base = { contextWindow: 1_000_000, reserveTokens: 16_384, budget, completedUserTurns: 0, compactableTokens: 0 };
+  // Evaluation fires at the cap — not when the context approaches 918Ki.
+  assert.deepEqual(evaluateCompaction({ ...base, inputTokens: 64 * 1024 }), { kind: "token", level: "background" });
+  assert.deepEqual(evaluateCompaction({ ...base, inputTokens: 64 * 1024 - 1 }), { kind: "none" });
+  // A budget object built before the field existed resolves to the same default.
+  const legacy: MemoryBudget = {
+    backgroundTargetTokens: 64 * 1024, recentVerbatimTokens: 16 * 1024, snapshotTokens: 6 * 1024,
+    narrativeTokens: 3 * 1024, instructionsTokens: 8 * 1024, evaluateAfterUserTurns: 20,
+  };
+  assert.equal(compactionThresholds(1_000_000, 16_384, legacy).background, 64 * 1024);
+  assert.equal(compactionThresholds(1_000_000, 16_384, { ...legacy, softContextCapTokens: 32 * 1024 }).background, 32 * 1024);
+  // Small windows keep the budget-derived distance — nothing below the cap changes.
+  const small = compactionThresholds(128_000, 16_384, budget);
+  assert.equal(small.background, 128_000 - 16_384 - 64 * 1024);
+  // The native policy expresses the same capped line as a distance below blocking.
+  assert.equal(nativeCompactionPolicy(budget, 16_384, 1_000_000).backgroundTokens, 983_616 - 64 * 1024);
+  assert.equal(nativeCompactionPolicy(budget, 16_384, 128_000).backgroundTokens, 64 * 1024, "below the cap the distance is unchanged");
+});
+
 // 06-F: the native policy is derived from the one budget, and impossible windows are refused.
 test("06-F: nativeCompactionPolicy derives settings and validates the window", () => {
   assert.deepEqual(nativeCompactionPolicy(MEMORY_BUDGET_DEFAULTS, 16_000, 200_000), {
     enabled: true,
     reserveTokens: 16_000,
     keepRecentTokens: 16 * 1024,
-    backgroundTokens: 64 * 1024,
+    // The capped trigger expressed as a distance below blocking: 184_000 - 65_536.
+    backgroundTokens: 118_464,
   });
   // Without a window there is nothing to validate against; with one, the relations are checked.
   assert.deepEqual(nativeCompactionPolicy(MEMORY_BUDGET_DEFAULTS, 400), {

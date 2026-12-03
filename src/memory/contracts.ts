@@ -622,10 +622,25 @@ export const MemoryBudgetSchema = Type.Object(
     narrativeTokens: Type.Integer({ minimum: 128 }),
     instructionsTokens: Type.Integer({ minimum: 256 }),
     evaluateAfterUserTurns: Type.Integer({ minimum: 1 }),
+    /**
+     * Soft cap on the active context: the background compaction trigger never sits above it, so a
+     * large-window model (1M) compacts at the same cadence as a small one instead of only near
+     * the blocking line. Optional so a budget object built before the field existed still
+     * validates; an absent value resolves to `SOFT_CONTEXT_CAP_TOKENS_DEFAULT`.
+     */
+    softContextCapTokens: Type.Optional(Type.Integer({ minimum: 1_024 })),
   },
   { additionalProperties: false },
 );
 export type MemoryBudget = Static<typeof MemoryBudgetSchema>;
+
+/** The soft cap a budget without an explicit value resolves to. */
+export const SOFT_CONTEXT_CAP_TOKENS_DEFAULT = 64 * 1024;
+
+/** The active-context ceiling one budget resolves to; absent is the default, never an error. */
+export function softContextCapOf(budget: MemoryBudget): number {
+  return budget.softContextCapTokens ?? SOFT_CONTEXT_CAP_TOKENS_DEFAULT;
+}
 
 /** Initial experimental values (Ki = 1024), measured rather than hard limits. */
 export const MEMORY_BUDGET_DEFAULTS: MemoryBudget = {
@@ -637,6 +652,7 @@ export const MEMORY_BUDGET_DEFAULTS: MemoryBudget = {
   narrativeTokens: 3 * 1024,
   instructionsTokens: 8 * 1024,
   evaluateAfterUserTurns: 20,
+  softContextCapTokens: SOFT_CONTEXT_CAP_TOKENS_DEFAULT,
 };
 
 /** What a plan decided and the budget it was decided against. */
