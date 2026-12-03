@@ -39,7 +39,6 @@ import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -403,9 +402,8 @@ fun BrowserWindowSheet(vm: PikoViewModel, status: BrowserStatusSnapshot, onClose
     val interactive = mode == "awaiting_human" || mode == "human_takeover"
     val agentBusy = mode == "agent_running" || mode == "awaiting_human"
 
-    ModalBottomSheet(
+    PikoBottomSheet(
         onDismissRequest = onClose,
-        containerColor = Piko.stage,
         modifier = Modifier.heightIn(min = 400.dp),
     ) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(0.94f)) {

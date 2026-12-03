@@ -23,12 +23,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.ContentCopy
-import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.Icon
@@ -55,21 +52,18 @@ import androidx.compose.ui.unit.sp
 import com.aster.mobile.state.PikoViewModel
 import com.aster.mobile.state.ThemeMode
 import com.aster.mobile.ui.theme.Piko
-import com.aster.mobile.ui.theme.PikoDarkColors
-import com.aster.mobile.ui.theme.LocalPikoColors
 
 /**
- * SettingsPage.tsx port — Radical Calm grouped cards instead of the old nested
- * 420dp WebView box: 外观 theme switch, 模型与接口配置 nav row (opens a
- * full-height loopback page in-tab), 节点与私网配对, 后台保活与系统通知.
+ * SettingsPage.tsx port — segmented `[常规设置 | 模型与厂商]` capsule in the
+ * header switches between the pairing/appearance card group and the fully
+ * native ModelsConfigScreen. Zero WebView anywhere in settings.
  */
 @Composable
 fun SettingsScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
-    var showModels by remember { mutableStateOf(false) }
-    val dark = LocalPikoColors.current === PikoDarkColors
+    var subPage by remember { mutableStateOf(0) }
 
     Column(Modifier.fillMaxSize().background(Piko.stage)) {
-        // Header.
+        // Header: title + segmented sub-page capsule, mirroring SettingsPage.tsx.
         Row(
             Modifier
                 .fillMaxWidth()
@@ -78,49 +72,34 @@ fun SettingsScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (showModels) {
-                Box(
-                    Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .border(1.dp, Piko.border, CircleShape)
-                        .background(Piko.card)
-                        .clickable { showModels = false },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Outlined.ArrowBack, "返回", tint = Piko.foreground, modifier = Modifier.size(16.dp))
-                }
-                Spacer(Modifier.width(10.dp))
+            Text("设置", color = Piko.foreground, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.width(12.dp))
+            SegmentedCapsule(
+                options = listOf("常规设置", "模型与厂商"),
+                selected = subPage,
+                onSelect = { subPage = it },
+            )
+            Spacer(Modifier.weight(1f))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Piko.card,
+                border = androidx.compose.foundation.BorderStroke(1.dp, Piko.border),
+            ) {
                 Text(
-                    "模型接口与角色分配",
-                    color = Piko.foreground,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    "Android · EasyTier",
+                    color = Piko.textSecondary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                 )
-            } else {
-                Text("设置", color = Piko.foreground, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.weight(1f))
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = Piko.card,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Piko.border),
-                ) {
-                    Text(
-                        "Android · EasyTier",
-                        color = Piko.textSecondary,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                    )
-                }
             }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Piko.hairline))
 
-        if (showModels) {
-            // Full-height loopback page — zero nested scrolling.
+        if (subPage == 1) {
+            // 100% native provider & role-routing page — no WebView.
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                LoopbackWebTab(baseUrl = ui.baseUrl, path = "/settings/models", title = "模型", dark = dark)
+                ModelsConfigScreen(vm, ui)
             }
             return@Column
         }
@@ -133,10 +112,8 @@ fun SettingsScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            AppearanceCard(ui.themeMode, onSelect = { vm.setThemeMode(it) })
-            ModelsNavCard(onOpen = { showModels = true })
             PairingCard(vm, ui)
-            KeepAliveCard(vm, ui)
+            AppearanceAndAlertsCard(vm, ui)
             Spacer(Modifier.height(20.dp))
         }
     }
@@ -149,6 +126,7 @@ private fun SectionCard(
     icon: ImageVector,
     title: String,
     badge: String? = null,
+    right: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     Surface(
@@ -177,6 +155,8 @@ private fun SectionCard(
                         )
                     }
                 }
+                Spacer(Modifier.weight(1f))
+                right?.invoke()
             }
             Spacer(Modifier.height(14.dp))
             content()
@@ -184,11 +164,13 @@ private fun SectionCard(
     }
 }
 
-/* ---------------- appearance ---------------- */
+/* ---------------- appearance & system alerts ---------------- */
 
+/** 「外观与系统提醒」card: theme capsule + keep-alive switch + battery + notifications. */
 @Composable
-private fun AppearanceCard(mode: ThemeMode, onSelect: (ThemeMode) -> Unit) {
-    SectionCard(icon = Icons.Outlined.Palette, title = "外观") {
+private fun AppearanceAndAlertsCard(vm: PikoViewModel, ui: PikoViewModel.UiState) {
+    val ctx = LocalContext.current
+    SectionCard(icon = Icons.Outlined.Palette, title = "外观与系统提醒") {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("界面主题", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
@@ -199,61 +181,82 @@ private fun AppearanceCard(mode: ThemeMode, onSelect: (ThemeMode) -> Unit) {
                 )
             }
             Spacer(Modifier.width(10.dp))
-            Row(
-                Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .border(1.dp, Piko.border, RoundedCornerShape(999.dp))
-                    .background(Piko.shell)
-                    .padding(2.dp),
-            ) {
-                listOf(
-                    ThemeMode.DARK to "深色",
-                    ThemeMode.LIGHT to "浅色",
-                    ThemeMode.SYSTEM to "系统",
-                ).forEach { (m, label) ->
-                    val active = mode == m
-                    Box(
-                        Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (active) Piko.primary else androidx.compose.ui.graphics.Color.Transparent)
-                            .clickable { onSelect(m) }
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
+            SegmentedCapsule(
+                options = listOf("深色", "浅色", "系统"),
+                selected = when (ui.themeMode) {
+                    ThemeMode.DARK -> 0
+                    ThemeMode.LIGHT -> 1
+                    ThemeMode.SYSTEM -> 2
+                },
+                onSelect = {
+                    vm.setThemeMode(
+                        when (it) {
+                            0 -> ThemeMode.DARK
+                            1 -> ThemeMode.LIGHT
+                            else -> ThemeMode.SYSTEM
+                        }
+                    )
+                },
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Piko.hairline))
+        Spacer(Modifier.height(12.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("常驻连接", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    "锁屏或切后台时保持实时连接，及时送达任务与审批通知",
+                    color = Piko.textMuted, fontSize = 11.sp,
+                )
+            }
+            PikoSwitch(checked = ui.keepAliveEnabled, onToggle = { vm.setKeepAliveEnabled(!ui.keepAliveEnabled) })
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("系统通知权限", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Piko.shell,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Piko.hairline),
                     ) {
                         Text(
-                            label,
-                            color = if (active) Piko.primaryForeground else Piko.textMuted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
+                            if (ui.notificationsGranted) "已开启" else "未授权",
+                            color = Piko.textSecondary,
+                            fontSize = 10.5.sp,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                         )
                     }
                 }
             }
-        }
-    }
-}
-
-/* ---------------- models nav ---------------- */
-
-@Composable
-private fun ModelsNavCard(onOpen: () -> Unit) {
-    Surface(
-        onClick = onOpen,
-        shape = RoundedCornerShape(16.dp),
-        color = Piko.card,
-        border = androidx.compose.foundation.BorderStroke(1.dp, Piko.hairline),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            Modifier.fillMaxWidth().padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Outlined.Storage, null, tint = Piko.textMuted, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(8.dp))
-            Column(Modifier.weight(1f)) {
-                Text("模型接口与角色分配", color = Piko.foreground, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                Text("厂商、Key 与主/降级模型路由", color = Piko.textMuted, fontSize = 12.sp)
+            PikoPillButton("电池白名单", PillStyle.Outline) {
+                runCatching {
+                    val pm = ctx.getSystemService(PowerManager::class.java)
+                    if (pm?.isIgnoringBatteryOptimizations(ctx.packageName) != true) {
+                        ctx.startActivity(
+                            Intent(
+                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:${ctx.packageName}"),
+                            )
+                        )
+                    } else {
+                        vm.toast("已在电池白名单中")
+                    }
+                }
             }
-            Icon(Icons.Outlined.ChevronRight, null, tint = Piko.textMuted, modifier = Modifier.size(18.dp))
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.BatteryChargingFull, null, tint = Piko.textMuted, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                "加入电池优化白名单后，后台保活更稳定",
+                color = Piko.textMuted,
+                fontSize = 11.sp,
+            )
         }
     }
 }
@@ -274,14 +277,26 @@ private fun PairingCard(vm: PikoViewModel, ui: PikoViewModel.UiState) {
         else -> "未连接"
     }
     val sseDot = if (ui.connection == PikoViewModel.ConnectionState.CONNECTED) Piko.online else Piko.warning
+    val preview = com.aster.mobile.net.PairLink.previewLine(pairInput)
+    val pairIsDirectUrl = runCatching {
+        com.aster.mobile.net.PairLink.parse(pairInput) is com.aster.mobile.net.PairLink.Parsed.Direct
+    }.getOrDefault(false)
 
-    SectionCard(icon = Icons.Outlined.Storage, title = "节点与私网配对", badge = "无密码直连") {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    SectionCard(
+        icon = Icons.Outlined.Storage,
+        title = "节点配对与实时通道",
+        badge = "无密码直连",
+        right = {
             Box(Modifier.size(6.dp).clip(CircleShape).background(sseDot))
-            Spacer(Modifier.width(6.dp))
-            Text(sseLabel, color = if (sseDot == Piko.online) Piko.online else Piko.warning, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-        }
-        Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.width(5.dp))
+            Text(
+                sseLabel,
+                color = if (sseDot == Piko.online) Piko.online else Piko.warning,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        },
+    ) {
 
         Text("当前网关地址", color = Piko.textMuted, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
         Spacer(Modifier.height(6.dp))
@@ -390,88 +405,36 @@ private fun PairingCard(vm: PikoViewModel, ui: PikoViewModel.UiState) {
             ),
             modifier = Modifier.fillMaxWidth(),
         )
+        // Live green parse preview — mirrors the web ServerAddressForm line.
+        preview?.let {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                it,
+                color = Piko.online,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                lineHeight = 16.sp,
+            )
+        }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            PikoPillButton("粘贴剪贴板", PillStyle.Outline) {
+            PikoPillButton("粘贴", PillStyle.Outline) {
                 val clip = runCatching { clipboard.getText()?.text?.trim() }
                     .getOrNull().orEmpty()
                 if (clip.isNotEmpty()) pairInput = clip
             }
+            PikoPillButton("测试", PillStyle.Outline, enabled = pairIsDirectUrl && !testing) {
+                testing = true
+                testResult = null
+                vm.testConnection(pairInput) {
+                    testResult = it
+                    testing = false
+                }
+            }
             PikoPillButton("保存并连接", PillStyle.Primary, enabled = pairInput.isNotBlank()) {
                 if (pairInput.isNotBlank()) vm.pair(pairInput)
             }
-        }
-        Spacer(Modifier.height(6.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            PikoPillButton("重新连接", PillStyle.Outline, enabled = ui.baseUrl.isNotBlank()) {
-                ui.baseUrl.takeIf { it.isNotBlank() }?.let { vm.pair(it) }
-            }
             PikoPillButton("断开", PillStyle.Destructive) { vm.disconnect() }
-        }
-    }
-}
-
-/* ---------------- keep-alive & notifications ---------------- */
-
-@Composable
-private fun KeepAliveCard(vm: PikoViewModel, ui: PikoViewModel.UiState) {
-    val ctx = LocalContext.current
-    SectionCard(icon = Icons.Outlined.Notifications, title = "后台保活与系统通知") {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("常驻连接", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                Text(
-                    "锁屏或切后台时保持实时连接，及时送达任务与审批通知",
-                    color = Piko.textMuted, fontSize = 11.sp,
-                )
-            }
-            PikoSwitch(checked = ui.keepAliveEnabled, onToggle = { vm.setKeepAliveEnabled(!ui.keepAliveEnabled) })
-        }
-        Spacer(Modifier.height(12.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("系统通知权限", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Spacer(Modifier.width(8.dp))
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = Piko.shell,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Piko.hairline),
-                    ) {
-                        Text(
-                            if (ui.notificationsGranted) "已开启" else "未授权",
-                            color = Piko.textSecondary,
-                            fontSize = 10.5.sp,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                        )
-                    }
-                }
-            }
-            PikoPillButton("电池白名单", PillStyle.Outline) {
-                runCatching {
-                    val pm = ctx.getSystemService(PowerManager::class.java)
-                    if (pm?.isIgnoringBatteryOptimizations(ctx.packageName) != true) {
-                        ctx.startActivity(
-                            Intent(
-                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:${ctx.packageName}"),
-                            )
-                        )
-                    } else {
-                        vm.toast("已在电池白名单中")
-                    }
-                }
-            }
-        }
-        Spacer(Modifier.height(10.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Outlined.BatteryChargingFull, null, tint = Piko.textMuted, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(
-                "加入电池优化白名单后，后台保活更稳定",
-                color = Piko.textMuted,
-                fontSize = 11.sp,
-            )
         }
     }
 }

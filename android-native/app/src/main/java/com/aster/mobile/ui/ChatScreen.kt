@@ -47,7 +47,6 @@ import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.ViewSidebar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -215,7 +214,15 @@ fun ChatScreen(
         ModelSheet(ui, onSelect = { vm.selectModel(it) }, onPrimary = { vm.selectPrimaryModel() }, onClose = { showModelSheet = false })
     }
     if (showWorkbench) {
-        WorkbenchSheet(vm, ui, onClose = { showWorkbench = false })
+        WorkbenchSheet(
+            vm = vm,
+            ui = ui,
+            onClose = { showWorkbench = false },
+            onOpenBrowser = {
+                showWorkbench = false
+                if (browserActive) showBrowserSheet = true
+            },
+        )
     }
 }
 
@@ -235,7 +242,11 @@ private fun ChatHeader(
     val sseOpen = ui.sseState == PikoSseClient.State.OPEN
     val alertCount = ui.approvals.size + ui.pendingSecrets.size +
         (if (ui.handoff?.status == "pending") 1 else 0)
-    val activeCount = ui.queue.size + (if (ui.live?.running == true) 1 else 0)
+    // Live automations add to the badge so the pill reflects real activity.
+    val automationCount = (ui.automations?.watchers?.items?.count { it.status == "active" } ?: 0) +
+        (ui.automations?.routines?.items?.count { it.status == "active" } ?: 0) +
+        (ui.automations?.reminders?.items?.count { it.status == "pending" || it.status == "queued" } ?: 0)
+    val activeCount = ui.queue.size + (if (ui.live?.running == true) 1 else 0) + automationCount
 
     val (dotColor, statusLabel) = when {
         companionMode == PikoLogoMode.Approval -> Piko.attention to "待审批"
@@ -304,7 +315,7 @@ private fun WorkbenchPill(
     subagentCount: Int,
     onClick: () -> Unit,
 ) {
-    val badgeCount = if (subagentCount > 0) subagentCount else activeCount
+    val badgeCount = alertCount + activeCount + subagentCount
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(999.dp),
@@ -1205,7 +1216,7 @@ private fun SecretInjectionSheet(
             kotlinx.coroutines.delay(1_000)
         }
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Piko.stage) {
+    PikoBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().padding(20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("安全凭据注入", color = Piko.foreground, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
@@ -1609,11 +1620,33 @@ private fun Composer(
 
 /* ============================ workbench sheet ============================ */
 
-/** 工作台 BottomSheet: approvals, secrets, handoff, subagents and queued messages. */
+/** Section header row inside the workbench sheet. */
+@Composable
+private fun WorkbenchSection(title: String, count: Int? = null) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(title, color = Piko.textMuted, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+        count?.let {
+            Spacer(Modifier.width(6.dp))
+            Text("$it", color = Piko.textMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+        }
+    }
+}
+
+/**
+ * 工作台 BottomSheet: live browser entry, pending approvals/secrets/handoff,
+ * subagents, queue, plus routines / watchers / reminders from /automations.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun WorkbenchSheet(vm: PikoViewModel, ui: PikoViewModel.UiState, onClose: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onClose, containerColor = Piko.stage) {
+private fun WorkbenchSheet(
+    vm: PikoViewModel,
+    ui: PikoViewModel.UiState,
+    onClose: () -> Unit,
+    onOpenBrowser: () -> Unit,
+) {
+    LaunchedEffect(Unit) { vm.refreshAutomations() }
+
+    PikoBottomSheet(onDismissRequest = onClose) {
         Column(
             Modifier
                 .fillMaxWidth()
@@ -1624,13 +1657,58 @@ private fun WorkbenchSheet(vm: PikoViewModel, ui: PikoViewModel.UiState, onClose
             Spacer(Modifier.height(12.dp))
 
             var any = false
+
+            // Live browser quick entry.
+            val browser = ui.browser
+            if (browser != null && browser.connected && browser.running != false) {
+                any = true
+                Surface(
+                    onClick = onOpenBrowser,
+                    shape = RoundedCornerShape(16.dp),
+                    color = Piko.card,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Piko.hairline),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PulsingDot(color = Piko.online, pulsing = true, size = 7.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("实时浏览器", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                browser.title.ifBlank { browser.url.ifBlank { "任务运行中" } },
+                                color = Piko.textMuted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text("展开", color = Piko.textSecondary, fontSize = 12.sp)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+
+            if (ui.approvals.isNotEmpty() || ui.pendingSecrets.isNotEmpty() ||
+                ui.handoff?.status == "pending"
+            ) {
+                WorkbenchSection("待处理")
+                Spacer(Modifier.height(6.dp))
+            }
             ui.approvals.forEach { any = true; ApprovalCapsule(it, vm); Spacer(Modifier.height(8.dp)) }
             ui.pendingSecrets.forEach { any = true; SecretCapsule(it, vm); Spacer(Modifier.height(8.dp)) }
             ui.handoff?.takeIf { it.status == "pending" }?.let {
                 any = true; HandoffCard(it, vm); Spacer(Modifier.height(8.dp))
             }
-            if (ui.subagents.isNotEmpty()) {
+
+            if (ui.subagents.isNotEmpty() || ui.queue.isNotEmpty()) {
                 any = true
+                WorkbenchSection("运行中", ui.subagents.size + ui.queue.size)
+                Spacer(Modifier.height(6.dp))
+            }
+            if (ui.subagents.isNotEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = Piko.card,
@@ -1666,13 +1744,187 @@ private fun WorkbenchSheet(vm: PikoViewModel, ui: PikoViewModel.UiState, onClose
                 Spacer(Modifier.height(8.dp))
             }
             if (ui.queue.isNotEmpty()) {
-                any = true
                 QueuePanel(ui.queue, ui.promoting, running = ui.activeStatus == "running", vm)
+                Spacer(Modifier.height(8.dp))
+            }
+
+            // Automations: routines / watchers / reminders.
+            val automations = ui.automations
+            if (automations != null) {
+                if (automations.routines.items.isNotEmpty()) {
+                    any = true
+                    WorkbenchSection("定时任务", automations.routines.items.size)
+                    Spacer(Modifier.height(6.dp))
+                    automations.routines.items.forEach { routine ->
+                        RoutineRow(routine, vm)
+                        Spacer(Modifier.height(8.dp))
+                    }
+                }
+                if (automations.watchers.items.isNotEmpty()) {
+                    any = true
+                    WorkbenchSection("事件监控", automations.watchers.items.size)
+                    Spacer(Modifier.height(6.dp))
+                    automations.watchers.items.forEach { watcher ->
+                        WatcherRow(watcher, vm)
+                        Spacer(Modifier.height(8.dp))
+                    }
+                }
+                if (automations.reminders.items.isNotEmpty()) {
+                    any = true
+                    WorkbenchSection("提醒", automations.reminders.items.size)
+                    Spacer(Modifier.height(6.dp))
+                    automations.reminders.items.forEach { reminder ->
+                        ReminderRow(reminder, vm)
+                        Spacer(Modifier.height(8.dp))
+                    }
+                }
             }
             if (!any) {
                 Text("当前没有待处理事项", color = Piko.textMuted, fontSize = 13.sp)
             }
             Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun RoutineRow(routine: com.aster.mobile.net.RoutineItem, vm: PikoViewModel) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = Piko.card,
+        border = androidx.compose.foundation.BorderStroke(1.dp, Piko.hairline),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        routine.title.ifBlank { routine.brief ?: "定时任务" },
+                        color = Piko.foreground,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        Format.routineScheduleLabel(
+                            routine.schedule?.kind ?: "",
+                            routine.schedule?.spec?.at,
+                            routine.schedule?.spec?.days ?: emptyList(),
+                            routine.schedule?.spec?.minutes,
+                        ) + " · " + (if (routine.mode == "agent") "代理执行" else "仅通知"),
+                        color = Piko.textMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+                MiniChip(
+                    when (routine.status) {
+                        "active" -> "运行中"
+                        "paused" -> "已暂停"
+                        else -> "已停止"
+                    },
+                    color = when (routine.status) {
+                        "active" -> Piko.online
+                        "paused" -> Piko.attention
+                        else -> Piko.textMuted
+                    },
+                )
+            }
+            routine.lastError?.let {
+                Text(it, color = Piko.destructive, fontSize = 11.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (routine.status == "active") {
+                    PikoPillButton("暂停", PillStyle.Outline) { vm.pauseRoutine(routine.id) }
+                } else {
+                    PikoPillButton("恢复", PillStyle.Outline) { vm.resumeRoutine(routine.id) }
+                }
+                PikoPillButton("立即执行", PillStyle.Outline) { vm.runRoutineNow(routine.id) }
+                PikoPillButton("删除", PillStyle.Destructive) { vm.deleteRoutine(routine.id) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatcherRow(watcher: com.aster.mobile.net.WatcherItem, vm: PikoViewModel) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = Piko.card,
+        border = androidx.compose.foundation.BorderStroke(1.dp, Piko.hairline),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        watcher.label.ifBlank { watcher.target },
+                        color = Piko.foreground,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "${watcher.kind} · ${watcher.target}" +
+                            (watcher.source?.let { " · ${it.intervalSec}s" } ?: ""),
+                        color = Piko.textMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                MiniChip(
+                    when (watcher.status) {
+                        "active" -> "监控中"
+                        "paused" -> "已暂停"
+                        "error" -> "异常"
+                        else -> watcher.status.ifBlank { "未知" }
+                    },
+                    color = when (watcher.status) {
+                        "active" -> Piko.online
+                        "error" -> Piko.destructive
+                        else -> Piko.attention
+                    },
+                )
+            }
+            watcher.source?.lastError?.let {
+                Text(it, color = Piko.destructive, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PikoPillButton("停止", PillStyle.Destructive) { vm.stopWatcher(watcher.id) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReminderRow(reminder: com.aster.mobile.net.ReminderItem, vm: PikoViewModel) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = Piko.card,
+        border = androidx.compose.foundation.BorderStroke(1.dp, Piko.hairline),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    reminder.content,
+                    color = Piko.foreground,
+                    fontSize = 13.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "到期 ${Format.isoShort(reminder.dueAt)} · ${reminder.status}",
+                    color = Piko.textMuted,
+                    fontSize = 11.sp,
+                )
+            }
+            PikoPillButton("取消", PillStyle.Outline) { vm.cancelReminder(reminder.id) }
         }
     }
 }
@@ -1687,7 +1939,7 @@ private fun ModelSheet(
     onPrimary: () -> Unit,
     onClose: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onClose, containerColor = Piko.stage) {
+    PikoBottomSheet(onDismissRequest = onClose) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             Text("选择模型", color = Piko.foreground, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(10.dp))

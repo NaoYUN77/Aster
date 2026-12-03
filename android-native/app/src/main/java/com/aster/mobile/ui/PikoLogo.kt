@@ -17,7 +17,9 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import com.aster.mobile.ui.theme.LocalPikoColors
 import com.aster.mobile.ui.theme.Piko
+import com.aster.mobile.ui.theme.PikoDarkColors
 
 enum class PikoLogoMode { Idle, Thinking, Busy, Approval }
 
@@ -32,12 +34,20 @@ fun PikoLogo(
     mode: PikoLogoMode = PikoLogoMode.Idle,
     orbitColor: Color = Color.Unspecified,
 ) {
+    // Web parity (PikoLogo.tsx): the orbit is a neutral monochrome ring
+    // (stroke=currentColor → textSecondary), never green — online state is only
+    // carried by the separate status dot. Approval switches the whole mark amber.
     val accent = when {
         mode == PikoLogoMode.Approval -> Piko.attention
-        orbitColor == Color.Unspecified -> Piko.online
+        orbitColor == Color.Unspecified -> Piko.textSecondary
         else -> orbitColor
     }
-    val eyeColor = if (mode == PikoLogoMode.Approval) Piko.attention else Piko.foreground
+    val dark = LocalPikoColors.current === PikoDarkColors
+    val eyeColor = when {
+        mode == PikoLogoMode.Approval -> Piko.attention
+        dark -> Color.White
+        else -> Piko.foreground
+    }
     val spin by rememberInfiniteTransition(label = "pikoOrbit").animateFloat(
         initialValue = 0f,
         targetValue = 360f,

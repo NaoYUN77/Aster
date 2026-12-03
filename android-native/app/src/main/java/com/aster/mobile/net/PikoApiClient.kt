@@ -67,6 +67,30 @@ class PikoApiClient(
         execute(request)
     }
 
+    private suspend fun put(path: String, body: String = ""): String = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url(url(path))
+            .put(body.toRequestBody(JSON_MEDIA))
+            .header("Accept", "application/json")
+            .build()
+        execute(request)
+    }
+
+    private suspend fun patch(path: String, body: String = ""): String = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url(url(path))
+            .patch(body.toRequestBody(JSON_MEDIA))
+            .header("Accept", "application/json")
+            .build()
+        execute(request)
+    }
+
+    private suspend fun delete(path: String): String = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url(url(path))
+            .delete()
+            .header("Accept", "application/json")
+            .build()
+        execute(request)
+    }
+
     private fun execute(request: Request): String {
         client.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
@@ -242,6 +266,144 @@ class PikoApiClient(
         val ws = base.replaceFirst(Regex("^http", RegexOption.IGNORE_CASE), "ws")
         val path = "$ws/api/v1/browser/ws"
         return if (maxWidth != null) "$path?maxWidth=$maxWidth" else path
+    }
+
+    /* ---------------- usage ---------------- */
+
+    suspend fun usageSummary(range: String = "1d"): UsageSummaryResponse =
+        decode(get("/api/v1/usage?range=${enc(range)}"))
+
+    suspend fun updateDailyTokenBudget(dailyTokenBudget: Long?): UsageBudgetResponse =
+        decode(
+            post(
+                "/api/v1/usage/budget",
+                "{\"dailyTokenBudget\":${dailyTokenBudget ?: "null"}}",
+            )
+        )
+
+    /* ---------------- connectors ---------------- */
+
+    suspend fun listConnectors(): ConnectorListResponse = decode(get("/api/v1/connectors"))
+
+    /** Idempotent create: an existing provider/slug pair returns 200 + created:false. */
+    suspend fun createConnector(provider: String, slug: String): CreateConnectorResponse =
+        decode(
+            post(
+                "/api/v1/connectors",
+                PikoJson.encodeToString(CreateConnectorRequest(provider, slug)),
+            )
+        )
+
+    suspend fun startConnectorOAuth(slug: String): OAuthStartResponse =
+        decode(post("/api/v1/connectors/${enc(slug)}/oauth/start"))
+
+    suspend fun deleteConnector(slug: String) {
+        delete("/api/v1/connectors/${enc(slug)}")
+    }
+
+    /* ---------------- mcp servers ---------------- */
+
+    suspend fun listMcpServers(): McpServersResponse = decode(get("/api/v1/mcp/servers"))
+
+    suspend fun startMcpOAuth(
+        serverName: String,
+        mode: String = "web",
+        redirectUrl: String? = null,
+    ): McpSignInStartResult =
+        decode(
+            post(
+                "/api/v1/mcp/servers/${enc(serverName)}/oauth/start",
+                PikoJson.encodeToString(McpOAuthStartRequest(mode, redirectUrl)),
+            )
+        )
+
+    suspend fun completeMcpOAuth(
+        serverName: String,
+        state: String,
+        redirectUrl: String,
+    ): McpSignInCompleteResult =
+        decode(
+            post(
+                "/api/v1/mcp/servers/${enc(serverName)}/oauth/complete",
+                PikoJson.encodeToString(McpSignInCompleteRequest(state, redirectUrl)),
+            )
+        )
+
+    /* ---------------- secrets vault ---------------- */
+
+    suspend fun listSavedSecrets(): SavedSecretsResponse = decode(get("/api/v1/secrets"))
+
+    suspend fun revokeSecret(secretId: String): RevokeSecretResponse =
+        decode(delete("/api/v1/secrets/${enc(secretId)}"))
+
+    /* ---------------- providers & model routing ---------------- */
+
+    suspend fun listProviderPresets(): ProviderPresetsResponse =
+        decode(get("/api/v1/provider-presets"))
+
+    suspend fun listProviders(): ProvidersListResponse = decode(get("/api/v1/providers"))
+
+    suspend fun createProvider(jsonBody: String): ProviderResponse =
+        decode(post("/api/v1/providers", jsonBody))
+
+    suspend fun updateProvider(id: String, jsonBody: String): ProviderResponse =
+        decode(patch("/api/v1/providers/${enc(id)}", jsonBody))
+
+    suspend fun deleteProvider(id: String) {
+        delete("/api/v1/providers/${enc(id)}")
+    }
+
+    /** Dry-run connectivity probe — nothing is persisted server-side. */
+    suspend fun testProviderDraft(jsonBody: String): ProviderTestResult =
+        decode(post("/api/v1/providers/test", jsonBody))
+
+    /** Connectivity probe for a saved provider (uses stored credentials). */
+    suspend fun testSavedProvider(id: String, modelId: String? = null): ProviderTestResult =
+        decode(
+            post(
+                "/api/v1/providers/${enc(id)}/test",
+                if (modelId != null) "{\"modelId\":${PikoJson.encodeToString(modelId)}}" else "{}",
+            )
+        )
+
+    suspend fun refreshProviderModels(id: String): ProviderRefreshResponse =
+        decode(post("/api/v1/providers/${enc(id)}/models/refresh"))
+
+    suspend fun getModelRouting(): ModelRoutingResponse = decode(get("/api/v1/model-routing"))
+
+    suspend fun updateModelRouting(jsonBody: String): ModelRoutingResponse =
+        decode(put("/api/v1/model-routing", jsonBody))
+
+    /* ---------------- automations (workbench) ---------------- */
+
+    suspend fun getAutomations(): AutomationsResponse = decode(get("/api/v1/automations"))
+
+    suspend fun pauseRoutine(id: Long) {
+        post("/api/v1/routines/$id/pause")
+    }
+
+    suspend fun resumeRoutine(id: Long) {
+        post("/api/v1/routines/$id/resume")
+    }
+
+    suspend fun runRoutineNow(id: Long) {
+        post("/api/v1/routines/$id/run-now")
+    }
+
+    suspend fun deleteRoutine(id: Long) {
+        delete("/api/v1/routines/$id")
+    }
+
+    suspend fun stopWatcher(id: Long) {
+        post("/api/v1/watchers/$id/stop")
+    }
+
+    suspend fun flushWatchDigest() {
+        post("/api/v1/watchers/digest/flush")
+    }
+
+    suspend fun cancelReminder(id: Long) {
+        post("/api/v1/reminders/$id/cancel")
     }
 
     private fun enc(value: String): String = java.net.URLEncoder.encode(value, "UTF-8")

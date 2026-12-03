@@ -73,6 +73,7 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         val notifBannerDismissed: Boolean = false,
         val themeMode: ThemeMode = ThemeMode.DARK,
         val subagents: List<com.aster.mobile.net.SubagentSnapshot> = emptyList(),
+        val automations: com.aster.mobile.net.AutomationsResponse? = null,
         val toast: String? = null,
     )
 
@@ -84,6 +85,7 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
     private val outgoing = LinkedHashMap<String, OutgoingMessage>()
     private val remoteSteers = LinkedHashMap<String, OutgoingMessage>()
 
+    @Volatile
     private var api: PikoApiClient? = null
     private var sse: PikoSseClient? = null
     private var sseCollectJob: Job? = null
@@ -95,6 +97,9 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
      * a re-pair instead of pinning the first PikoApiClient forever.
      */
     val browserStream = BrowserStreamClient(apiProvider = { api }, scope = viewModelScope)
+
+    /** Live REST client for native screens (usage / connectors / providers). Null while unpaired. */
+    fun apiClient(): PikoApiClient? = api
 
     private val keepAlivePrefs: SharedPreferences
         get() = app.getSharedPreferences("aster_keepalive", 0)
@@ -252,6 +257,7 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
             refreshApprovals()
             refreshPendingSecrets()
             refreshBrowserStatus()
+            refreshAutomations()
         }
     }
 
@@ -486,6 +492,35 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         val status = client.browserStatus()
         update { it.copy(browser = status) }
     }
+
+    /* ============================ automations ============================ */
+
+    fun refreshAutomations() = withApi { client ->
+        val a = client.getAutomations()
+        update { it.copy(automations = a) }
+    }
+
+    /** Automation op → silent refetch; failures surface as a toast, never a crash. */
+    private fun automationOp(doneToast: String? = null, op: suspend (PikoApiClient) -> Unit) {
+        val client = api ?: return
+        viewModelScope.launch {
+            try {
+                op(client)
+                refreshAutomations()
+                doneToast?.let { toast(it) }
+            } catch (e: Exception) {
+                toast((e as? ApiException)?.message ?: "操作失败")
+            }
+        }
+    }
+
+    fun pauseRoutine(id: Long) = automationOp("已暂停定时任务") { it.pauseRoutine(id) }
+    fun resumeRoutine(id: Long) = automationOp("已恢复定时任务") { it.resumeRoutine(id) }
+    fun runRoutineNow(id: Long) = automationOp("已触发立即执行") { it.runRoutineNow(id) }
+    fun deleteRoutine(id: Long) = automationOp("已删除定时任务") { it.deleteRoutine(id) }
+    fun stopWatcher(id: Long) = automationOp("已停止监控") { it.stopWatcher(id) }
+    fun flushWatchDigest() = automationOp { it.flushWatchDigest() }
+    fun cancelReminder(id: Long) = automationOp("已取消提醒") { it.cancelReminder(id) }
 
     /** Launch a suspend op against the current api client; silently skips while unpaired. */
     private inline fun withApi(crossinline block: suspend (PikoApiClient) -> Unit) {

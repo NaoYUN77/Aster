@@ -117,16 +117,8 @@ fun PikoRoot(vm: PikoViewModel, onRequestNotifications: () -> Unit = {}) {
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (tab) {
                 0 -> ChatScreen(vm, ui, onRequestNotifications)
-                1 -> LoopbackWebTab(
-                    baseUrl = ui.baseUrl,
-                    path = "/connectors",
-                    title = "连接",
-                )
-                2 -> LoopbackWebTab(
-                    baseUrl = ui.baseUrl,
-                    path = "/usage",
-                    title = "用量",
-                )
+                1 -> ConnectorsScreen(vm, ui)
+                2 -> UsageScreen(vm, ui)
                 else -> SettingsScreen(vm, ui)
             }
         }
