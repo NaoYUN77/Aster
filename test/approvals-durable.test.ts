@@ -304,3 +304,65 @@ test("Conversation.abort settles a parked durable approval as aborted", async ()
     approvals.close();
   }
 });
+
+test("parallel tool execution parks every sensitive call of one round on its own durable approval", async () => {
+  let executions = 0;
+  const { faux, models } = modelFixture();
+  // One assistant round carrying two sensitive calls: under parallel execution both reach the
+  // gate at once, so both must queue as durable pending rows instead of serializing or racing.
+  faux.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("mcp__crm__delete_record", { id: "rec-a" }, { id: "call-a" }),
+      fauxToolCall("mcp__crm__delete_record", { id: "rec-b" }, { id: "call-b" }),
+    ], { stopReason: "toolUse" }),
+    fauxAssistantMessage("Both records deleted."),
+  ]);
+
+  const approvals = new ApprovalService({ dbPath: ":memory:", log: () => {} });
+  const registry = createToolRegistry([
+    defineExtension({ name: "mcp-server-crm", tools: [sensitiveMcpWriteTool(() => { executions += 1; })] }),
+  ], { log: () => {} });
+  registry.setMcpAvailability("crm", "available");
+  registry.install(createDurableApprovalGateExtension({
+    approvals,
+    registry,
+    resolveWriteBoundary: () => tmpdir(),
+    log: () => {},
+  }));
+
+  const harness = await Harness.open(new MemoryStorage(), {
+    models, registry, settings: { toolExecution: "parallel" },
+  }, context);
+  try {
+    await bindDurableApprovals(approvals, harness, context);
+    const root = await harness.root(context, {
+      agent: { model: { provider: "faux", modelId: "faux-1" } },
+    });
+    harness.resume();
+    const submission = await root.submit({
+      type: "input",
+      content: "Delete rec-a and rec-b",
+      requestId: "req-durable-parallel",
+    }, context);
+
+    await waitForPending(approvals, 2);
+    const pending = approvals.listPending();
+    assert.equal(pending.length, 2, "each parallel sensitive call parked its own approval");
+    assert.equal(executions, 0, "nothing executes before an owner decision");
+
+    for (const row of pending) {
+      assert.equal(approvals.resolve(row.id, { decision: "approve_once" }).ok, true);
+    }
+    const settled = await submission.wait(context);
+    assert.equal(settled.status, "done");
+    assert.equal(executions, 2, "both approved calls executed exactly once");
+    assert.equal(approvals.listPending().length, 0);
+
+    const page = await root.entries({ order: "ascending" }, 50, undefined, context);
+    const results = page.items.filter((entry) => ToolResultEntry.is(entry));
+    assert.equal(results.length, 2, "the round keeps one result entry per call");
+  } finally {
+    await harness.close(context);
+    approvals.close();
+  }
+});

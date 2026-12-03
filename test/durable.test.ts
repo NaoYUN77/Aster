@@ -109,8 +109,8 @@ test("agent file tools survive reopening and completed requests are not executed
     const first = modelFixture("openai");
     first.faux.setResponses([
       fauxAssistantMessage(fauxToolCall("read", { path: "notes.md" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("write", { path: "notes.md", content: "Favorite color: blue.\n" }, { id: "save" }), { stopReason: "toolUse" }),
       fauxAssistantMessage([
-        fauxToolCall("write", { path: "notes.md", content: "Favorite color: blue.\n" }, { id: "save" }),
         fauxToolCall("read", { path: "notes.md" }, { id: "read-after-save" }),
         fauxToolCall("current_time", {}, { id: "clock" }),
       ], { stopReason: "toolUse" }),
@@ -599,5 +599,50 @@ test("SQLite reopen reuses requestId and retains the committed conversation", { 
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  }
+});
+
+test("the app composition executes independent calls of one round in parallel", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "personal-agent-parallel-test-"));
+  let app: Awaited<ReturnType<typeof openAgent>> | undefined;
+  try {
+    let active = 0;
+    let maxActive = 0;
+    const work = (name: string) => defineTool({
+      name,
+      description: `Wait briefly and report ${name}.`,
+      parameters: Type.Object({}, { additionalProperties: false }),
+      execute: async () => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        active -= 1;
+        return { output: [{ type: "text", text: `${name} done` }] };
+      },
+    });
+    const fixture = modelFixture("openai");
+    fixture.faux.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall("wait_one", {}, { id: "w1" }),
+        fauxToolCall("wait_two", {}, { id: "w2" }),
+      ], { stopReason: "toolUse" }),
+      (transcript) => {
+        for (const id of ["w1", "w2"]) {
+          const result = transcript.messages.find((message) => message.role === "toolResult" && message.toolCallId === id);
+          assert.ok(result?.role === "toolResult" && !result.isError, `tool result ${id} completed`);
+        }
+        return fauxAssistantMessage("Both done.");
+      },
+    ]);
+    app = await openAgent(appConfig(directory), fixture.models, undefined, {
+      extraExtensions: [defineExtension({ name: "parallel-tools", tools: [work("wait_one"), work("wait_two")] })],
+    });
+    assert.equal(
+      await app.reply({ ...request, requestId: "telegram:test:parallel", text: "Wait on both." }, running),
+      "Both done.",
+    );
+    assert.ok(maxActive >= 2, "one round's independent calls overlap under the app's parallel setting");
+  } finally {
+    try { await app?.close(); } finally { await rm(directory, { recursive: true, force: true }); }
   }
 });
