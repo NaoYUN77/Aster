@@ -17,15 +17,57 @@
 - 🛟 **模型自动切换链**：`MODEL_FALLBACKS` 按 429/超时/5xx 自动降级，粘性选择跨重启生效。
 - 📦 **小机器友好**：单容器部署，三块 SQLite，实测峰值 RSS 约 136 MiB。
 
+## 🚀 一键部署
+
+一条命令在 Linux 服务器上完成：环境检测 →（Ubuntu 可选）自动安装 Docker → 模型提供商向导 → 生成 `0600` 权限的 `.env` → 构建镜像（含 Web UI）→ 健康检查 → 打印 `aster://pair` 配对链接与二维码。
+
+远程一键（无需先克隆）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/NaoYUN77/Aster/main/deploy.sh | bash
+```
+
+克隆后部署：
+
+```sh
+git clone https://github.com/NaoYUN77/Aster.git && cd Aster && ./deploy.sh
+```
+
+国内服务器加速构建（构建期注入 npm 镜像）：
+
+```sh
+./deploy.sh --cn-mirror
+```
+
+向导依次询问：模型提供商（12 选 1，默认 DeepSeek）、`MODEL_ID`、API key（隐藏输入、不回显）、可选联网搜索凭据（`DEEPSEEK_WEB_API_KEY` / `EXA_API_KEY`）、EasyTier 中继地址（自动探测公网 IP）。防火墙/安全组**只需放行 TCP+UDP 11010**；`8787` 仅绑定回环，**绝不要暴露到公网**。
+
+日常运维：
+
+| 命令 | 作用 |
+| --- | --- |
+| `./deploy.sh update` | `git pull --ff-only` 后重建并平滑重启（数据卷全部保留） |
+| `./deploy.sh status` | 容器状态 + `/api/v1/health` + 资源占用 |
+| `./deploy.sh pair` | 重新打印配对链接与二维码 |
+| `./deploy.sh logs` | 实时日志 |
+| `./deploy.sh doctor` | 离线检查 `.env` 必填项与 `docker compose config` |
+| `./deploy.sh stop` / `restart` | 停止 / 重启 |
+
+非交互与自动化：`./deploy.sh --provider deepseek --model deepseek-flash --api-key <你的key> --yes`；`--dry-run` 预览将生成的 `.env`（凭据一律打码为 `***`）与将执行的命令，不写文件、不调用 Docker。
+
+### 客户端接入
+
+- **内置 Web UI**：镜像自带 `web/dist`，同机浏览器打开 `http://127.0.0.1:8787`（可用 `ASTER_WEB_PORT` 换端口）。
+- **桌面端**（`web/` Tauri）与 **Android**（`android-native/` 原生 Kotlin+Compose，或 `web/android/` Capacitor 壳）：粘贴 `aster://pair` 链接或扫码进入 EasyTier 私网，客户端本地回环直连服务端，不占系统 VPN 槽位。
+
 ## 目录
 
-[架构](#架构) · [记忆系统](#记忆系统) · [Dreaming](#dreaming) · [快速开始](#快速开始) · [模型自动切换](#模型自动切换model_fallbacks) · [常驻任务](#常驻任务) · [部署与运维](#部署与运维) · [已验证与尚未验证](#已验证与尚未验证) · [许可](#许可)
+[一键部署](#-一键部署) · [架构](#架构) · [记忆系统](#记忆系统) · [Dreaming](#dreaming) · [快速开始](#快速开始) · [模型自动切换](#模型自动切换model_fallbacks) · [内置工具与能力一览](#内置工具与能力一览) · [常驻任务](#常驻任务) · [部署与运维](#部署与运维) · [已验证与尚未验证](#已验证与尚未验证) · [许可](#许可)
 
 ## 架构
 
 设计原则，读架构图前先记住这三条：
 
-1. **单所有者意味着串行**：web 入口只有一个所有者会话，请求排队、工具顺序执行。放弃了并发吞吐，换来小机器上的确定性与低资源占用。
+1. **单所有者意味着请求串行**：web 入口只有一个所有者会话，请求排队逐个执行；单轮内部的工具调用支持并发（`toolExecution: "parallel"`），危险调用仍各自过审批门。放弃了多会话吞吐，换来小机器上的确定性与低资源占用。
 2. **持久先于投递**：任何回复先写进 SQLite 再经 SSE 送出；进程随时可以被杀，已完成轮次的历史不丢，重启后从 checkpoint replay。
 3. **观测走旁路**：Langfuse trace 只记标识、长度、耗时与结果码，不碰正文与凭据——观测能力不以扩大敏感面为代价。
 
@@ -71,7 +113,7 @@ flowchart TB
 | `mcp-oauth/<server>.json`（可选） | 远程 MCP server 的 OAuth token，仅属主可读 |
 | `providers.json`（可选） | 自定义模型提供商声明（地址与凭据变量名）；随数据目录一起备份 |
 
-约束：同一数据目录只允许一个应用进程（镜像入口以 `flock` 互斥）。web 入口只有一个所有者会话，但请求仍串行、工具顺序执行，单个请求等待上限 5 分钟，超时向底座请求取消（外部副作用不保证可撤销）。
+约束：同一数据目录只允许一个应用进程（镜像入口以 `flock` 互斥）。web 入口只有一个所有者会话，请求仍串行排队（工具调用在轮内并发执行），单个请求等待上限 5 分钟，超时向底座请求取消（外部副作用不保证可撤销）。
 
 ## 已验证与尚未验证
 
@@ -96,14 +138,6 @@ flowchart TB
 - 回复已持久化但请求收尾未执行时进程被杀，该轮的轮数计数会永久滞后一轮（回复与状态一致，压缩评估点后移）。见 issue #26。
 - 请求串行：一个进程一次只跑一条请求。长期繁忙时消息留在 web 请求队列中。
 - `bash` 等工具不是沙箱。
-
-## 对话示例
-
-> **TODO（维护者填写）**
->
-> 放一段脱敏后的真实 web 往返。不要编造对话。建议包含一条普通请求、一次工具调用、一次「记住这件事」，以及进程重启后的追问。删掉 token、用户 ID、文件路径和任何密钥。
->
-> 在补上之前，本节不是能力证据。
 
 ## 快速开始
 
@@ -218,9 +252,26 @@ flowchart LR
 
 查看状态：`npm run dreaming -- status`（只读，不打印消息正文或凭据）。日志事件为 `dreaming.trigger` / `dreaming.run.start` / `dreaming.run.layout` / `dreaming.run.live`（run 越过副本写了 live，已恢复）/ `dreaming.run.applied` / `dreaming.run.discarded` / `dreaming.run.failed`，只含 runId、动作、状态、计数与耗时。回滚记忆：`npm run memory -- history` 列出快照，`npm run memory -- restore <id>` 恢复某一份。
 
-## 工具
+## 内置工具与能力一览
 
-常驻工具包括底座的 `bash`、`read`、`write`、`edit`，以及 `current_time`、上表中的记忆工具和配置对应 Web 凭据后启用的 `web_search`、`web_fetch` 与 `exa_search`。内置工具使用底座 `defineTool` 注册；名称冲突在注册时直接拒绝。工具不是文件系统沙箱，生产环境应使用独立低权限用户运行。
+完整手册（每个工具的权限、`replay` 语义、启用条件与安全边界）见 [docs/tools.md](docs/tools.md)。治理模型：常驻工具直接向模型声明；连接器与 MCP 工具默认 deferred，经 `tool_search` 按 BM25 发现后调用；`read`/`write` 权限分级；危险 shell、越界写、越权调用统一挂起等所有者批准。内置工具用底座 `defineTool` 注册，名称冲突在注册时直接拒绝；`bash` 不是文件系统沙箱，生产环境应跑低权限容器（compose 默认 `cap_drop: ["ALL"]` + `no-new-privileges`）。
+
+| 分类 | 工具 | 启用条件 / 边界 |
+| --- | --- | --- |
+| 文件与 Shell | `bash` `read` `write` `edit` `current_time` | 始终启用；危险命令与越出工作区的写入需 owner 审批 |
+| 工作记忆 | `working_read` `working_update` | 始终启用 |
+| Web 搜索与抓取 | `web_search` `web_fetch` `exa_search` | 分别需 `DEEPSEEK_WEB_API_KEY` / `EXA_API_KEY`；共享并发门，SSRF 防护 |
+| 浏览器（10 个 `browser_*`） | `browser_navigate` `browser_snapshot` `browser_click` `browser_type` `browser_press_key` `browser_scroll` `browser_wait` `browser_tabs` `browser_screenshot` `browser_request_human_help` | 只授予子代理；compose 内置按需 Chromium sidecar，平时 ~10MB、180s 空闲自动停，登录态持久化；验证码/扫码可真人接管 |
+| 常驻任务 | `routine_create` `routine_list` `routine_pause` `routine_resume` `routine_delete` `routine_run_now` | `ROUTINES_ENABLED`（默认开） |
+| 提醒 | `reminder_create` `reminder_list` `reminder_cancel` | `REMINDERS_ENABLED`（默认开） |
+| 事件追踪 | `watch_create` `watch_list` `watch_stop` `watch_digest` | `WATCHERS_ENABLED`（默认开）；feed/X/GitHub watcher |
+| 技能 | `skill_list` `skill_load` | `SKILLS_ENABLED`（默认开） |
+| 子代理 | `spawn_subagent` `spawn_subagents` `wait_subagent` `cancel_subagent` | 始终启用；只读并发池 + 写锁串行，默认 15min 超时 |
+| 凭据与 HTTP | `request_secret_injection` `list_available_secrets` `http_request` `tool_search` | 始终启用；`{{secret:...}}` 盲注句柄，明文永不进模型上下文，按允许域注入 |
+| 连接器（36 个） | `connector_list` + GitHub/Gmail/Outlook/Linear/Notion/Google Calendar/Google Drive 读写工具 | `CONNECTORS_ENABLED`（默认开）；UI 内 OAuth 授权，凭据服务端注入 |
+| MCP | `mcp__<server>__<tool>`（动态注册） | `DATA_DIR/mcp.json`；远程 server 的 OAuth 走 `npm run mcp:auth` |
+
+内置工具合计 **79 个**（34 常驻 + 45 deferred/按需），外加按 `mcp.json` 动态注册的 MCP 工具。
 
 ## 常驻任务
 
@@ -250,7 +301,7 @@ flowchart LR
 
 `web_search`、`web_fetch` 与 `exa_search` 直接通过 Aster 的工具注册表执行，不需要 `mcp.json` 或额外进程。设置独立的 `DEEPSEEK_WEB_API_KEY` 并重启后 `web_search` 与 `web_fetch` 同时注册；设置 `EXA_API_KEY` 后注册 `exa_search`。两组凭据互不影响，未配置的那一组工具不向模型声明。Search 返回来源与摘要，Fetch 返回规范化标题和 Markdown 正文，`exa_search` 返回来源、snippet、发布时间，以及供应商关于结果如何生成的 notice。
 
-三项工具按只读权限治理，但远端调用可能计费，因此不可自动重放。它们共享最多 2 个正在执行的请求，单次等待上限 20 秒；两个 Search 的上游响应限 256 KiB、Fetch 限 512 KiB，模型可见结果限 24 KiB；搜索最多 10 条结果。Exa 免费账户每月 $10 credits、另有一次 $10 开户奖励（不绑卡），`exa_search` 固定 `type:"auto"` 且结果上限 10 条，以匹配其基础价。Fetch 会拒绝凭据 URL、IP literal、localhost／常见内部域名和自定义端口；这些本地检查不构成对供应商远端 DNS、重定向或 SSRF 行为的保证。供应商契约、价格与详细边界以本节为准；三项工具的真实 key 端到端验证尚未完成。
+三项工具按只读权限治理，但远端调用可能计费，因此不可自动重放。它们共享最多 4 个正在执行的请求（主会话与子代理共用），排队上限 16 条、单次等待上限 30 秒；两个 Search 的上游响应限 256 KiB、Fetch 限 512 KiB，模型可见结果限 24 KiB；搜索最多 10 条结果。Exa 免费账户每月 $10 credits、另有一次 $10 开户奖励（不绑卡），`exa_search` 固定 `type:"auto"` 且结果上限 10 条，以匹配其基础价。Fetch 会拒绝凭据 URL、IP literal、localhost／常见内部域名和自定义端口；这些本地检查不构成对供应商远端 DNS、重定向或 SSRF 行为的保证。供应商契约、价格与详细边界以本节为准；三项工具的真实 key 端到端验证尚未完成。
 
 ## 开发
 
@@ -262,6 +313,7 @@ npm test        # 全量离线测试
 
 ## 文档
 
+- [内置工具与能力手册](docs/tools.md)：全部 79 个内置工具 + MCP 的启用条件、权限与安全边界
 - [部署与运维手册](scripts/deploy/README.md)：镜像交付、Compose、卷备份与还原、维护命令、上线判定
 - [CI 门禁](scripts/ci/README.md)
 - [技术栈与版本基线](CLAUDE.md)
