@@ -12,9 +12,13 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.aster.mobile.state.PikoViewModel
+import com.aster.mobile.state.ThemeMode
 import com.aster.mobile.ui.PikoRoot
 import com.aster.mobile.ui.theme.PikoTheme
 
@@ -30,17 +34,25 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
-        // Dark scrim + transparent bars so the system bars melt into #0B0B0D.
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-        )
         requestNotificationPermissionIfNeeded()
         handleDeepLink(intent)
 
         setContent {
-            PikoTheme {
-                PikoRoot(vm)
+            val ui by vm.ui.collectAsState()
+            val dark = ThemeMode.resolveDark(ui.themeMode, isSystemInDarkTheme())
+            // Transparent bars melt into the palette; icon contrast follows the
+            // resolved theme — dark scrim icons for daylight, light scrim for obsidian.
+            androidx.compose.runtime.DisposableEffect(dark) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (dark) SystemBarStyle.dark(Color.TRANSPARENT)
+                    else SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+                    navigationBarStyle = if (dark) SystemBarStyle.dark(Color.TRANSPARENT)
+                    else SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+                )
+                onDispose {}
+            }
+            PikoTheme(dark = dark) {
+                PikoRoot(vm, onRequestNotifications = ::requestNotificationPermissionIfNeeded)
             }
         }
     }

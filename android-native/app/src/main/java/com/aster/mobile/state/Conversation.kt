@@ -169,6 +169,63 @@ object Conversation {
     fun steerFallbackCodes(code: String): Boolean =
         code == "NO_ACTIVE_REQUEST" || code == "REQUEST_NOT_ACTIVE"
 
+    /**
+     * One flattened tool-call row inside a [ToolCallGroupCapsule] — Kotlin mirror
+     * of `ToolCallEntry` in `web/src/features/chat/ToolRow.tsx`.
+     */
+    data class ToolCallEntry(val id: String, val name: String, val failed: Boolean)
+
+    /**
+     * A chat row plus the tool calls that belong to it — Kotlin mirror of
+     * `GroupedMessageEntry` in `web/src/features/chat/MessageList.tsx`.
+     */
+    data class GroupedEntry(val message: ChatItem, val trailingTools: List<ToolCallEntry>)
+
+    /**
+     * Merge consecutive tool-call rows into a single capsule attached to the
+     * assistant reply that follows them; orphan tool rows (no reply yet) keep a
+     * standalone capsule so no process state is lost. Ported 1:1 from
+     * `groupMessagesWithTrailingTools` in `web/src/features/chat/MessageList.tsx`.
+     */
+    fun groupMessagesWithTrailingTools(messages: List<ChatItem>): List<GroupedEntry> {
+        val result = ArrayList<GroupedEntry>(messages.size)
+        val pendingTools = ArrayList<ChatItem>()
+
+        fun flushOrphan() {
+            val first = pendingTools.firstOrNull() ?: return
+            result += GroupedEntry(first, pendingTools.map { it.toToolCallEntry() })
+            pendingTools.clear()
+        }
+
+        for (msg in messages) {
+            if (msg.toolName != null) {
+                pendingTools += msg
+                continue
+            }
+            if (msg.role == "assistant" && pendingTools.isNotEmpty()) {
+                result += GroupedEntry(msg, pendingTools.map { it.toToolCallEntry() })
+                pendingTools.clear()
+                continue
+            }
+            flushOrphan()
+            result += GroupedEntry(msg, emptyList())
+        }
+        flushOrphan()
+        return result
+    }
+
+    private fun ChatItem.toToolCallEntry(): ToolCallEntry =
+        ToolCallEntry(id = id, name = toolName ?: "", failed = toolFailed)
+
+    /** `formatTime` port (`web/src/lib/time.ts`): HH:mm, empty for invalid stamps. */
+    fun formatTime(timestamp: Long): String {
+        if (timestamp <= 0) return ""
+        return runCatching {
+            java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                .format(java.util.Date(timestamp))
+        }.getOrDefault("")
+    }
+
     /** Remote steer (from another client) → temporary live user row. */
     fun remoteSteerRow(
         steerId: String,

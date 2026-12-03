@@ -17,7 +17,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
-import com.aster.mobile.ui.theme.PikoColors
+import com.aster.mobile.ui.theme.Piko
 
 enum class PikoLogoMode { Idle, Thinking, Busy, Approval }
 
@@ -30,10 +30,14 @@ enum class PikoLogoMode { Idle, Thinking, Busy, Approval }
 fun PikoLogo(
     modifier: Modifier = Modifier,
     mode: PikoLogoMode = PikoLogoMode.Idle,
-    orbitColor: Color = PikoColors.Online,
+    orbitColor: Color = Color.Unspecified,
 ) {
-    val accent = if (mode == PikoLogoMode.Approval) PikoColors.Amber else orbitColor
-    val eyeColor = if (mode == PikoLogoMode.Approval) PikoColors.Amber else Color.White
+    val accent = when {
+        mode == PikoLogoMode.Approval -> Piko.attention
+        orbitColor == Color.Unspecified -> Piko.online
+        else -> orbitColor
+    }
+    val eyeColor = if (mode == PikoLogoMode.Approval) Piko.attention else Piko.foreground
     val spin by rememberInfiniteTransition(label = "pikoOrbit").animateFloat(
         initialValue = 0f,
         targetValue = 360f,
@@ -50,6 +54,9 @@ fun PikoLogo(
         label = "pikoOrbitSpin",
     )
 
+    // Draw-scope lambdas are not composable — resolve palette values up front.
+    val core = Piko.composer
+    val coreStroke = Piko.border
     Canvas(modifier) {
         val s = size.minDimension / 32f
         val c = center
@@ -68,10 +75,10 @@ fun PikoLogo(
             )
         }
 
-        // Dark core: r=9.2 fill #141418, hairline #30303a stroke.
-        drawCircle(color = Color(0xFF141418), radius = 9.2f * s, center = c)
+        // Core: composer fill + border hairline (theme-aware port of #141418/#30303a).
+        drawCircle(color = core, radius = 9.2f * s, center = c)
         drawCircle(
-            color = Color(0xFF30303A),
+            color = coreStroke,
             radius = 9.2f * s,
             center = c,
             style = Stroke(width = 1f * s),

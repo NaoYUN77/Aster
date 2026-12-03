@@ -230,6 +230,10 @@ class PikoApiClient(
 
     suspend fun browserClose(): BrowserStatusSnapshot = decode(post("/api/v1/browser/close"))
 
+    /** POST /browser/session/reset — clears cookies & site data, keeps the session. */
+    suspend fun browserReset(): BrowserStatusSnapshot =
+        decode<BrowserSessionOpResponse>(post("/api/v1/browser/session/reset")).status
+
     suspend fun browserHandoffResolve(handoffId: String, jsonBody: String) {
         post("/api/v1/browser/handoffs/${enc(handoffId)}/resolve", jsonBody)
     }

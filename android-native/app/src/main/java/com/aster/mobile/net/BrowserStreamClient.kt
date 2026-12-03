@@ -234,6 +234,9 @@ class BrowserStreamClient(
     private fun kotlinx.serialization.json.JsonElement.jsonObjectOrNull() =
         this as? kotlinx.serialization.json.JsonObject
 
+    /** Push a still frame (e.g. a手动 screenshot) through the same decode path. */
+    fun injectFrame(bytes: ByteArray) = enqueueDecode(bytes)
+
     /** Drop-old-keep-new decode: at most one decode in flight, only the newest frame queued. */
     private fun enqueueDecode(bytes: ByteArray) {
         latestEncoded.set(bytes)
