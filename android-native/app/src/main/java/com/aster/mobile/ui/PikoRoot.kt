@@ -2,6 +2,7 @@ package com.aster.mobile.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
@@ -51,11 +52,20 @@ fun PikoRoot(vm: PikoViewModel) {
         ui.connection == PikoViewModel.ConnectionState.ERROR
 
     if (unpaired) {
-        PairScreen(ui = ui, onPair = vm::pair, onDismissError = vm::clearError)
+        val savedTarget = remember { vm.savedPairTarget() }
+        PairScreen(
+            ui = ui,
+            savedTarget = savedTarget,
+            onPair = vm::pair,
+            onDismissError = vm::clearError,
+        )
         return
     }
 
     Scaffold(
+        // Lifting the whole scaffold (content + bottom bar) above the IME keeps the
+        // composer flush with the keyboard — no nav-bar-sized gap, no double padding.
+        modifier = Modifier.imePadding(),
         containerColor = PikoColors.Background,
         snackbarHost = {
             SnackbarHost(snackbar) { data ->

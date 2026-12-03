@@ -7,14 +7,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -27,41 +32,47 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.aster.mobile.R
 import com.aster.mobile.state.PikoViewModel
 import com.aster.mobile.ui.theme.PikoColors
 
-/** First-run pairing: paste an `aster://pair?...` link or a loopback/direct base URL. */
+/**
+ * First-run pairing: paste an `aster://pair?...` link or a loopback/direct base
+ * URL. Prefills the last stored target so a failed auto-reconnect never strands
+ * the user on a blank form.
+ */
 @Composable
 fun PairScreen(
     ui: PikoViewModel.UiState,
+    savedTarget: String,
     onPair: (String) -> Unit,
     onDismissError: () -> Unit,
 ) {
-    var input by remember { mutableStateOf("") }
+    var input by remember { mutableStateOf(savedTarget) }
+    val clipboard = LocalClipboardManager.current
     val connecting = ui.connection == PikoViewModel.ConnectionState.CONNECTING
 
     Surface(Modifier.fillMaxSize(), color = PikoColors.Background) {
         Column(
-            Modifier.fillMaxSize().padding(28.dp),
+            Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
             Surface(
                 shape = CircleShape,
                 color = PikoColors.Card,
-                modifier = Modifier.size(72.dp),
+                modifier = Modifier.size(88.dp),
             ) {
-                Icon(
-                    painter = painterResource(R.mipmap.ic_launcher_foreground),
-                    contentDescription = null,
-                    tint = PikoColors.Online,
-                    modifier = Modifier.padding(14.dp),
-                )
+                PikoLogo(Modifier.padding(16.dp))
             }
             Spacer(Modifier.height(20.dp))
             Text("Piko", color = PikoColors.Text, fontSize = 26.sp)
@@ -97,7 +108,19 @@ fun PairScreen(
                     unfocusedTextColor = PikoColors.Text,
                 ),
             )
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = {
+                    val clip = clipboard.getText()?.text?.trim().orEmpty()
+                    if (clip.isNotEmpty()) input = clip
+                },
+                modifier = Modifier.fillMaxWidth().height(44.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = PikoColors.TextDim),
+            ) {
+                Text("粘贴剪贴板", fontSize = 14.sp)
+            }
+            Spacer(Modifier.height(14.dp))
 
             Button(
                 onClick = { onPair(input) },
@@ -124,6 +147,19 @@ fun PairScreen(
                 }
             }
 
+            if (connecting) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    when (ui.connectPhase) {
+                        PikoViewModel.ConnectPhase.TUNNEL -> "正在建立 EasyTier 加密私网隧道…"
+                        else -> "正在检查服务就绪…"
+                    },
+                    color = PikoColors.TextFaint,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                )
+            }
+
             ui.error?.let { err ->
                 Spacer(Modifier.height(14.dp))
                 Surface(
@@ -140,6 +176,11 @@ fun PairScreen(
                             fontSize = 13.sp,
                             modifier = Modifier.weight(1f),
                         )
+                        if (input.isNotBlank()) {
+                            TextButton(onClick = { onPair(input) }) {
+                                Text("重试连接", color = PikoColors.Online)
+                            }
+                        }
                         TextButton(onClick = onDismissError) { Text("关闭", color = PikoColors.TextDim) }
                     }
                 }
