@@ -26,10 +26,23 @@ export type ProviderSpec = {
   /** Send the connection's scopes as `scope` on the authorization request (default true). */
   readonly sendScope?: boolean;
   /**
-   * How the token request is authenticated and encoded. `form` is the RFC 6749 default;
-   * `basic-json` sends HTTP Basic client credentials with a JSON body (Notion).
+   * The parameter name that carries scopes on the authorization request. Slack's v2 flow asks for
+   * `user_scope` when a user token (not a bot token) is wanted; everything else uses `scope`.
    */
-  readonly tokenRequest?: "form" | "basic-json";
+  readonly scopeParam?: string;
+  /**
+   * How the token request is authenticated and encoded. `form` is the RFC 6749 default;
+   * `basic-json` sends HTTP Basic client credentials with a JSON body (Notion); `json` sends the
+   * client credentials inside the JSON body (Feishu).
+   */
+  readonly tokenRequest?: "form" | "basic-json" | "json";
+  /** A PKCE provider that completes the exchange without a client secret (Spotify). */
+  readonly secretOptional?: boolean;
+  /**
+   * Custom token extraction when the access token is not at the top level of the response
+   * (Slack answers the user token under `authed_user`). Defaults to `tokenFromJson`.
+   */
+  readonly extractToken?: (body: Record<string, unknown>, nowMs: number) => Promise<OAuthToken> | OAuthToken;
   /**
    * `scope` sent on the token request. Microsoft requires it, and `offline_access` must be part of
    * it or no refresh token is issued; other providers reject or ignore unknown fields.
@@ -211,6 +224,103 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     },
     refreshScope: "openid email https://www.googleapis.com/auth/drive.file",
     profile: googleProfile,
+  },
+  feishu: {
+    authorizeUrl: "https://accounts.feishu.cn/open-apis/authen/v2/authorize",
+    tokenUrl: "https://open.feishu.cn/open-apis/authen/v2/oauth/token",
+    clientIdSecret: "feishu_client_id",
+    clientSecretSecret: "feishu_client_secret",
+    // Feishu v2 documents code_challenge; the token endpoint takes a JSON body with the client
+    // credentials inside rather than a form post.
+    pkce: true,
+    tokenRequest: "json",
+    profile: async (token, fetchImpl, signal) => {
+      const response = await fetchImpl("https://open.feishu.cn/open-apis/authen/v1/user_info", {
+        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+        signal,
+      });
+      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Feishu profile request failed");
+      const body = await boundedJson(response);
+      const data = typeof body.data === "object" && body.data !== null && !Array.isArray(body.data)
+        ? body.data as Record<string, unknown>
+        : undefined;
+      const label = [data?.name, data?.en_name, data?.email]
+        .find((value): value is string => typeof value === "string" && value !== "");
+      if (label === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Feishu profile response was invalid");
+      return label;
+    },
+  },
+  slack: {
+    authorizeUrl: "https://slack.com/oauth/v2/authorize",
+    tokenUrl: "https://slack.com/api/oauth.v2.access",
+    clientIdSecret: "slack_client_id",
+    clientSecretSecret: "slack_client_secret",
+    // Slack has no PKCE. `user_scope` asks for a user token; the v2 exchange then answers it under
+    // `authed_user.access_token` instead of the top-level bot token.
+    pkce: false,
+    scopeParam: "user_scope",
+    extractToken: (body, nowMs) => {
+      const authed = typeof body.authed_user === "object" && body.authed_user !== null && !Array.isArray(body.authed_user)
+        ? body.authed_user as Record<string, unknown>
+        : undefined;
+      const nested = authed !== undefined && typeof authed.access_token === "string" && authed.access_token !== "";
+      return tokenFromJson(nested ? authed : body, nowMs);
+    },
+    profile: async (token, fetchImpl, signal) => {
+      const response = await fetchImpl("https://slack.com/api/users.identity", {
+        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+        signal,
+      });
+      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Slack profile request failed");
+      const body = await boundedJson(response);
+      const user = typeof body.user === "object" && body.user !== null && !Array.isArray(body.user)
+        ? body.user as Record<string, unknown>
+        : undefined;
+      const label = [user?.name, user?.email]
+        .find((value): value is string => typeof value === "string" && value !== "");
+      if (label === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Slack profile response was invalid");
+      return label;
+    },
+  },
+  discord: {
+    authorizeUrl: "https://discord.com/oauth2/authorize",
+    tokenUrl: "https://discord.com/api/oauth2/token",
+    clientIdSecret: "discord_client_id",
+    clientSecretSecret: "discord_client_secret",
+    pkce: false,
+    profile: async (token, fetchImpl, signal) => {
+      const response = await fetchImpl("https://discord.com/api/users/@me", {
+        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+        signal,
+      });
+      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Discord profile request failed");
+      const body = await boundedJson(response);
+      const label = [body.global_name, body.username]
+        .find((value): value is string => typeof value === "string" && value !== "");
+      if (label === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Discord profile response was invalid");
+      return label;
+    },
+  },
+  spotify: {
+    authorizeUrl: "https://accounts.spotify.com/authorize",
+    tokenUrl: "https://accounts.spotify.com/api/token",
+    clientIdSecret: "spotify_client_id",
+    clientSecretSecret: "spotify_client_secret",
+    // Spotify documents S256 PKCE and accepts a secretless exchange for public clients.
+    pkce: true,
+    secretOptional: true,
+    profile: async (token, fetchImpl, signal) => {
+      const response = await fetchImpl("https://api.spotify.com/v1/me", {
+        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+        signal,
+      });
+      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Spotify profile request failed");
+      const body = await boundedJson(response);
+      const label = [body.display_name, body.id, body.email]
+        .find((value): value is string => typeof value === "string" && value !== "");
+      if (label === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Spotify profile response was invalid");
+      return label;
+    },
   },
 };
 

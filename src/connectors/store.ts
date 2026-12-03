@@ -10,6 +10,10 @@ export const OAUTH_PROVIDERS = [
   "notion",
   "google_calendar",
   "google_drive",
+  "feishu",
+  "slack",
+  "discord",
+  "spotify",
 ] as const;
 export type OAuthProvider = (typeof OAUTH_PROVIDERS)[number];
 
@@ -152,6 +156,74 @@ const DEFINITIONS: readonly DefinitionEntry[] = [
       "connector_google_drive_create_file", "connector_google_drive_update_file",
     ],
     writeTools: ["connector_google_drive_create_file", "connector_google_drive_update_file"],
+  },
+  {
+    provider: "feishu",
+    displayName: "飞书",
+    transport: "oauth",
+    defaultScopes: [
+      "im:message", "im:chat", "contact:user.base:readonly",
+      "docx:document", "calendar:calendar",
+    ],
+    tools: [
+      "connector_feishu_list_chats", "connector_feishu_get_messages", "connector_feishu_send_message",
+      "connector_feishu_update_message", "connector_feishu_read_doc", "connector_feishu_create_doc",
+      "connector_feishu_update_doc", "connector_feishu_list_events", "connector_feishu_create_event",
+      "connector_feishu_update_event",
+    ],
+    writeTools: [
+      "connector_feishu_send_message", "connector_feishu_update_message", "connector_feishu_create_doc",
+      "connector_feishu_update_doc", "connector_feishu_create_event", "connector_feishu_update_event",
+    ],
+  },
+  {
+    provider: "slack",
+    displayName: "Slack",
+    transport: "oauth",
+    // User-token scopes: `user_scope` on the authorize request, applied to authed_user.
+    defaultScopes: [
+      "channels:read", "channels:history", "groups:read", "groups:history",
+      "im:read", "im:history", "mpim:read", "mpim:history",
+      "chat:write", "reactions:write", "users:read",
+    ],
+    tools: [
+      "connector_slack_list_channels", "connector_slack_get_messages", "connector_slack_send_message",
+      "connector_slack_update_message", "connector_slack_delete_message",
+    ],
+    writeTools: [
+      "connector_slack_send_message", "connector_slack_update_message", "connector_slack_delete_message",
+    ],
+  },
+  {
+    provider: "discord",
+    displayName: "Discord",
+    transport: "oauth",
+    defaultScopes: ["identify", "guilds", "messages.read", "dm_channels.read", "dm_channels.messages.write"],
+    tools: [
+      "connector_discord_list_guilds", "connector_discord_list_channels", "connector_discord_get_messages",
+      "connector_discord_send_message", "connector_discord_update_message", "connector_discord_delete_message",
+    ],
+    writeTools: [
+      "connector_discord_send_message", "connector_discord_update_message", "connector_discord_delete_message",
+    ],
+  },
+  {
+    provider: "spotify",
+    displayName: "Spotify",
+    transport: "oauth",
+    defaultScopes: [
+      "user-read-playback-state", "user-modify-playback-state", "user-read-currently-playing",
+      "playlist-read-private", "playlist-read-collaborative",
+      "playlist-modify-public", "playlist-modify-private",
+      "user-library-read", "user-library-modify",
+    ],
+    tools: [
+      "connector_spotify_search", "connector_spotify_get_playback", "connector_spotify_control_playback",
+      "connector_spotify_list_playlists", "connector_spotify_create_playlist", "connector_spotify_update_playlist",
+    ],
+    writeTools: [
+      "connector_spotify_control_playback", "connector_spotify_create_playlist", "connector_spotify_update_playlist",
+    ],
   },
   {
     provider: "mcp_stdio",

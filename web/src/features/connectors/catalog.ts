@@ -1,3 +1,5 @@
+import discordIcon from "@/assets/connectors/discord.svg";
+import feishuIcon from "@/assets/connectors/feishu.svg";
 import gmailIcon from "@/assets/connectors/gmail.svg";
 import githubIcon from "@/assets/connectors/github.svg";
 import googleCalendarIcon from "@/assets/connectors/google-calendar.svg";
@@ -5,6 +7,8 @@ import googleDriveIcon from "@/assets/connectors/google-drive.svg";
 import linearIcon from "@/assets/connectors/linear.svg";
 import notionIcon from "@/assets/connectors/notion.svg";
 import outlookIcon from "@/assets/connectors/outlook.svg";
+import slackIcon from "@/assets/connectors/slack.svg";
+import spotifyIcon from "@/assets/connectors/spotify.svg";
 import type { Connector, ConnectorId } from "@/api/connectors";
 
 /** 本地静态品牌图标，不热链第三方资源。 */
@@ -76,6 +80,39 @@ export const CONNECTOR_CATALOG: ConnectorMeta[] = [
     description:
       "支持文件检索与读写（仅限 Aster 创建或打开的文件），不会删除文件。",
     permissions: ["搜索文件", "读取与写入 Google 文档"],
+  },
+  {
+    id: "feishu",
+    name: "飞书",
+    icon: feishuIcon,
+    tagline: "消息、云文档与日程",
+    description:
+      "支持会话消息收发、云文档读写与日程管理。",
+    permissions: ["读取与发送会话消息", "读写云文档", "读取与创建日程"],
+  },
+  {
+    id: "slack",
+    name: "Slack",
+    icon: slackIcon,
+    tagline: "频道消息收发与管理",
+    description: "支持频道浏览、消息读取、发送与更新。",
+    permissions: ["读取频道与消息", "发送与更新消息"],
+  },
+  {
+    id: "discord",
+    name: "Discord",
+    icon: discordIcon,
+    tagline: "服务器频道与消息",
+    description: "支持服务器频道浏览、消息读取、发送与更新。",
+    permissions: ["读取服务器与频道", "读取与发送消息"],
+  },
+  {
+    id: "spotify",
+    name: "Spotify",
+    icon: spotifyIcon,
+    tagline: "播放控制与歌单管理",
+    description: "支持检索、播放控制与歌单读写。",
+    permissions: ["搜索与读取播放状态", "控制播放", "读取与编辑歌单"],
   },
 ];
 

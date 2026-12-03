@@ -268,10 +268,10 @@ flowchart LR
 | 技能 | `skill_list` `skill_load` | `SKILLS_ENABLED`（默认开） |
 | 子代理 | `spawn_subagent` `spawn_subagents` `wait_subagent` `cancel_subagent` | 始终启用；只读并发池 + 写锁串行，默认 15min 超时 |
 | 凭据与 HTTP | `request_secret_injection` `list_available_secrets` `http_request` `tool_search` | 始终启用；`{{secret:...}}` 盲注句柄，明文永不进模型上下文，按允许域注入 |
-| 连接器（36 个） | `connector_list` + GitHub/Gmail/Outlook/Linear/Notion/Google Calendar/Google Drive 读写工具 | `CONNECTORS_ENABLED`（默认开）；UI 内 OAuth 授权，凭据服务端注入 |
+| 连接器（63 个） | `connector_list` + GitHub/Gmail/Outlook/Linear/Notion/Google Calendar/Google Drive/飞书/Slack/Discord/Spotify 读写工具 | `CONNECTORS_ENABLED`（默认开）；UI 内 OAuth 授权，凭据服务端注入 |
 | MCP | `mcp__<server>__<tool>`（动态注册） | `DATA_DIR/mcp.json`；远程 server 的 OAuth 走 `npm run mcp:auth` |
 
-内置工具合计 **79 个**（34 常驻 + 45 deferred/按需），外加按 `mcp.json` 动态注册的 MCP 工具。
+内置工具合计 **106 个**（34 常驻 + 72 deferred/按需），外加按 `mcp.json` 动态注册的 MCP 工具。
 
 ## 常驻任务
 

@@ -346,6 +346,10 @@ export async function runWebMode(
       modelVersion: () => modelVersion,
       ...(connectors === undefined ? {} : { connectors: connectors.service }),
       mcpOAuth: agent.mcpOAuth,
+      mcpManager: agent.mcpManager,
+      ...(skills === undefined || config.skills === undefined
+        ? {}
+        : { skills: { index: skills, enabled: config.skills.enabled } }),
       approvals,
       ...(agent.subagents === undefined ? {} : { subagents: agent.subagents }),
       ...(browser === undefined ? {} : { browser }),

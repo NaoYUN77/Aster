@@ -255,7 +255,11 @@ test("every write tool is registered as write, read tools stay read, and no dele
       assert.equal(registry.lookup(name)?.authz, "read", `${name} must stay read`);
     }
     const names = (env.extension.tools ?? []).map((tool) => tool.name);
+    // Message deletes are declared contract tools on slack/discord only; any other destructive
+    // verb stays banned, and no provider may grow a trash/destroy/purge/revoke surface.
+    const DECLARED_MESSAGE_DELETES = new Set(["connector_slack_delete_message", "connector_discord_delete_message"]);
     for (const name of names) {
+      if (DECLARED_MESSAGE_DELETES.has(name)) continue;
       assert.doesNotMatch(name, /delete|remove|trash|destroy|purge|revoke/i, `${name} is a destructive tool`);
     }
     // GitHub cannot delete an issue through this connector even indirectly: no such route exists.

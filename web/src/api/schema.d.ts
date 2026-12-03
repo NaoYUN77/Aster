@@ -526,6 +526,218 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/connectors/{provider}/oauth-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the masked OAuth app configuration for a provider
+         * @description Returns whether a client id/secret is configured and where it comes
+         *     from (`stored` = encrypted file written by PUT, `env` = secret files or
+         *     environment, `none`). The client secret is never returned.
+         *     `callbackUrl` is the value to paste into the provider's OAuth app
+         *     settings; when `CONNECTOR_OAUTH_REDIRECT_BASE_URL` is unset it defaults
+         *     to the loopback listener of this server.
+         */
+        get: operations["getConnectorOAuthConfig"];
+        /**
+         * Store an OAuth app client id/secret for a provider
+         * @description Encrypts and persists the OAuth app credentials in the server data
+         *     directory (`0600`). Stored credentials take precedence over secret
+         *     files and environment variables for every future OAuth flow and token
+         *     refresh. `callbackBaseUrl`, when given, must be an `https` origin or a
+         *     loopback `http` origin.
+         */
+        put: operations["putConnectorOAuthConfig"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connectors/{provider}/oauth/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Finish OAuth by pasting the browser callback URL
+         * @description Fallback for self-hosted setups without a public callback domain. The
+         *     client pastes the full URL the browser was redirected to; the server
+         *     extracts `code` and `state` and runs the same token exchange as
+         *     `GET /api/v1/connectors/oauth/callback`. `{ code, state }` as separate
+         *     fields is also accepted.
+         */
+        post: operations["completeConnectorOAuth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mcp/servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List MCP servers with live status and masked configuration
+         * @description Live registry view plus config echo for file-managed entries. Header
+         *     values are masked as `"***"` and env returns key names only; secrets
+         *     are never returned. `managed: false` marks host-injected entries
+         *     (e.g. the connector proxy) that cannot be edited through this API.
+         */
+        get: operations["listMcpServers"];
+        put?: never;
+        /**
+         * Add an MCP server to mcp.json and hot-reload it
+         * @description Validates the entry, writes `DATA_DIR/mcp.json` atomically (`0600`),
+         *     applies the live registry diff, broadcasts `mcp.changed`, then returns
+         *     the new summary and the full list. `${ENV_VAR}` references in url,
+         *     headers and env values are stored verbatim and resolved at spawn time.
+         */
+        post: operations["createMcpServer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mcp/servers/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove an mcp.json server, disconnect it and hot-reload */
+        delete: operations["deleteMcpServer"];
+        options?: never;
+        head?: never;
+        /** Partially update an mcp.json server and hot-reload it */
+        patch: operations["updateMcpServer"];
+        trace?: never;
+    };
+    "/api/v1/mcp/servers/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import standard mcp JSON config and hot-reload
+         * @description Accepts `{"rawJson": "..."}` where rawJson is a standard
+         *     `{"mcpServers": {...}}`, `{"servers": {...}}`, a `servers` array or a
+         *     bare name-to-entry map. `type` normalizes to `transport`, `sse` to
+         *     `http`, `oauth` to `auth`. Existing managed names are overwritten;
+         *     host-managed names are refused.
+         */
+        post: operations["importMcpServers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mcp/servers/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Dry-run connectivity probe for a candidate server config
+         * @description Does not persist anything. `http` entries are probed with a short
+         *     request; `stdio` entries check that the command resolves to an
+         *     executable on the server PATH.
+         */
+        post: operations["testMcpServer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List installed skills */
+        get: operations["listSkills"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/skills/reload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rescan the skills directory and hot-reload the index
+         * @description Skills deployed by the agent mid-session become available to the next
+         *     turn without a restart. Broadcasts `skills.changed`.
+         */
+        post: operations["reloadSkills"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/skills/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read one skill's SKILL.md body and file list */
+        get: operations["getSkill"];
+        put?: never;
+        post?: never;
+        /**
+         * Remove a skill directory and hot-reload the index
+         * @description The name must match the skill name shape and its realpath must stay
+         *     inside the skills root; symlinks escaping the root are refused.
+         *     Broadcasts `skills.changed`.
+         */
+        delete: operations["deleteSkill"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/events": {
         parameters: {
             query?: never;
@@ -911,7 +1123,7 @@ export interface components {
             effective?: "immediate" | "next_request";
         };
         /** @enum {string} */
-        ConnectorProvider: "github" | "gmail" | "outlook" | "linear" | "notion" | "google_calendar" | "google_drive" | "mcp_stdio";
+        ConnectorProvider: "github" | "gmail" | "outlook" | "linear" | "notion" | "google_calendar" | "google_drive" | "feishu" | "slack" | "discord" | "spotify" | "mcp_stdio";
         /** @enum {string} */
         ConnectorStatus: "pending" | "connected" | "error" | "revoked";
         ConnectorDefinition: {
@@ -920,7 +1132,7 @@ export interface components {
             /** @enum {string} */
             transport: "oauth" | "stdio";
             defaultScopes: string[];
-            /** @description Model tool names this provider can expose. Read tools are governed as read; the create/send/update tools are governed as write. No delete tool exists. */
+            /** @description Model tool names this provider can expose. Read tools are governed as read; the create/send/update tools are governed as write. The only delete tools are the declared message deletes on slack and discord. */
             tools: string[];
         };
         ConnectorConnection: {
@@ -941,8 +1153,7 @@ export interface components {
             connections: components["schemas"]["ConnectorConnection"][];
         };
         CreateConnectorRequest: {
-            /** @enum {string} */
-            provider: "github" | "gmail" | "mcp_stdio";
+            provider: components["schemas"]["ConnectorProvider"];
             slug: string;
             /**
              * @description `mcp_stdio` only. Must be named in the server's CONNECTOR_STDIO_ALLOWLIST;
@@ -959,6 +1170,117 @@ export interface components {
         OAuthStartResponse: {
             /** Format: uri */
             url: string;
+        };
+        ConnectorOAuthConfigResponse: {
+            provider: components["schemas"]["ConnectorProvider"];
+            configured: boolean;
+            /** @enum {string} */
+            source: "stored" | "env" | "none";
+            clientId: string | null;
+            hasClientSecret: boolean;
+            /** Format: uri */
+            callbackUrl: string;
+        };
+        ConnectorOAuthConfigPut: {
+            clientId: string;
+            /** @description Stored encrypted; never echoed back. */
+            clientSecret?: string;
+            /** @description https origin or loopback http origin; overrides the env redirect base. */
+            callbackBaseUrl?: string;
+        };
+        ConnectorOAuthCompleteRequest: {
+            /** @description Full URL the browser landed on; code and state are extracted server-side. */
+            callbackUrl?: string;
+            code?: string;
+            state?: string;
+        };
+        ConnectorOAuthCompleteResponse: {
+            connection: components["schemas"]["ConnectorConnection"];
+        };
+        McpServerSummary: {
+            name: string;
+            /** @enum {string} */
+            transport: "stdio" | "http";
+            url?: string;
+            command?: string;
+            args?: string[];
+            /** @description Header names with every value masked as "***". */
+            headers?: {
+                [key: string]: string;
+            };
+            /** @description Environment variable names only; values are never returned. */
+            envKeys?: string[];
+            hasOAuth: boolean;
+            /** @enum {string} */
+            authStatus: "none" | "authorized" | "auth_required";
+            available: boolean;
+            toolCount: number;
+            /** @description false for host-injected entries (connector proxy); they refuse mutation. */
+            managed: boolean;
+            redirectPort?: number;
+            callbackUrl?: string;
+            lastErrorCode?: string;
+        };
+        McpServerListResponse: {
+            items: components["schemas"]["McpServerSummary"][];
+        };
+        McpServerInput: {
+            name: string;
+            /** @enum {string} */
+            transport: "stdio" | "http";
+            url?: string;
+            command?: string;
+            args?: string[];
+            headers?: {
+                [key: string]: string;
+            };
+            env?: {
+                [key: string]: string;
+            };
+            oauth?: {
+                authorizeUrl?: string;
+                tokenUrl?: string;
+                clientId?: string;
+                scopes?: string[];
+            };
+        };
+        McpServerMutationResponse: {
+            server: components["schemas"]["McpServerSummary"];
+            items: components["schemas"]["McpServerSummary"][];
+        };
+        McpServerDeleteResponse: {
+            deleted: boolean;
+            name: string;
+            items: components["schemas"]["McpServerSummary"][];
+        };
+        McpServerImportResponse: {
+            imported: string[];
+            items: components["schemas"]["McpServerSummary"][];
+        };
+        McpServerTestResponse: {
+            ok: boolean;
+            latencyMs: number;
+            toolCount?: number;
+            message?: string;
+        };
+        SkillSummary: {
+            name: string;
+            description: string;
+            files: string[];
+            updatedAt: string | null;
+        };
+        SkillListResponse: {
+            enabled: boolean;
+            dir: string;
+            items: components["schemas"]["SkillSummary"][];
+        };
+        SkillDetailResponse: components["schemas"]["SkillSummary"] & {
+            body: string;
+        };
+        SkillDeleteResponse: {
+            deleted: boolean;
+            name: string;
+            items: components["schemas"]["SkillSummary"][];
         };
         /** @description Discriminated by the SSE `event:` name. `data` is JSON. */
         SseEvent: {
@@ -1089,6 +1411,26 @@ export interface components {
                 slug: string;
                 tool: string;
                 requestId: string;
+            };
+        } | {
+            /** @constant */
+            event: "mcp.changed";
+            /**
+             * @description Sent after an mcp.json write + hot reload; clients re-read
+             *     `GET /api/v1/mcp/servers`.
+             */
+            data: {
+                changed: string[];
+            };
+        } | {
+            /** @constant */
+            event: "skills.changed";
+            /**
+             * @description Sent after a skills index reload or a skill removal; clients
+             *     re-read `GET /api/v1/skills`.
+             */
+            data: {
+                deleted?: string;
             };
         } | {
             /** @constant */
@@ -2153,6 +2495,535 @@ export interface operations {
                 };
                 content: {
                     "text/html": string;
+                };
+            };
+        };
+    };
+    getConnectorOAuthConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: components["schemas"]["ConnectorProvider"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Masked OAuth app configuration. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorOAuthConfigResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            /** @description Connectors are disabled on this server. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    putConnectorOAuthConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: components["schemas"]["ConnectorProvider"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorOAuthConfigPut"];
+            };
+        };
+        responses: {
+            /** @description Stored; returns the masked configuration. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorOAuthConfigResponse"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            /** @description Connectors are disabled on this server. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    completeConnectorOAuth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: components["schemas"]["ConnectorProvider"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorOAuthCompleteRequest"];
+            };
+        };
+        responses: {
+            /** @description Authorization completed; returns the connection. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorOAuthCompleteResponse"];
+                };
+            };
+            /** @description The callback URL is missing code/state or the state is invalid. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            /** @description Provider token exchange failed. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Connectors are disabled on this server. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listMcpServers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description MCP server summaries. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerListResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createMcpServer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpServerInput"];
+            };
+        };
+        responses: {
+            /** @description Created and hot-reloaded. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerMutationResponse"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            /** @description A managed or host server with this name already exists. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Config persisted but the hot reload failed (`MCP_RELOAD_FAILED`). */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description MCP management is disabled on this server (`MCP_DISABLED`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deleteMcpServer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed and hot-reloaded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerDeleteResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description The entry is host-managed (`MCP_SERVER_EXTERNAL`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No managed server with this name. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Config persisted but the hot reload failed. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description MCP management is disabled on this server. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    updateMcpServer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpServerInput"];
+            };
+        };
+        responses: {
+            /** @description Updated and hot-reloaded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerMutationResponse"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            /** @description The entry is host-managed (`MCP_SERVER_EXTERNAL`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No managed server with this name. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Config persisted but the hot reload failed. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description MCP management is disabled on this server. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    importMcpServers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    rawJson: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Imported entries merged and hot-reloaded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerImportResponse"];
+                };
+            };
+            /** @description The JSON could not be parsed or no valid entries were found. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description Config persisted but the hot reload failed. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description MCP management is disabled on this server. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    testMcpServer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpServerInput"];
+            };
+        };
+        responses: {
+            /** @description Probe result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpServerTestResponse"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            /** @description MCP management is disabled on this server. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listSkills: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Skill index state and summaries. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillListResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    reloadSkills: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Reloaded index. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillListResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description The skills index is disabled (`SKILLS_DISABLED`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getSkill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Skill detail. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillDetailResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            /** @description The skills index is disabled. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deleteSkill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted and index reloaded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillDeleteResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            /** @description The skills index is disabled. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

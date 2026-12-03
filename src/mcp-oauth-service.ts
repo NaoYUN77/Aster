@@ -106,7 +106,7 @@ export type McpOAuthServiceOptions = {
  * live-reconnects authorized MCP servers without restarting Aster.
  */
 export class McpOAuthService {
-  readonly #servers: readonly McpServerConfig[];
+  #servers: readonly McpServerConfig[];
   readonly #dataDir: string;
   readonly #host: McpHost | undefined;
   readonly #hub: EventHub | undefined;
@@ -129,6 +129,11 @@ export class McpOAuthService {
     this.#startSignIn = options.startSignIn ?? startMcpSignIn;
     this.#completeSignIn = options.completeSignIn ?? completeMcpSignIn;
     this.#now = options.now ?? (() => Date.now());
+  }
+
+  /** Point the service at a freshly applied server list after a hot reload. */
+  updateConfig(config: McpFileConfig | undefined): void {
+    this.#servers = config?.servers ?? [];
   }
 
   async listServers(): Promise<readonly McpServerSummary[]> {

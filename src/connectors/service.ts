@@ -3,7 +3,9 @@ import type { McpStdioServerConfig } from "../mcp-config.js";
 import type { ConnectorsConfig } from "../config.js";
 import type { EventHub } from "../http/events.js";
 import { CredentialBroker, type CredentialBinding } from "./broker.js";
+import { DiscordClient } from "./discord.js";
 import { ConnectorError, connectorCode } from "./errors.js";
+import { FeishuClient } from "./feishu.js";
 import { GmailClient } from "./gmail.js";
 import { GithubClient } from "./github.js";
 import { GoogleCalendarClient } from "./google-calendar.js";
@@ -11,7 +13,10 @@ import { GoogleDriveClient } from "./google-drive.js";
 import { LinearClient } from "./linear.js";
 import { NotionClient } from "./notion.js";
 import type { ConnectorOAuth } from "./oauth.js";
+import { parseOAuthAppInput, type OAuthAppWriter } from "./oauth-apps.js";
 import { OutlookClient } from "./outlook.js";
+import { SlackClient } from "./slack.js";
+import { SpotifyClient } from "./spotify.js";
 import { stdioWorkingDirectory, validateStdioConnector } from "./stdio.js";
 import {
   isOAuthProvider,
@@ -30,6 +35,8 @@ export type ConnectorServiceOptions = {
   readonly ownerId: string;
   readonly dataDir: string;
   readonly hub?: EventHub;
+  /** Server-side OAuth app storage; enables the oauth-config endpoints. */
+  readonly apps?: OAuthAppWriter;
   readonly fetch?: typeof fetch;
   readonly log?: (line: string) => void;
   readonly now?: () => Date;
@@ -38,6 +45,16 @@ export type ConnectorServiceOptions = {
 export type ConnectorList = {
   readonly definitions: readonly ConnectorDefinition[];
   readonly connections: readonly ConnectorConnection[];
+};
+
+/** Masked OAuth-app view for the oauth-config endpoints; the secret itself never leaves the service. */
+export type OAuthConfigView = {
+  readonly provider: OAuthProvider;
+  readonly configured: boolean;
+  readonly source: "stored" | "env" | "none";
+  readonly clientId: string | null;
+  readonly hasClientSecret: boolean;
+  readonly callbackUrl: string;
 };
 
 /**
@@ -60,6 +77,11 @@ export class ConnectorService {
   readonly #notion: NotionClient;
   readonly #calendar: GoogleCalendarClient;
   readonly #drive: GoogleDriveClient;
+  readonly #feishu: FeishuClient;
+  readonly #slack: SlackClient;
+  readonly #discord: DiscordClient;
+  readonly #spotify: SpotifyClient;
+  readonly #apps: OAuthAppWriter | undefined;
   readonly #log: (line: string) => void;
   readonly #now: () => Date;
 
@@ -71,6 +93,7 @@ export class ConnectorService {
     this.#ownerId = options.ownerId;
     this.#dataDir = options.dataDir;
     this.#hub = options.hub;
+    this.#apps = options.apps;
     this.#log = options.log ?? ((line) => console.error(line));
     this.#now = options.now ?? (() => new Date());
     const fetchImpl = options.fetch ?? fetch;
@@ -85,6 +108,10 @@ export class ConnectorService {
       ...(options.now === undefined ? {} : { now: options.now }),
     });
     this.#drive = new GoogleDriveClient({ fetch: fetchImpl, timeoutMs: options.config.httpTimeoutMs });
+    this.#feishu = new FeishuClient({ fetch: fetchImpl, timeoutMs: options.config.httpTimeoutMs });
+    this.#slack = new SlackClient({ fetch: fetchImpl, timeoutMs: options.config.httpTimeoutMs });
+    this.#discord = new DiscordClient({ fetch: fetchImpl, timeoutMs: options.config.httpTimeoutMs });
+    this.#spotify = new SpotifyClient({ fetch: fetchImpl, timeoutMs: options.config.httpTimeoutMs });
   }
 
   list(): ConnectorList {
@@ -236,6 +263,40 @@ export class ConnectorService {
   /** The optional app URL for the OAuth success page; undefined means the page stays put. */
   get oauthReturnUrl(): string | undefined {
     return this.#config.oauthReturnUrl;
+  }
+
+  /** Masked view of one provider's OAuth app: sources and flags only, never the secret. */
+  async oauthConfig(provider: unknown): Promise<OAuthConfigView> {
+    if (!isOAuthProvider(provider)) {
+      throw new ConnectorError("CONNECTOR_INVALID_PROVIDER", "unsupported connector provider");
+    }
+    return this.#oauth.appConfig(provider);
+  }
+
+  /** Store a provider's OAuth app credentials; they then win over the provisioned secret files. */
+  async setOAuthConfig(provider: unknown, body: unknown): Promise<OAuthConfigView> {
+    if (!isOAuthProvider(provider)) {
+      throw new ConnectorError("CONNECTOR_INVALID_PROVIDER", "unsupported connector provider");
+    }
+    if (this.#apps === undefined) {
+      throw new ConnectorError("CONNECTOR_OAUTH_DISABLED", "oauth app storage is not available");
+    }
+    await this.#apps.put(provider, parseOAuthAppInput(body));
+    return this.#oauth.appConfig(provider);
+  }
+
+  /**
+   * Finish an authorization from a pasted callback URL (or raw code/state): the session lookup and
+   * token exchange are identical to the redirect callback route.
+   */
+  async completeOAuthUrl(provider: unknown, body: unknown): Promise<ConnectorConnection> {
+    if (!isOAuthProvider(provider)) {
+      throw new ConnectorError("CONNECTOR_INVALID_PROVIDER", "unsupported connector provider");
+    }
+    const { code, state } = parseOAuthCompletion(body);
+    const connection = await this.completeOAuth(state, code);
+    if (connection.provider !== provider) throw stateInvalid();
+    return connection;
   }
 
   async listRepositories(input: { readonly connection?: string; readonly perPage?: number }, binding: CredentialBinding) {
@@ -600,6 +661,257 @@ export class ConnectorService {
     this.#broker.revokeAll();
   }
 
+  // --- Feishu ---
+
+  async listFeishuChats(input: { readonly connection?: string; readonly pageSize?: number }, binding: CredentialBinding) {
+    return this.#withConnection("feishu", input.connection, binding, "connector_feishu_list_chats",
+      (connection, token) => this.#feishu.listChats(token, { ...(input.pageSize === undefined ? {} : { pageSize: input.pageSize }) }));
+  }
+
+  async getFeishuMessages(
+    input: { readonly connection?: string; readonly chatId: string; readonly pageSize?: number },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("feishu", input.connection, binding, "connector_feishu_get_messages",
+      (connection, token) => this.#feishu.getMessages(token, input.chatId, { ...(input.pageSize === undefined ? {} : { pageSize: input.pageSize }) }));
+  }
+
+  async sendFeishuMessage(
+    input: { readonly connection?: string; readonly chatId: string; readonly text: string },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("feishu", input.connection, binding, "connector_feishu_send_message",
+      (connection, token) => this.#feishu.sendMessage(token, input.chatId, input.text));
+  }
+
+  async updateFeishuMessage(
+    input: { readonly connection?: string; readonly messageId: string; readonly text: string },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("feishu", input.connection, binding, "connector_feishu_update_message",
+      (connection, token) => this.#feishu.updateMessage(token, input.messageId, input.text));
+  }
+
+  async readFeishuDoc(input: { readonly connection?: string; readonly documentId: string }, binding: CredentialBinding) {
+    return this.#withConnection("feishu", input.connection, binding, "connector_feishu_read_doc",
+      (connection, token) => this.#feishu.readDoc(token, input.documentId));
+  }
+
+  async createFeishuDoc(input: { readonly connection?: string; readonly title: string }, binding: CredentialBinding) {
+    return this.#withConnection("feishu", input.connection, binding, "connector_feishu_create_doc",
+      (connection, token) => this.#feishu.createDoc(token, input.title));
+  }
+
+  async updateFeishuDoc(
+    input: { readonly connection?: string; readonly documentId: string; readonly text: string },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("feishu", input.connection, binding, "connector_feishu_update_doc",
+      (connection, token) => this.#feishu.updateDoc(token, input.documentId, input.text));
+  }
+
+  async listFeishuEvents(input: { readonly connection?: string; readonly pageSize?: number }, binding: CredentialBinding) {
+    return this.#withConnection("feishu", input.connection, binding, "connector_feishu_list_events",
+      (connection, token) => this.#feishu.listEvents(token, { ...(input.pageSize === undefined ? {} : { pageSize: input.pageSize }) }));
+  }
+
+  async createFeishuEvent(
+    input: {
+      readonly connection?: string;
+      readonly summary: string;
+      readonly startTs: string;
+      readonly endTs: string;
+      readonly description?: string;
+    },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("feishu", input.connection, binding, "connector_feishu_create_event",
+      (connection, token) => this.#feishu.createEvent(token, {
+        summary: input.summary,
+        startTs: input.startTs,
+        endTs: input.endTs,
+        ...(input.description === undefined ? {} : { description: input.description }),
+      }));
+  }
+
+  async updateFeishuEvent(
+    input: {
+      readonly connection?: string;
+      readonly eventId: string;
+      readonly summary?: string;
+      readonly description?: string;
+    },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("feishu", input.connection, binding, "connector_feishu_update_event",
+      (connection, token) => this.#feishu.updateEvent(token, input.eventId, {
+        ...(input.summary === undefined ? {} : { summary: input.summary }),
+        ...(input.description === undefined ? {} : { description: input.description }),
+      }));
+  }
+
+  // --- Slack ---
+
+  async listSlackChannels(input: { readonly connection?: string; readonly limit?: number }, binding: CredentialBinding) {
+    return this.#withConnection("slack", input.connection, binding, "connector_slack_list_channels",
+      (connection, token) => this.#slack.listChannels(token, { ...(input.limit === undefined ? {} : { limit: input.limit }) }));
+  }
+
+  async getSlackMessages(
+    input: { readonly connection?: string; readonly channel: string; readonly limit?: number },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("slack", input.connection, binding, "connector_slack_get_messages",
+      (connection, token) => this.#slack.getMessages(token, input.channel, { ...(input.limit === undefined ? {} : { limit: input.limit }) }));
+  }
+
+  async sendSlackMessage(
+    input: { readonly connection?: string; readonly channel: string; readonly text: string },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("slack", input.connection, binding, "connector_slack_send_message",
+      (connection, token) => this.#slack.sendMessage(token, input.channel, input.text));
+  }
+
+  async updateSlackMessage(
+    input: { readonly connection?: string; readonly channel: string; readonly ts: string; readonly text: string },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("slack", input.connection, binding, "connector_slack_update_message",
+      (connection, token) => this.#slack.updateMessage(token, input.channel, input.ts, input.text));
+  }
+
+  async deleteSlackMessage(
+    input: { readonly connection?: string; readonly channel: string; readonly ts: string },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("slack", input.connection, binding, "connector_slack_delete_message",
+      (connection, token) => this.#slack.deleteMessage(token, input.channel, input.ts));
+  }
+
+  // --- Discord ---
+
+  async listDiscordGuilds(input: { readonly connection?: string }, binding: CredentialBinding) {
+    return this.#withConnection("discord", input.connection, binding, "connector_discord_list_guilds",
+      (connection, token) => this.#discord.listGuilds(token));
+  }
+
+  async listDiscordChannels(
+    input: { readonly connection?: string; readonly guildId?: string },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("discord", input.connection, binding, "connector_discord_list_channels",
+      (connection, token) => this.#discord.listChannels(token, { ...(input.guildId === undefined ? {} : { guildId: input.guildId }) }));
+  }
+
+  async getDiscordMessages(
+    input: { readonly connection?: string; readonly channelId: string; readonly limit?: number },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("discord", input.connection, binding, "connector_discord_get_messages",
+      (connection, token) => this.#discord.getMessages(token, input.channelId, { ...(input.limit === undefined ? {} : { limit: input.limit }) }));
+  }
+
+  async sendDiscordMessage(
+    input: { readonly connection?: string; readonly channelId: string; readonly content: string },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("discord", input.connection, binding, "connector_discord_send_message",
+      (connection, token) => this.#discord.sendMessage(token, input.channelId, input.content));
+  }
+
+  async updateDiscordMessage(
+    input: { readonly connection?: string; readonly channelId: string; readonly messageId: string; readonly content: string },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("discord", input.connection, binding, "connector_discord_update_message",
+      (connection, token) => this.#discord.updateMessage(token, input.channelId, input.messageId, input.content));
+  }
+
+  async deleteDiscordMessage(
+    input: { readonly connection?: string; readonly channelId: string; readonly messageId: string },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("discord", input.connection, binding, "connector_discord_delete_message",
+      (connection, token) => this.#discord.deleteMessage(token, input.channelId, input.messageId));
+  }
+
+  // --- Spotify ---
+
+  async searchSpotify(
+    input: { readonly connection?: string; readonly query: string; readonly type?: string; readonly limit?: number },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("spotify", input.connection, binding, "connector_spotify_search",
+      (connection, token) => this.#spotify.search(token, input.query, {
+        ...(input.type === undefined ? {} : { type: input.type }),
+        ...(input.limit === undefined ? {} : { limit: input.limit }),
+      }));
+  }
+
+  async getSpotifyPlayback(input: { readonly connection?: string }, binding: CredentialBinding) {
+    return this.#withConnection("spotify", input.connection, binding, "connector_spotify_get_playback",
+      (connection, token) => this.#spotify.getPlayback(token));
+  }
+
+  async controlSpotifyPlayback(
+    input: {
+      readonly connection?: string;
+      readonly action: "play" | "pause" | "next" | "previous" | "shuffle" | "repeat" | "volume" | "seek";
+      readonly shuffle?: boolean;
+      readonly repeat?: string;
+      readonly volumePercent?: number;
+      readonly positionMs?: number;
+    },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("spotify", input.connection, binding, "connector_spotify_control_playback",
+      (connection, token) => this.#spotify.controlPlayback(token, {
+        action: input.action,
+        ...(input.shuffle === undefined ? {} : { shuffle: input.shuffle }),
+        ...(input.repeat === undefined ? {} : { repeat: input.repeat }),
+        ...(input.volumePercent === undefined ? {} : { volumePercent: input.volumePercent }),
+        ...(input.positionMs === undefined ? {} : { positionMs: input.positionMs }),
+      }));
+  }
+
+  async listSpotifyPlaylists(input: { readonly connection?: string; readonly limit?: number }, binding: CredentialBinding) {
+    return this.#withConnection("spotify", input.connection, binding, "connector_spotify_list_playlists",
+      (connection, token) => this.#spotify.listPlaylists(token, { ...(input.limit === undefined ? {} : { limit: input.limit }) }));
+  }
+
+  async createSpotifyPlaylist(
+    input: { readonly connection?: string; readonly name: string; readonly description?: string; readonly isPublic?: boolean },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("spotify", input.connection, binding, "connector_spotify_create_playlist",
+      (connection, token) => this.#spotify.createPlaylist(token, {
+        name: input.name,
+        ...(input.description === undefined ? {} : { description: input.description }),
+        ...(input.isPublic === undefined ? {} : { isPublic: input.isPublic }),
+      }));
+  }
+
+  async updateSpotifyPlaylist(
+    input: {
+      readonly connection?: string;
+      readonly playlistId: string;
+      readonly name?: string;
+      readonly description?: string;
+      readonly isPublic?: boolean;
+      readonly addUris?: readonly string[];
+    },
+    binding: CredentialBinding,
+  ) {
+    return this.#withConnection("spotify", input.connection, binding, "connector_spotify_update_playlist",
+      (connection, token) => this.#spotify.updatePlaylist(token, input.playlistId, {
+        ...(input.name === undefined ? {} : { name: input.name }),
+        ...(input.description === undefined ? {} : { description: input.description }),
+        ...(input.isPublic === undefined ? {} : { isPublic: input.isPublic }),
+        ...(input.addUris === undefined ? {} : { addUris: input.addUris }),
+      }));
+  }
+
   async #withConnection<T>(
     provider: OAuthProvider,
     slug: string | undefined,
@@ -680,4 +992,39 @@ export class ConnectorService {
 
 function stateInvalid(): ConnectorError {
   return new ConnectorError("CONNECTOR_OAUTH_STATE_INVALID", "OAuth state is invalid or has expired");
+}
+
+/** Accept `{callbackUrl}` or `{code, state}` and normalize both into the code/state pair. */
+function parseOAuthCompletion(body: unknown): { readonly code: string; readonly state: string } {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new ConnectorError("CONNECTOR_INVALID_INPUT", "body must be an object with callbackUrl or code and state");
+  }
+  const input = body as Record<string, unknown>;
+  if (typeof input.callbackUrl === "string" && input.callbackUrl !== "") {
+    if (input.callbackUrl.length > 8_192) {
+      throw new ConnectorError("CONNECTOR_INVALID_INPUT", "callbackUrl is too long");
+    }
+    let url: URL;
+    try {
+      url = new URL(input.callbackUrl);
+    } catch {
+      throw new ConnectorError("CONNECTOR_INVALID_INPUT", "callbackUrl is not a valid URL");
+    }
+    if (url.protocol !== "https:" && url.hostname !== "127.0.0.1" && url.hostname !== "localhost") {
+      throw new ConnectorError("CONNECTOR_INVALID_INPUT", "callbackUrl must be an https or loopback http URL");
+    }
+    if (url.searchParams.has("error")) {
+      throw new ConnectorError("CONNECTOR_OAUTH_EXCHANGE_FAILED", "the provider denied the authorization request");
+    }
+    const code = url.searchParams.get("code");
+    const state = url.searchParams.get("state");
+    if (code === null || state === null) {
+      throw new ConnectorError("CONNECTOR_INVALID_INPUT", "callbackUrl must carry code and state query parameters");
+    }
+    return { code, state };
+  }
+  if (typeof input.code === "string" && typeof input.state === "string") {
+    return { code: input.code, state: input.state };
+  }
+  throw new ConnectorError("CONNECTOR_INVALID_INPUT", "body must be an object with callbackUrl or code and state");
 }
