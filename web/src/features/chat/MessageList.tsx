@@ -63,18 +63,14 @@ export function groupMessagesWithTrailingTools(
       continue;
     }
     if (pendingTools.length > 0) {
-      for (const toolMsg of pendingTools) {
-        result.push({ message: toolMsg, trailingTools: [] });
-      }
+      result.push({ message: pendingTools[0]!, trailingTools: pendingTools });
       pendingTools = [];
     }
     result.push({ message: msg, trailingTools: [] });
   }
 
   if (pendingTools.length > 0) {
-    for (const toolMsg of pendingTools) {
-      result.push({ message: toolMsg, trailingTools: [] });
-    }
+    result.push({ message: pendingTools[0]!, trailingTools: pendingTools });
   }
 
   return result;

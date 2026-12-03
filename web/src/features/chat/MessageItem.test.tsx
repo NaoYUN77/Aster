@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { DisplayMessage } from "./display-messages";
 import { MessageItem } from "./MessageItem";
 import { groupMessagesWithTrailingTools } from "./MessageList";
+import { ToolCallGroupCapsule } from "./ToolRow";
 
 function displayMessage(overrides: Partial<DisplayMessage> = {}): DisplayMessage {
   return {
@@ -76,6 +77,50 @@ describe("MessageItem 工具行", () => {
       />,
     );
     expect(html.indexOf("验收清单已完成")).toBeLessThan(html.indexOf("web_search"));
+    expect(html).toContain('data-tool-group-capsule="true"');
+  });
+
+  it("多个工具调用默认收起为单个胶囊，展开后显示全部工具明细", () => {
+    const tools = [
+      displayMessage({ id: "t1", tool: { name: "http_request", status: "done" } }),
+      displayMessage({ id: "t2", tool: { name: "http_request", status: "done" } }),
+      displayMessage({ id: "t3", tool: { name: "watch_create", status: "done" } }),
+    ];
+    const reply = displayMessage({
+      id: "a2",
+      role: "assistant",
+      text: "已开始监控。",
+    });
+    const grouped = groupMessagesWithTrailingTools([...tools, reply]);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]!.trailingTools).toHaveLength(3);
+
+    const collapsedHtml = renderToStaticMarkup(
+      <MessageItem
+        message={grouped[0]!.message}
+        trailingTools={grouped[0]!.trailingTools}
+        onRetry={() => {}}
+      />,
+    );
+    expect(collapsedHtml).toContain('data-tool-group-capsule="true"');
+    expect(collapsedHtml).toContain("调用了 3 个工具");
+    expect(collapsedHtml).toContain("全部完成");
+    expect(collapsedHtml).not.toContain('data-tool-group-list="true"');
+    expect(collapsedHtml).not.toContain("watch_create");
+
+    const expandedHtml = renderToStaticMarkup(
+      <ToolCallGroupCapsule
+        defaultExpanded
+        tools={[
+          { id: "t1", name: "http_request", status: "done" },
+          { id: "t2", name: "http_request", status: "done" },
+          { id: "t3", name: "watch_create", status: "done" },
+        ]}
+      />,
+    );
+    expect(expandedHtml).toContain('data-tool-group-list="true"');
+    expect(expandedHtml).toContain("http_request");
+    expect(expandedHtml).toContain("watch_create");
   });
 });
 
