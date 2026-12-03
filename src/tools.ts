@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { obj } from "@earendil-works/pi-schema";
-import { createRegistry, defineExtension, defineTool, GenerationTask, hook, type Extension, type Registry, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, defineTool, GenerationTask, hook, type Extension, type Registry, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
+import type { ArtifactStore } from "./runtime/oneshot/index.js";
 import { beginToolExecution, recordGeneration, recordRegistryDecision, type TraceFields } from "./trace.js";
 
 export const currentTime = defineTool({
@@ -69,6 +70,8 @@ export type ToolRegistryOptions = {
   readonly onToolLifecycle?: (event: { readonly phase: "start" | "end"; readonly tool: string }) => void;
   /** Optional deduped observer fired once per terminal LLM response (e.g. ADR-0007 usage ledger). */
   readonly onGeneration?: (message: AssistantMessage, api: { readonly conversationId: string; readonly taskId: string }) => void;
+  /** Optional oversized-output interceptor; absent disables spilling entirely. */
+  readonly spill?: ToolOutputSpill;
 };
 
 export interface ToolRegistry extends Registry {
@@ -90,6 +93,80 @@ const READ_TOOLS = new Set(["read", "current_time", "working_read", "tool_search
 export function toolIsReadOnly(tool: ToolRegistration & { readonly governance?: ToolGovernance }): boolean {
   if (tool.governance !== undefined) return tool.governance.authz === "read";
   return READ_TOOLS.has(tool.name);
+}
+
+/**
+ * Oversized tool-output interceptor. When the combined text of a result exceeds
+ * `maxInlineChars`, the whole output is persisted under `<runs>/<runId>/artifacts/` and the
+ * model receives a bounded preview plus the artifact pointer — it can page through the file
+ * with `read`/`offset`/`limit` instead of paying for the full body every turn. Results at or
+ * below the threshold pass through byte-identically, and `exempt` lets the host keep `read`
+ * calls on artifact paths from spilling into a second artifact (no truncation recursion).
+ */
+export type ToolOutputSpill = {
+  /** Run id that owns the spilled artifacts (the main agent uses a fixed id). */
+  readonly runId: string;
+  /** Combined text bytes at or below this stay inline. */
+  readonly maxInlineChars: number;
+  /** Preview length returned to the model once spilled. */
+  readonly previewChars: number;
+  readonly store: ArtifactStore;
+  /** True when this call's result must never spill (e.g. `read` on an artifact path). */
+  readonly exempt?: (tool: string, args: unknown) => boolean;
+};
+
+type ToolOutputItem = { readonly type?: unknown; readonly text?: unknown };
+
+function isTextItem(item: unknown): item is { readonly type: "text"; readonly text: string } {
+  return item !== null && typeof item === "object"
+    && (item as ToolOutputItem).type === "text"
+    && typeof (item as ToolOutputItem).text === "string";
+}
+
+/** Spill-aware result mapping; a store failure degrades to the original result, never a new error. */
+export function applyToolOutputSpill(
+  spill: ToolOutputSpill | undefined,
+  tool: string,
+  args: unknown,
+  result: ToolExecutionResult | ToolPark,
+): ToolExecutionResult | ToolPark {
+  if (spill === undefined || result.isError === true || result.kind !== undefined) return result;
+  if (spill.exempt?.(tool, args) === true) return result;
+  const output = result.output;
+  if (!Array.isArray(output)) return result;
+  let totalChars = 0;
+  for (const item of output) {
+    if (isTextItem(item)) totalChars += item.text.length;
+  }
+  if (totalChars <= spill.maxInlineChars) return result;
+  const combined = output.filter(isTextItem).map((item) => item.text).join("\n");
+  try {
+    const spilled = spill.store.spillOversizedToolOutput(spill.runId, tool, combined, {
+      maxInlineChars: spill.maxInlineChars,
+      previewChars: spill.previewChars,
+    });
+    if (!spilled.spilled) return result;
+    const notice = [
+      `[Large ${tool} output stored as artifact ${spilled.pointer.relativePath}`,
+      `(${spilled.totalChars} chars, ${spilled.totalLines} lines). Preview below —`,
+      `page through the artifact file with the read tool's offset/limit for the rest.]`,
+      spilled.preview,
+    ].join("\n");
+    return {
+      ...result,
+      output: [{ type: "text", text: notice }, ...output.filter((item) => !isTextItem(item))],
+      diagnostics: [
+        ...(result.diagnostics ?? []),
+        {
+          severity: "info" as const,
+          code: "TOOL_OUTPUT_SPILLED",
+          message: `${tool} output (${spilled.totalChars} chars) spilled to ${spilled.pointer.relativePath}`,
+        },
+      ],
+    };
+  } catch {
+    return result;
+  }
 }
 
 /** Where a tool's implementation came from, as one trace label. */
@@ -323,7 +400,7 @@ export function createToolRegistry(
         if (execution === undefined) {
           options.onToolLifecycle?.({ phase: "start", tool: tool.name });
           try {
-            return await tool.execute(args, delegated, context);
+            return applyToolOutputSpill(options.spill, tool.name, args, await tool.execute(args, delegated, context));
           } finally {
             options.onToolLifecycle?.({ phase: "end", tool: tool.name });
           }
@@ -336,7 +413,7 @@ export function createToolRegistry(
           } else {
             execution.end(result.isError === true ? "error" : "ok", executionResultFields(result));
           }
-          return result;
+          return applyToolOutputSpill(options.spill, tool.name, args, result);
         } catch (error) {
           // A thrown executor is an unknown result for the caller; the trace still records that the
           // tool ran and failed, and the caller's own error handling decides what the model sees.

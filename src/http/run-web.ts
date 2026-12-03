@@ -35,6 +35,9 @@ import { createWebServer } from "./server.js";
 import { WebRequestStore } from "./store.js";
 import { RequestWorker } from "./worker.js";
 import type { ModelUsedEvent } from "../model-failover.js";
+import { MAIN_AGENT_SPILL_RUN_ID, openRuntimeHost, type RuntimeHost } from "../runtime/index.js";
+import type { OneShotWorker } from "../runtime/oneshot/index.js";
+import type { ToolOutputSpill } from "../tools.js";
 
 export const WEB_APP_VERSION = "1.0.0";
 
@@ -108,6 +111,7 @@ export async function runWebMode(
   } | null> } | undefined;
   let modelVersion = 0;
   let runtime: { notifyModelChanged: () => void } | undefined;
+  let runtimeHost: RuntimeHost | undefined;
   const usage: { last: ModelUsedEvent | undefined } = { last: undefined };
   const ownerId = config.channel.ownerId;
 
@@ -287,6 +291,78 @@ export async function runWebMode(
     // model state through the same `model.changed` broadcast a manual switch uses.
     modelConfig.subscribeProvidersChanged((event) => hub.broadcast("providers.changed", event));
     modelConfig.subscribeReload(() => runtime?.notifyModelChanged());
+    // The v7 durable runtime: one SQLite for events/leases/receipts/trigger rules, one runs tree
+    // under the agent workspace so spilled tool output and worker artifacts stay reachable by the
+    // ordinary file tools. Boot reaps whatever lease rows a crashed predecessor left behind.
+    runtimeHost = openRuntimeHost({
+      dataDir: config.dataDir,
+      workspaceDir: join(config.dataDir, "workspace"),
+      signal,
+      log: (line) => console.error(line),
+      onEvent: (event, decision) => hub.broadcast("runtime.event", {
+        eventId: event.eventId,
+        kind: event.kind,
+        source: event.source,
+        action: decision.action,
+      }),
+      onNeedsApproval: (event) => hub.broadcast("runtime.approval", {
+        approvalId: event.approvalId,
+        runId: event.runId,
+        toolName: event.toolName,
+        summary: event.summary,
+      }),
+      worker: () => {
+        // One-shot runs execute as ordinary sub-agents: write-capable so trigger automations can
+        // act, with the durable approval gate in front of sensitive calls — an approval raised
+        // inside a run is resolved through the existing /api/v1/approvals surface.
+        const subagents = agent?.subagents;
+        if (subagents === undefined) return undefined;
+        const workerImpl: OneShotWorker = async (ctx) => {
+          const parts = [ctx.input.objective];
+          if (ctx.input.compactSummary !== undefined) parts.push(`Context: ${ctx.input.compactSummary}`);
+          for (const pointer of ctx.input.artifactPointers ?? []) {
+            parts.push(`Artifact ${pointer.relativePath} (${pointer.bytes} bytes): ${pointer.hint}`);
+          }
+          if (ctx.input.approvalGrant !== undefined) {
+            parts.push(`The owner ${ctx.input.approvalGrant.decision} the pending action ${ctx.input.approvalGrant.approvalId}; complete it now.`);
+          }
+          const spawned = await subagents.spawn({
+            task: parts.join("\n\n"),
+            kind: "write",
+            ...(ctx.input.allowedTools === undefined ? {} : { tools: ctx.input.allowedTools }),
+          }, ctx.signal);
+          if (spawned.mode !== "wait") {
+            return { status: "failed" as const, summary: "worker spawn did not produce a result" };
+          }
+          const result = spawned.result;
+          if (result.status === "completed") {
+            return { status: "succeeded" as const, summary: result.summary, metrics: { durationMs: result.durationMs } };
+          }
+          return {
+            status: "failed" as const,
+            summary: result.summary || result.error || `sub-agent ${result.status}`,
+            metrics: { durationMs: result.durationMs },
+          };
+        };
+        return workerImpl;
+      },
+    });
+    // Large tool outputs spill into the runtime artifact tree (> ASTER_TOOL_SPILL_CHARS, default
+    // 8 KiB): the model keeps a 2 KiB preview plus the pointer and pages the file on demand.
+    // A `read` call on an artifact path is exempt, so paging a spilled file cannot re-spill.
+    const spillChars = Number(process.env.ASTER_TOOL_SPILL_CHARS ?? "8192");
+    const toolSpill: ToolOutputSpill | undefined = !(Number.isFinite(spillChars) && spillChars > 0)
+      ? undefined
+      : {
+          runId: MAIN_AGENT_SPILL_RUN_ID,
+          maxInlineChars: Math.floor(spillChars),
+          previewChars: 2_048,
+          store: runtimeHost.artifacts,
+          exempt: (tool, args) => tool === "read"
+            && args !== null && typeof args === "object"
+            && typeof (args as { path?: unknown }).path === "string"
+            && runtimeHost!.isArtifactPath((args as { path: string }).path),
+        };
     agent = await openAgent(config, undefined, undefined, buildAgentOptions(config, {
       ...(memoryFs === undefined ? {} : { memoryFs }),
       ...(reminders === undefined ? {} : { reminderStore: reminders }),
@@ -310,6 +386,7 @@ export async function runWebMode(
       onModelUsed: (event) => {
         usage.last = event;
       },
+      ...(toolSpill === undefined ? {} : { toolSpill }),
       // A `$model` switch or an automatic sticky fallback reaches every client, not only the caller.
       onModelSelectionChanged: () => {
         runtime?.notifyModelChanged();
@@ -369,6 +446,7 @@ export async function runWebMode(
             },
           }),
       ...(reminders === undefined ? {} : { reminders }),
+      runtime: runtimeHost,
     });
     await app.listen({ port: web.port, host: web.host });
     worker.start();
@@ -424,6 +502,10 @@ export async function runWebMode(
     });
     await worker?.stop().catch((error: unknown) => {
       console.error(`Web worker stop failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    // Runtime teardown comes before the hub dies so its cancel/complete broadcasts still land.
+    await runtimeHost?.close().catch((error: unknown) => {
+      console.error(`Runtime host close failed: ${error instanceof Error ? error.message : String(error)}`);
     });
     hub.close();
     await serverClosing;

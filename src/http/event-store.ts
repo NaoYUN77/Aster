@@ -18,6 +18,9 @@ export const PERSISTED_SSE_EVENTS = new Set([
   "browser.handoff.resolved",
   "secret.injection.requested",
   "secret.injection.resolved",
+  // A worker's pending approval is owner-actionable too: replay it after a reconnect exactly
+  // like the approvals surface. runtime.event stays transient (it is audit noise, not state).
+  "runtime.approval",
 ]);
 
 export type StoredSseEvent = {
