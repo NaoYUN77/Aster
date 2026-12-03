@@ -10,6 +10,7 @@ import {
   mockAbort,
   mockActiveRequest,
   mockBrowserAbort,
+  mockBrowserClose,
   mockBrowserCursor,
   mockBrowserFrame,
   mockBrowserInputOk,
@@ -18,6 +19,7 @@ import {
   mockBrowserScreenshot,
   mockBrowserStatus,
   mockBrowserTakeover,
+  mockTriggerBrowserDemo,
   mockCancelReminder,
   mockCancelSecretInjection,
   mockCancelSubagent,
@@ -469,6 +471,17 @@ export const handlers = [
   http.post(`${API}/browser/abort`, async () => {
     await delay(160);
     return HttpResponse.json(mockBrowserAbort());
+  }),
+
+  http.post(`${API}/browser/close`, async () => {
+    await delay(140);
+    return HttpResponse.json(mockBrowserClose());
+  }),
+
+  http.post(`${API}/mock/browser/demo`, async () => {
+    await delay(100);
+    mockTriggerBrowserDemo();
+    return HttpResponse.json({ ok: true, status: mockBrowserStatus() });
   }),
 
   http.post(`${API}/browser/handoffs/:id/resolve`, async ({ request, params }) => {

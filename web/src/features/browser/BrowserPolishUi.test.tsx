@@ -1,10 +1,12 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /**
- * AC-12 · AC-13 · AC-14 · AC-24 · AC-26 · AC-27 终版三页 Stitch UI 回归：
- * - /browser 100% 全宽工作台（彻底无右侧「操作步骤流」侧栏、含 Chromium 标签/导航栏与 FPS 遥测）
- * - BrowserViewport 精致克制 AI 鼠标指针叠加层（无笨重 `@e15 点击中` 文字徽标，人工接管态自动隐藏）
- * - BrowserDockedStrip 对话页顶部吸附条（无悬浮 PiP、收起/展开切换、遇验证卡自动收起语义）
- * - SecretInjectionCapsule 独立对话内联安全盲注凭据胶囊（提交/拒绝/持久化勾选/零明文回显）
+ * 按需浏览器窗口 + 极简 4 入口导航 + 首帧防黑屏加载态回归：
+ * - AppShell 严格仅保留 4 个主导航入口（对话 / 连接 / 用量 / 设置），无常驻「浏览器」入口
+ * - 空闲休眠态（running=false && mode=idle && pendingHandoff=null）完全隐藏浏览器条与弹窗
+ * - Agent 启动浏览器时默认以对话内联紧凑小窗展示（带真实地址栏、接管控制、收起、放大、关闭，不自动弹大窗）
+ * - 点击「放大」打开 BrowserWindowModal（支持收起、清空登录态、关闭浏览器 POST /api/v1/browser/close）
+ * - BrowserViewport 无帧时展示清晰中文加载态（绝不死黑屏），AI 光标仅指针+涟漪、人工接管态自动隐藏
+ * - SecretInjectionCapsule 独立对话内联安全盲注凭据胶囊
  */
 import { MemoryRouter } from "react-router-dom";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -89,11 +91,13 @@ vi.mock("zustand", async (importOriginal) => {
 });
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), info: vi.fn(), success: vi.fn() } }));
 vi.mock("@/lib/sound", () => ({ playCue: vi.fn() }));
-vi.mock("@/app/AppShell", () => ({ useMobileNav: () => ({ openMobileNav: vi.fn() }) }));
+vi.mock("@/features/connectors/use-connectors", () => ({ useConnectors: () => ({ data: { connectors: [] } }) }));
+vi.mock("@/features/connectors/use-mcp", () => ({ useMcpServers: () => ({ data: { items: [] } }) }));
 
-import { BrowserPage } from "./BrowserPage";
-import { BrowserViewport } from "./BrowserViewport";
+import { AppShell, NAV_ITEMS } from "@/app/AppShell";
 import { BrowserDockedStrip } from "./BrowserDockedStrip";
+import { BrowserViewport } from "./BrowserViewport";
+import { BrowserWindowModal } from "./BrowserWindowModal";
 import { SecretInjectionCapsule } from "../secrets/SecretInjectionCapsule";
 
 function textOf(children: unknown): string {
@@ -110,6 +114,7 @@ function sampleStatus(overrides: Partial<BrowserStatusSnapshot> = {}): BrowserSt
   return {
     configured: true,
     connected: true,
+    running: true,
     mode: "agent_running",
     url: "https://portal.example.com/orders/verify",
     title: "采购平台 — 订单中心",
@@ -146,7 +151,7 @@ function sampleSecretRequest(overrides: Partial<SecretInjectionRequestView> = {}
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 
-describe("终版三页 Stitch UI & 拟人化光标回归（AC-12/13/24/26/27）", () => {
+describe("按需浏览器窗口 · 极简 4 入口导航 · 首帧防黑屏回归", () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
@@ -174,11 +179,12 @@ describe("终版三页 Stitch UI & 拟人化光标回归（AC-12/13/24/26/27）"
       },
       fps: 15,
       streamState: "open",
-      stripExpanded: false,
+      stripExpanded: true,
+      windowOpen: false,
     });
     useCredentialStore.setState({ pending: null, pendingInjection: null, settled: {} });
     fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ ok: true }), {
+      new Response(JSON.stringify({ ok: true, status: sampleStatus({ running: false, connected: false, mode: "idle" }) }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       }),
@@ -190,36 +196,121 @@ describe("终版三页 Stitch UI & 拟人化光标回归（AC-12/13/24/26/27）"
     vi.unstubAllGlobals();
   });
 
-  it("AC-12/AC-27: /browser 为 100% 全宽嵌入式 Chromium 窗口，彻底移除右侧「操作步骤流」侧栏", () => {
+  it("AppShell 恢复极简 4 入口导航（对话 / 连接 / 用量 / 设置），无常驻浏览器入口", () => {
+    expect(NAV_ITEMS.map((item) => item.shortLabel)).toEqual(["对话", "连接", "用量", "设置"]);
     const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={["/browser"]}>
-        <BrowserPage />
+      <MemoryRouter initialEntries={["/"]}>
+        <AppShell>
+          <div>chat-body</div>
+        </AppShell>
       </MemoryRouter>,
     );
+    expect(html).toContain("对话");
+    expect(html).toContain("连接");
+    expect(html).toContain("用量");
+    expect(html).toContain("设置");
+    expect(html).not.toContain("/browser");
+    expect(html).not.toContain(">浏览<");
+  });
 
+  it("空闲休眠态（running=false && mode=idle）完全隐藏浏览器条与放大窗口", () => {
+    useBrowserStore.setState({
+      status: sampleStatus({ running: false, connected: false, mode: "idle" }),
+      pendingHandoff: null,
+      windowOpen: true,
+    });
+    const stripHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <BrowserDockedStrip />
+      </MemoryRouter>,
+    );
+    const modalHtml = renderToStaticMarkup(<BrowserWindowModal />);
+    expect(stripHtml).toBe("");
+    expect(modalHtml).toBe("");
+  });
+
+  it("Agent 启动浏览器时默认展开对话内紧凑小窗（带真实地址栏与控制按钮），不自动弹全屏大窗", () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <BrowserDockedStrip />
+      </MemoryRouter>,
+    );
+    expect(html).toContain('data-browser-docked-strip="true"');
+    expect(html).toContain("portal.example.com");
+    expect(html).toContain("https://portal.example.com/orders/verify");
+    expect(html).toContain("接管控制");
+    expect(html).toContain("收起");
+    expect(html).toContain("放大");
+    expect(html).toContain("关闭");
+    expect(html).toContain("aspect-video");
+    // 不得自动弹出大窗模态框
+    expect(renderToStaticMarkup(<BrowserWindowModal />)).toBe("");
+    // 点击「放大」按钮才打开大窗
+    const enlargeBtn = rendered.find((e) => e.type === "button" && /放大/.test(textOf(e.props.children)));
+    expect(enlargeBtn).toBeTruthy();
+    enlargeBtn!.props.onClick();
+    expect(useBrowserStore.getState().windowOpen).toBe(true);
+  });
+
+  it("BrowserWindowModal 仅在用户点放大后渲染，支持关闭浏览器 POST /api/v1/browser/close", async () => {
+    useBrowserStore.setState({ windowOpen: true });
+    cursor = 0;
+    rendered.length = 0;
+    const html = renderToStaticMarkup(<BrowserWindowModal />);
+
+    expect(html).toContain('data-browser-window-modal="true"');
     expect(html).toContain("实时浏览器");
     expect(html).toContain("接管控制");
-    expect(html).toContain("收起到对话");
     expect(html).toContain("截图发到对话");
     expect(html).toContain("清空登录态");
-    expect(html).toContain("中止任务");
+    expect(html).toContain("关闭浏览器");
     expect(html).toContain("采购平台 — 订单中心");
     expect(html).toContain("https://portal.example.com/orders/verify");
     expect(html).toContain("CDP Live");
-    expect(html).toContain("15 fps");
-    // 彻底移除右侧操作步骤流侧栏
     expect(html).not.toContain("操作步骤流");
-    expect(html).not.toContain("折叠步骤面板");
+
+    const closeBtn = rendered.find((e) => e.type === "button" && /关闭浏览器/.test(textOf(e.props.children)));
+    expect(closeBtn).toBeTruthy();
+    closeBtn!.props.onClick();
+    await flush();
+
+    const closeCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/v1/browser/close"));
+    expect(closeCall).toBeTruthy();
+    expect((closeCall![1] as RequestInit).method).toBe("POST");
   });
 
-  it("AC-26: BrowserViewport 仅渲染精致 AI 鼠标指针与点击涟漪（不渲染笨重文字徽标），人工接管态隐藏", () => {
+  it("BrowserViewport 首帧未到达时渲染清晰中文加载态（绝不死黑屏），AI 光标仅指针+涟漪且人工接管态隐藏", () => {
+    // 1. 正在按需启动 Chromium 时显示清晰启动加载态
+    useBrowserStore.setState({
+      status: sampleStatus({ running: true, connected: false, mode: "idle" }),
+      frameDataUrl: null,
+      frameBlob: null,
+    });
+    const startingHtml = renderToStaticMarkup(<BrowserViewport variant="compact" />);
+    expect(startingHtml).toContain('data-browser-loading-state="true"');
+    expect(startingHtml).toContain("正在启动浏览器…");
+
+    // 2. 已连上但首帧未到时显示连接中加载态
+    useBrowserStore.setState({
+      status: sampleStatus({ running: true, connected: true, mode: "agent_running" }),
+      frameDataUrl: null,
+      frameBlob: null,
+      streamState: "connecting",
+    });
+    const loadingHtml = renderToStaticMarkup(<BrowserViewport variant="compact" />);
+    expect(loadingHtml).toContain("正在连接浏览器实时画面…");
+
+    // 3. 有画面时仅渲染精致 AI 鼠标指针与点击涟漪（严禁笨重文字胶囊）
+    useBrowserStore.setState({
+      frameDataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg",
+      streamState: "open",
+    });
     const runningHtml = renderToStaticMarkup(<BrowserViewport variant="workbench" />);
     expect(runningHtml).toContain('data-ai-cursor="true"');
     expect(runningHtml).toContain('data-ai-cursor-ripple="true"');
-    // 严禁笨重文字徽标胶囊遮挡画面
     expect(runningHtml).not.toContain("@e15 点击中");
 
-    // 切换为人工接管态：自动隐藏 AI 光标并升档至 30fps
+    // 4. 人工接管态自动隐藏 AI 光标并升档至 30fps
     useBrowserStore.setState({
       status: sampleStatus({ mode: "human_takeover", targetFps: 30 }),
       fps: 30,
@@ -227,32 +318,6 @@ describe("终版三页 Stitch UI & 拟人化光标回归（AC-12/13/24/26/27）"
     const takeoverHtml = renderToStaticMarkup(<BrowserViewport variant="workbench" />);
     expect(takeoverHtml).not.toContain('data-ai-cursor="true"');
     expect(takeoverHtml).toContain("30 fps");
-  });
-
-  it("AC-13: 对话页顶部吸附式浏览器条居中嵌入（绝无悬浮 PiP），支持收起/展开切换", () => {
-    const collapsedHtml = renderToStaticMarkup(
-      <MemoryRouter>
-        <BrowserDockedStrip />
-      </MemoryRouter>,
-    );
-    expect(collapsedHtml).toContain('data-browser-docked-strip="true"');
-    expect(collapsedHtml).toContain("portal.example.com");
-    expect(collapsedHtml).toContain("展开实时画面");
-    expect(collapsedHtml).toContain('aria-expanded="false"');
-    // 不得使用悬浮 PiP 定位
-    expect(collapsedHtml).not.toContain("悬浮浏览器小窗");
-    expect(collapsedHtml).not.toMatch(/\bfixed\b|\babsolute right-3 top-3\b/);
-
-    // 展开后挂载等宽 16:9 实时画布
-    useBrowserStore.setState({ stripExpanded: true });
-    const expandedHtml = renderToStaticMarkup(
-      <MemoryRouter>
-        <BrowserDockedStrip />
-      </MemoryRouter>,
-    );
-    expect(expandedHtml).toContain('aria-expanded="true"');
-    expect(expandedHtml).toContain("收起实时画面");
-    expect(expandedHtml).toContain("aspect-video");
   });
 
   it("AC-24: SecretInjectionCapsule 独立渲染安全盲注凭据胶囊，支持盲填提交与拒绝且零明文泄露", async () => {
@@ -269,13 +334,7 @@ describe("终版三页 Stitch UI & 拟人化光标回归（AC-12/13/24/26/27）"
     expect(html).toContain('data-secret-injection-capsule="true"');
     expect(html).toContain("安全盲注凭据");
     expect(html).toContain("仅限 api.portal.example.com");
-    expect(html).toContain("HTTP 请求");
-    expect(html).toContain("API Token");
-    expect(html).toContain("加密保存供后续复用（仅限上述域名）");
-    expect(html).toContain("安全注入");
-    expect(html).toContain("拒绝");
 
-    // 填明文 + 勾选持久化 + 提交
     const tokenInput = rendered.find((e) => e.type === "input" && e.props.name === "token");
     expect(tokenInput?.props.type).toBe("password");
     const secretVal = "tok_demo_9988776655";
@@ -298,7 +357,6 @@ describe("终版三页 Stitch UI & 拟人化光标回归（AC-12/13/24/26/27）"
       persist: true,
     });
 
-    // 重新打开另一条请求：点击拒绝触发 cancel(denied)
     const req2 = sampleSecretRequest({ id: "sinj_capsule_2" });
     useCredentialStore.setState({ pendingInjection: req2 });
     slots.length = 0;

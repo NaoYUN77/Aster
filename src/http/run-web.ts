@@ -195,45 +195,33 @@ export async function runWebMode(
     vault = new SecretInjectionVault({ dataDir: config.dataDir });
     const secretsExtension = createSecretsExtension({ vault, hub });
 
-    // Managed browser runtime: the CDP client connects lazily on first use; the session manager
-    // serializes exclusive leases and the handoff service suspends sub-agents on human challenges.
+    // Managed browser runtime: Chromium starts on-demand when an agent runs browser_* tools
+    // (via AGENT_BROWSER_CONTROL_URL if configured) and auto-stops on idle while preserving profile.
     let browserRuntime: BrowserRuntime | undefined;
     if (config.browser !== undefined) {
-      const browserClient = new CdpBrowserClient({ endpoint: config.browser.cdp });
+      const browserCdpEndpoint = config.browser.cdp;
       const sessions = new BrowserSessionManager({
         configured: true,
-        clientFactory: () => Promise.resolve(browserClient),
+        clientFactory: () => new CdpBrowserClient({ endpoint: browserCdpEndpoint }),
+        ...(config.browser.controlUrl === undefined ? {} : { controlUrl: config.browser.controlUrl }),
+        ...(config.browser.idleStopMs === undefined ? {} : { idleStopMs: config.browser.idleStopMs }),
       });
       const handoffs = new BrowserHandoffService({
         hub,
         url: () => sessions.status().url,
         setPendingHandoff: (view) => sessions.setPendingHandoff(view),
         snapshot: async () => {
-          try {
-            const shot = await browserClient.screenshot({ format: "jpeg", quality: 70 });
-            return `data:${shot.mimeType};base64,${shot.data}`;
-          } catch {
-            return null;
-          }
+          const shot = await sessions.captureScreenshot({ quality: 70 });
+          return shot === null ? null : `data:${shot.mimeType};base64,${shot.data}`;
         },
       });
       sessions.subscribe((snapshot) => hub.broadcast("browser.status", snapshot));
       browserRuntime = { sessions, handoffs, vault, configured: true };
-      browser = { sessions, handoffs, screenshot: async () => {
-        try {
-          const shot = await browserClient.screenshot({ format: "jpeg", quality: 70 });
-          return {
-            mimeType: shot.mimeType,
-            data: shot.data,
-            url: browserClient.currentUrl(),
-            title: browserClient.currentTitle(),
-            width: shot.width,
-            height: shot.height,
-          };
-        } catch {
-          return null;
-        }
-      } };
+      browser = {
+        sessions,
+        handoffs,
+        screenshot: () => sessions.captureScreenshot({ quality: 70 }),
+      };
     }
 
     // Run-scoped provider: grants the browser_* tools only to sub-agents that were given them via

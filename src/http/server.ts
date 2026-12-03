@@ -45,7 +45,7 @@ type BrowserScreenshotFn = () => Promise<{
 type BrowserSessionsLike = Pick<
   BrowserSessionManager,
   "status" | "dispatchInput" | "setMode" | "resetSession" | "addViewer" | "subscribe"
-> & Partial<Pick<BrowserSessionManager, "addCursorListener" | "updateViewerWidth" | "navigateAction">>;
+> & Partial<Pick<BrowserSessionManager, "addCursorListener" | "updateViewerWidth" | "navigateAction" | "stop" | "refreshFrame">>;
 type BrowserHandoffsLike = {
   pendingHandoff(): BrowserHandoffView | null;
   resolve(handoffId: string, input: BrowserHandoffResolveInput): BrowserHandoffView;
@@ -816,6 +816,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   const unconfiguredBrowserStatus = (): BrowserStatusSnapshot => ({
     configured: false,
     connected: false,
+    running: false,
     mode: "idle",
     url: "",
     title: "",
@@ -1165,6 +1166,22 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     browser.handoffs.abortAll("Aborted by owner from the browser console");
     // setMode tolerates invalid transitions; the lease release restores idle on its own anyway.
     browser.sessions.setMode("idle");
+    return { ok: true, status: browserStatus() };
+  });
+
+  app.post("/api/v1/browser/close", async (_request, reply) => {
+    if (!browserConfigured(reply)) return;
+    const browser = browserBundle()!;
+    const status = browser.sessions.status();
+    if (status.activeSubagentId !== null && options.subagents !== undefined) {
+      await options.subagents.cancel(status.activeSubagentId).catch(() => undefined);
+    }
+    browser.handoffs.abortAll("Closed by owner from the browser window");
+    if (browser.sessions.stop !== undefined) {
+      await browser.sessions.stop();
+    } else {
+      browser.sessions.setMode("idle");
+    }
     return { ok: true, status: browserStatus() };
   });
 

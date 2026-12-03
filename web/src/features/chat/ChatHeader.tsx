@@ -1,4 +1,5 @@
-import { PanelRight } from "lucide-react";
+import { Globe, PanelRight } from "lucide-react";
+import { apiRequest } from "@/api/browser";
 import { USE_MOCK } from "@/lib/env";
 import { cn } from "@/lib/utils";
 import { formatCompactTokens } from "@/features/usage/format";
@@ -137,11 +138,22 @@ export function ChatHeader({
   return (
     <header className="pointer-events-none absolute inset-x-0 top-0 z-20 piko-top-fade px-3 pb-3 pt-2 safe-top sm:px-4 md:px-5 md:pt-2.5">
       <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2">
-        <div className="flex min-w-0 items-center">
+        <div className="flex min-w-0 items-center gap-1.5">
           {USE_MOCK && (
-            <span className="pointer-events-auto hidden shrink-0 rounded-full border border-hairline bg-card/70 px-2 py-0.5 font-mono text-[10px] font-medium text-text-muted backdrop-blur-sm sm:inline-flex">
-              Mock
-            </span>
+            <>
+              <span className="pointer-events-auto hidden shrink-0 rounded-full border border-hairline bg-card/70 px-2 py-0.5 font-mono text-[10px] font-medium text-text-muted backdrop-blur-sm sm:inline-flex">
+                Mock
+              </span>
+              <button
+                type="button"
+                onClick={() => void apiRequest("/api/v1/mock/browser/demo", { method: "POST" }).catch(() => undefined)}
+                className="pointer-events-auto inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-card/85 px-2.5 py-0.5 text-[11px] font-medium text-text-secondary backdrop-blur-sm transition-colors hover:bg-selected hover:text-foreground"
+                title="一键模拟 Agent 按需启动浏览器窗口"
+              >
+                <Globe className="size-3" aria-hidden />
+                <span>演示浏览器</span>
+              </button>
+            </>
           )}
         </div>
 

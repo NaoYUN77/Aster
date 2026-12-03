@@ -184,6 +184,13 @@ describe("browser api 端点契约", () => {
     expect(call.url).toBe(`${BASE}/api/v1/browser/abort`);
     expect(call.init.method).toBe("POST");
     expect(headerOf(call.init, "X-Aster-Client")).toBeTruthy();
+
+    const close = resolveExport(browserApi, ["closeBrowserSession", "closeBrowser"]);
+    await close();
+    call = lastCall(fetchMock);
+    expect(call.url).toBe(`${BASE}/api/v1/browser/close`);
+    expect(call.init.method).toBe("POST");
+    expect(headerOf(call.init, "X-Aster-Client")).toBeTruthy();
   });
 
   it("浏览器 SSE 流地址指向 /api/v1/browser/stream（若导出 URL builder）", async () => {

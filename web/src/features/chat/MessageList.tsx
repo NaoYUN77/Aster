@@ -158,6 +158,15 @@ export function MessageList({
   const prependAnchor = useRef<{ height: number; top: number } | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
 
+  // 所有 Hooks 必须位于任何条件 return 之前，避免加载态切换触发 React Error #310。
+  const browserActive = useBrowserStore((state) => {
+    const s = state.status;
+    if (!s) return false;
+    return s.running === true || s.mode !== "idle";
+  });
+  const hasHandoff = useBrowserStore((state) => state.pendingHandoff !== null);
+  const hasSecretInjection = useCredentialStore((state) => state.pendingInjection !== null);
+
   const entries = useMemo(() => groupMessagesWithTrailingTools(messages), [messages]);
 
   const scrollToBottom = (smooth = true) => {
@@ -247,12 +256,6 @@ export function MessageList({
       liveStream.text.trim() !== "" ||
       liveStream.thinking.trim() !== "" ||
       liveStream.tools.length > 0);
-
-  const browserActive = useBrowserStore(
-    (state) => state.status !== null && state.status.connected && state.status.mode !== "idle",
-  );
-  const hasHandoff = useBrowserStore((state) => state.pendingHandoff !== null);
-  const hasSecretInjection = useCredentialStore((state) => state.pendingInjection !== null);
 
   if (messages.length === 0 && !hasLiveStream && !browserActive && !hasHandoff && !hasSecretInjection) {
     return <EmptyState />;

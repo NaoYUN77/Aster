@@ -317,6 +317,10 @@ export function readModelFailoverConfig(
 export type BrowserConfig = {
   /** The CDP endpoint as agent-browser accepts it on `--cdp`, such as http://172.18.0.1:9222. */
   readonly cdp: string;
+  /** Optional on-demand browser launcher control endpoint, such as http://127.0.0.1:9223. */
+  readonly controlUrl?: string;
+  /** Idle auto-stop timeout in milliseconds (default 180000; 0 disables). */
+  readonly idleStopMs?: number;
 };
 
 /**
@@ -340,7 +344,40 @@ export function readBrowserConfig(env: NodeJS.ProcessEnv = process.env): Browser
   if (!["http:", "https:", "ws:", "wss:"].includes(parsed.protocol)) {
     throw new ConfigurationError(shape);
   }
-  return { cdp: raw };
+
+  const rawControl = env.AGENT_BROWSER_CONTROL_URL?.trim();
+  let controlUrl: string | undefined;
+  if (rawControl !== undefined && rawControl !== "") {
+    const controlShape = "AGENT_BROWSER_CONTROL_URL must be an http(s) URL, such as http://127.0.0.1:9223";
+    let parsedControl: URL;
+    try {
+      parsedControl = new URL(rawControl);
+    } catch {
+      throw new ConfigurationError(controlShape);
+    }
+    if (!["http:", "https:"].includes(parsedControl.protocol)) {
+      throw new ConfigurationError(controlShape);
+    }
+    controlUrl = rawControl;
+  }
+
+  const rawIdle = env.BROWSER_IDLE_STOP_MS?.trim();
+  let idleStopMs: number | undefined;
+  if (rawIdle !== undefined && rawIdle !== "") {
+    if (!/^\d+$/.test(rawIdle)) {
+      throw new ConfigurationError("BROWSER_IDLE_STOP_MS must be a non-negative integer in milliseconds");
+    }
+    idleStopMs = Number(rawIdle);
+    if (!Number.isSafeInteger(idleStopMs) || idleStopMs > 86_400_000) {
+      throw new ConfigurationError("BROWSER_IDLE_STOP_MS must be between 0 and 86400000");
+    }
+  }
+
+  return {
+    cdp: raw,
+    ...(controlUrl === undefined ? {} : { controlUrl }),
+    ...(idleStopMs === undefined ? {} : { idleStopMs }),
+  };
 }
 
 /** One-time reminders (REMINDERS_*). Enabled by default; limits bound each owner's stored rows. */

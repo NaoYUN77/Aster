@@ -53,11 +53,14 @@ services:
       ASTER_NET_CONFIG_DIR: /net-config
       WEB_HOST: 0.0.0.0
       ASTER_ALLOW_UNSAFE_BIND: "1"
-      # Built-in Chromium sidecar (see the `browser` service): it shares this same
-      # easytier network namespace, so its loopback-bound CDP endpoint is reachable
-      # at 127.0.0.1:9222 from the app with zero host exposure. docker-compose.browser.yml
-      # overrides this to reach an external Chrome instead.
+      # Built-in on-demand Chromium sidecar (see the `browser` service): shares this same
+      # easytier network namespace so both its loopback control API (127.0.0.1:9223) and
+      # loopback CDP endpoint (127.0.0.1:9222) are reachable with zero host exposure.
+      # Chromium stays stopped at idle (0 RAM) and boots only when the agent needs a browser.
+      # docker-compose.browser.yml overrides this to reach an external Chrome instead.
       AGENT_BROWSER_CDP: ${AGENT_BROWSER_CDP:-http://127.0.0.1:9222}
+      AGENT_BROWSER_CONTROL_URL: ${AGENT_BROWSER_CONTROL_URL:-http://127.0.0.1:9223}
+      BROWSER_IDLE_STOP_MS: ${BROWSER_IDLE_STOP_MS:-180000}
     volumes:
       - personal-agent-data:/data
       - personal-agent-easytier:/net-config
@@ -74,13 +77,13 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Real desktop Headful Chromium sidecar running under Xvfb (1280x800x24) for the
+  # On-demand desktop Headful Chromium sidecar running under Xvfb (1280x800x24) for the
   # browser sub-agent — no --headless flag (better rendering fidelity & anti-bot posture),
-  # no VNC/public ports. Like the app it joins the easytier network namespace, so CDP binds
-  # strictly to in-namespace loopback 127.0.0.1:9222: reachable from personal-agent (which
-  # gets AGENT_BROWSER_CDP above), never published — this service declares no ports.
-  # Profile/cookie/login state goes to its own volume personal-agent-browser; it must never
-  # mount personal-agent-data, which would mark the data volume in-use and block backups.
+  # no VNC/public ports. At idle, only a tiny Node HTTP controller (~10MB RAM) listens on
+  # loopback 127.0.0.1:9223; Xvfb + Chromium launch ONLY on POST /start (CDP strictly on
+  # 127.0.0.1:9222) and stop gracefully via SIGTERM on POST /stop (or idle timeout).
+  # Profile/cookie/login state persists across restarts on personal-agent-browser; this
+  # service must never mount personal-agent-data (which would block backups).
   browser:
     image: ${ASTER_BROWSER_IMAGE:-mcr.microsoft.com/playwright:v1.52.0-noble}
     restart: unless-stopped
@@ -90,23 +93,94 @@ services:
     environment:
       DISPLAY: ":99"
     command:
-      - "/bin/sh"
-      - "-c"
-      - >
-        CHROME_BIN="$$(command -v chromium || command -v chromium-browser || command -v google-chrome || find /ms-playwright -maxdepth 4 -type f -name chrome 2>/dev/null | head -n 1)" &&
-        exec xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24 -ac"
-        "$$CHROME_BIN"
-        --no-sandbox
-        --disable-dev-shm-usage
-        --disable-blink-features=AutomationControlled
-        --no-first-run
-        --no-default-browser-check
-        --window-size=1280,800
-        --window-position=0,0
-        --remote-debugging-address=127.0.0.1
-        --remote-debugging-port=9222
-        --user-data-dir=/browser-profile
-        about:blank
+      - "node"
+      - "--input-type=module"
+      - "-e"
+      - |
+        import { execFileSync, spawn } from "node:child_process";
+        import { createServer } from "node:http";
+        const CDP_URL = "http://127.0.0.1:9222/json/version";
+        let child = null;
+        let starting = null;
+        let stopping = null;
+        const alive = () => child !== null && child.exitCode === null && !child.killed;
+        const cdpReady = async () => {
+          const ac = new AbortController();
+          const t = setTimeout(() => ac.abort(), 800);
+          try { return (await fetch(CDP_URL, { signal: ac.signal })).ok; } catch { return false; } finally { clearTimeout(t); }
+        };
+        const findBin = () => {
+          for (const n of ["chromium", "chromium-browser", "google-chrome"]) {
+            try { const p = execFileSync("which", [n], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); if (p) return p; } catch {}
+          }
+          return execFileSync("sh", ["-c", "find /ms-playwright -maxdepth 4 -type f -name chrome 2>/dev/null | head -n 1"], { encoding: "utf8" }).trim();
+        };
+        const stopBrowser = async () => {
+          if (stopping) return stopping;
+          stopping = (async () => {
+            const p = child;
+            if (!p || p.exitCode !== null) { child = null; return { ok: true, running: false, pid: null }; }
+            const exited = new Promise((r) => { p.once("exit", r); p.once("close", r); });
+            const sig = (s) => { try { process.kill(-p.pid, s); } catch { try { p.kill(s); } catch {} } };
+            sig("SIGTERM");
+            let tm;
+            const res = await Promise.race([exited.then(() => "ok"), new Promise((r) => { tm = setTimeout(() => r("to"), 8000); })]);
+            clearTimeout(tm);
+            if (res === "to" && p.exitCode === null) { sig("SIGKILL"); await Promise.race([exited, new Promise((r) => setTimeout(r, 1500))]); }
+            if (child === p) child = null;
+            return { ok: true, running: false, pid: null };
+          })().finally(() => { stopping = null; });
+          return stopping;
+        };
+        const startBrowser = async () => {
+          if (stopping) await stopping;
+          if (starting) return starting;
+          starting = (async () => {
+            if (alive() && await cdpReady()) return { ok: true, running: true, pid: child.pid };
+            const bin = findBin();
+            if (!bin) throw new Error("Chromium binary not found");
+            const p = spawn("xvfb-run", [
+              "--auto-servernum",
+              "--server-args=-screen 0 1280x800x24 -ac",
+              bin,
+              "--no-sandbox",
+              "--disable-dev-shm-usage",
+              "--disable-blink-features=AutomationControlled",
+              "--no-first-run",
+              "--no-default-browser-check",
+              "--window-size=1280,800",
+              "--window-position=0,0",
+              "--remote-debugging-address=127.0.0.1",
+              "--remote-debugging-port=9222",
+              "--user-data-dir=/browser-profile",
+              "about:blank",
+            ], { detached: true, stdio: ["ignore", "inherit", "inherit"] });
+            child = p;
+            p.on("exit", () => { if (child === p) child = null; });
+            const deadline = Date.now() + 25000;
+            while (Date.now() < deadline) {
+              if (!alive()) throw new Error("Chromium exited before CDP ready");
+              if (await cdpReady()) return { ok: true, running: true, pid: p.pid };
+              await new Promise((r) => setTimeout(r, 200));
+            }
+            await stopBrowser();
+            throw new Error("Timed out waiting for CDP on 127.0.0.1:9222");
+          })().finally(() => { starting = null; });
+          return starting;
+        };
+        const json = (res, code, body) => { const s = JSON.stringify(body); res.writeHead(code, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(s) }); res.end(s); };
+        const srv = createServer(async (req, res) => {
+          try {
+            if (req.method === "GET" && req.url === "/status") return json(res, 200, { running: alive(), pid: alive() ? child.pid : null, cdpReady: alive() ? await cdpReady() : false });
+            if (req.method === "POST" && req.url === "/start") return json(res, 200, await startBrowser());
+            if (req.method === "POST" && req.url === "/stop") return json(res, 200, await stopBrowser());
+            json(res, 404, { ok: false, error: "NOT_FOUND" });
+          } catch (e) { json(res, 500, { ok: false, running: alive(), error: e instanceof Error ? e.message : String(e) }); }
+        });
+        srv.listen(9223, "127.0.0.1", () => console.info("[browser-launcher] dormant on 127.0.0.1:9223"));
+        const bye = async () => { await stopBrowser(); srv.close(() => process.exit(0)); };
+        process.on("SIGTERM", bye);
+        process.on("SIGINT", bye);
     volumes:
       - personal-agent-browser:/browser-profile
     shm_size: 1gb

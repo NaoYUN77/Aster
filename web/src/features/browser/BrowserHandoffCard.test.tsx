@@ -366,30 +366,23 @@ describe("BrowserHandoffCard 三路径 resolve（AC-09）", () => {
   });
 });
 
-describe("BrowserHandoffCard 全屏接管入口", () => {
-  it("「全屏浏览器接管 ↗」指向 /browser（链接或路由导航）", async () => {
+describe("BrowserHandoffCard 放大窗口接管入口", () => {
+  it("「放大窗口接管 ↗」打开按需浏览器窗口模态框并回调 onOpen", async () => {
     const view = handoff();
     await seedStore(view);
     renderCard(view);
-    const anchor = elements("a").find(
-      (e) =>
-        /全屏|接管/.test(textOf(e.props.children)) ||
-        String(e.props.href ?? "").includes("/browser"),
-    );
-    if (anchor) {
-      expect(String(anchor.props.href)).toContain("/browser");
-      return;
-    }
-    const btn = buttonByText(/全屏/);
-    expect(btn, "需要全屏接管入口（链接或按钮）").toBeTruthy();
+    const btn = buttonByText(/放大窗口接管|全屏/);
+    expect(btn, "需要放大窗口接管入口按钮").toBeTruthy();
     click(btn!.props);
-    renderCard(view); // flush fake state
+    renderCard(view);
     await flush();
+    const store = await browserStore();
     expect(
-      currentPath === "/browser" ||
+      store?.getState?.().windowOpen === true ||
+        currentPath === "/browser" ||
         navigations.includes("/browser") ||
         onOpenSpy.mock.calls.length > 0,
-      "全屏入口应导航到 /browser（Link/navigate）或回调 onOpen",
+      "放大接管入口应打开 BrowserWindowModal（windowOpen=true）或回调 onOpen",
     ).toBe(true);
   });
 });

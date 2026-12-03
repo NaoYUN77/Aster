@@ -1,5 +1,4 @@
 import { useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
 import { Lock } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -39,14 +38,16 @@ function HandoffLiveCanvas({ snapshotDataUrl }: { snapshotDataUrl: string | null
 export function BrowserHandoffCard({
   className,
   handoff: handoffProp,
+  onOpen,
 }: {
   className?: string;
   handoff?: BrowserHandoffView | null;
+  onOpen?: () => void;
 }) {
-  const navigate = useNavigate();
   const storeHandoff = useBrowserStore((state) => state.pendingHandoff);
   const status = useBrowserStore((state) => state.status);
   const resolveHandoff = useBrowserStore((state) => state.resolveHandoff);
+  const setWindowOpen = useBrowserStore((state) => state.setWindowOpen);
 
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState<ResolveAction | null>(null);
@@ -204,10 +205,13 @@ export function BrowserHandoffCard({
           </button>
           <button
             type="button"
-            onClick={() => navigate("/browser")}
+            onClick={() => {
+              setWindowOpen(true);
+              onOpen?.();
+            }}
             className="rounded-full border border-border bg-card px-3 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:bg-selected hover:text-foreground"
           >
-            全屏接管 ↗
+            放大窗口接管 ↗
           </button>
         </div>
         <button

@@ -25,3 +25,4 @@ services:
       - ${AGENT_BROWSER_BIN:-/home/ubuntu/bin/agent-browser}:/usr/local/bin/agent-browser:ro
     environment:
       AGENT_BROWSER_CDP: ${AGENT_BROWSER_CDP:-http://172.18.0.1:9222}
+      AGENT_BROWSER_CONTROL_URL: ""
