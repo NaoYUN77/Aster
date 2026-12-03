@@ -1,0 +1,32 @@
+# Lightweight public webhook + cron inbox for Aster (v7 triggers).
+#
+# Nothing here contains a real account id or secret. `account_id` is intentionally absent so
+# `wrangler` takes CLOUDFLARE_ACCOUNT_ID from the environment; secrets are provisioned with
+# `wrangler secret put` (see README.md) and never committed.
+
+name = "aster-webhook-relay"
+main = "src/index.ts"
+compatibility_date = "2026-11-18"
+
+# Non-secret configuration. Secrets: HOOK_SECRETS (JSON hook->HMAC map) and RELAY_PULL_TOKEN.
+[vars]
+RELAY_OWNER = "default"
+CRON_HEARTBEAT = "0"
+
+# Optional Cloudflare Cron Trigger: uncomment to enqueue a `time.cron` heartbeat event into the
+# inbox on this schedule (also runs inbox expiry even while the Aster side is down).
+# [triggers]
+# crons = ["*/5 * * * *"]
+
+[[durable_objects.bindings]]
+name = "INBOX"
+class_name = "Inbox"
+
+# SQLite-backed Durable Object: one object per owner; rows survive VPS-side outages.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Inbox"]
+
+# Request bodies carry third-party webhook payloads; Cloudflare-side request logging stays off.
+[observability]
+enabled = false

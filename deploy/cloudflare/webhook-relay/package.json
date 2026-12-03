@@ -1,0 +1,18 @@
+{
+  "name": "aster-webhook-relay",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "description": "Cloudflare Worker + Durable Object public webhook inbox for Aster v7 triggers.",
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261118.1",
+    "@types/node": "^24.19.2",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.164.0"
+  }
+}
