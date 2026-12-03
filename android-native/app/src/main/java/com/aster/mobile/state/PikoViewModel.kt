@@ -13,6 +13,7 @@ import com.aster.mobile.net.BrowserHandoffView
 import com.aster.mobile.net.BrowserStatusSnapshot
 import com.aster.mobile.net.BrowserStreamClient
 import com.aster.mobile.net.CredentialRequestView
+import com.aster.mobile.net.HealthProbe
 import com.aster.mobile.net.LiveStreamSnapshot
 import com.aster.mobile.net.MessageModel
 import com.aster.mobile.net.ModelEntry
@@ -42,8 +43,12 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
 
     enum class ConnectionState { UNPAIRED, CONNECTING, CONNECTED, ERROR }
 
+    /** What the CONNECTING UI should say: tunnel bring-up vs HTTP readiness probe. */
+    enum class ConnectPhase { NONE, TUNNEL, PROBE }
+
     data class UiState(
         val connection: ConnectionState = ConnectionState.UNPAIRED,
+        val connectPhase: ConnectPhase = ConnectPhase.NONE,
         val baseUrl: String = "",
         val tunnelPort: Int = 0,
         val error: String? = null,
@@ -137,8 +142,23 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         connect(parsed)
     }
 
+    /** Last stored pairing target (EasyTier link or direct base URL), if any. */
+    fun savedPairTarget(): String {
+        val link = AsterEasyTier.pairLinkFromPreferences(app)
+        if (!link.isNullOrBlank()) return link.trim()
+        return keepAlivePrefs.getString("directBaseUrl", "")?.trim() ?: ""
+    }
+
     fun connect(parsed: PairLink.Parsed) {
-        update { it.copy(connection = ConnectionState.CONNECTING, error = null) }
+        update {
+            it.copy(
+                connection = ConnectionState.CONNECTING,
+                connectPhase = if (parsed is PairLink.Parsed.EasyTier) {
+                    ConnectPhase.TUNNEL
+                } else ConnectPhase.PROBE,
+                error = null,
+            )
+        }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val base = when (parsed) {
@@ -151,6 +171,7 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
                 update {
                     it.copy(
                         connection = ConnectionState.ERROR,
+                        connectPhase = ConnectPhase.NONE,
                         error = e.message ?: "连接失败",
                     )
                 }
@@ -160,13 +181,14 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Health probe after the tunnel reports bound — the HTTP server inside the mesh
-     * needs a beat to come up, so probe at 600ms then step +300ms until ok (~6s max).
+     * needs a beat to come up, and first-handshake NAT traversal on mobile data can
+     * be slow, so probe ~18s before declaring failure (see [HealthProbe]).
      */
     private suspend fun onTunnelReady(base: String) {
+        update { it.copy(connectPhase = ConnectPhase.PROBE) }
         val client = PikoApiClient(base)
-        var delayMs = 600L
         var lastError: Exception? = null
-        repeat(10) {
+        for (delayMs in HealthProbe.delaysMs()) {
             try {
                 client.health()
                 onConnected(client, base)
@@ -174,12 +196,12 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 lastError = e
                 delay(delayMs)
-                delayMs += 300L
             }
         }
         update {
             it.copy(
                 connection = ConnectionState.ERROR,
+                connectPhase = ConnectPhase.NONE,
                 error = lastError?.message ?: "服务器健康检查未通过",
             )
         }
@@ -191,6 +213,7 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         update {
             it.copy(
                 connection = ConnectionState.CONNECTED,
+                connectPhase = ConnectPhase.NONE,
                 baseUrl = base,
                 tunnelPort = base.substringAfterLast(':').toIntOrNull() ?: 0,
                 keepAliveEnabled = AsterKeepAliveService.isEnabledInPreferences(app),

@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,7 +51,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -60,7 +59,6 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.aster.mobile.R
 import com.aster.mobile.net.ApprovalRequestView
 import com.aster.mobile.net.BrowserHandoffView
 import com.aster.mobile.net.PikoSseClient
@@ -92,7 +90,9 @@ fun ChatScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
         }
     }
 
-    Column(Modifier.fillMaxSize().imePadding()) {
+    // imePadding lives on the PikoRoot Scaffold so the composer stays flush with
+    // the keyboard without double-counting the bottom navigation bar.
+    Column(Modifier.fillMaxSize()) {
         TopCapsule(ui, onModelClick = { showModelSheet = true })
 
         val browser = ui.browser
@@ -100,31 +100,36 @@ fun ChatScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
             BrowserStrip(vm, browser, onExpand = { showBrowserSheet = true })
         }
 
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                horizontal = 12.dp, vertical = 10.dp
-            ),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (ui.hasMore) {
-                item(key = "load-more") {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                        TextButton(onClick = { vm.loadOlder() }) {
-                            Text("加载更早", color = PikoColors.TextDim, fontSize = 12.sp)
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                    horizontal = 12.dp, vertical = 10.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (ui.hasMore) {
+                    item(key = "load-more") {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                            TextButton(onClick = { vm.loadOlder() }) {
+                                Text("加载更早", color = PikoColors.TextDim, fontSize = 12.sp)
+                            }
                         }
                     }
                 }
-            }
-            items(ui.messages, key = { it.id }) { item ->
-                MessageRow(item, vm)
-            }
-            val live = ui.live
-            if (live != null && (live.running || live.text.isNotBlank() || live.thinking.isNotBlank())) {
-                item(key = "live") {
-                    LiveCard(live, toolExpanded, onToggleTools = { toolExpanded = !toolExpanded })
+                items(ui.messages, key = { it.id }) { item ->
+                    MessageRow(item, vm)
                 }
+                val live = ui.live
+                if (live != null && (live.running || live.text.isNotBlank() || live.thinking.isNotBlank())) {
+                    item(key = "live") {
+                        LiveCard(live, toolExpanded, onToggleTools = { toolExpanded = !toolExpanded })
+                    }
+                }
+            }
+            if (ui.messages.isEmpty() && ui.live == null) {
+                WelcomeHint(Modifier.align(Alignment.Center))
             }
         }
 
@@ -165,12 +170,7 @@ private fun TopCapsule(ui: PikoViewModel.UiState, onModelClick: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
             ) {
-                Icon(
-                    painter = painterResource(R.mipmap.ic_launcher_foreground),
-                    contentDescription = null,
-                    tint = PikoColors.Online,
-                    modifier = Modifier.size(16.dp),
-                )
+                PikoLogo(Modifier.size(18.dp))
                 Spacer(Modifier.width(7.dp))
                 Text("Piko", color = PikoColors.Text, fontSize = 14.sp)
                 Spacer(Modifier.width(7.dp))
@@ -209,6 +209,20 @@ private fun TopCapsule(ui: PikoViewModel.UiState, onModelClick: () -> Unit) {
                 )
             }
         }
+    }
+}
+
+/** Empty-conversation welcome: brand logo + a nudge, mirroring the web empty state. */
+@Composable
+private fun WelcomeHint(modifier: Modifier = Modifier) {
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Surface(shape = CircleShape, color = PikoColors.Card, modifier = Modifier.size(76.dp)) {
+            PikoLogo(Modifier.padding(14.dp))
+        }
+        Spacer(Modifier.height(14.dp))
+        Text("向 Piko 发条消息开始", color = PikoColors.TextDim, fontSize = 14.sp)
+        Spacer(Modifier.height(4.dp))
+        Text("回复、工具调用与审批都实时同步", color = PikoColors.TextFaint, fontSize = 12.sp)
     }
 }
 
@@ -738,6 +752,7 @@ private fun Composer(
 ) {
     var text by remember { mutableStateOf("") }
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val running = ui.activeStatus == "running"
 
     fun submit() {
@@ -745,6 +760,7 @@ private fun Composer(
         onSend(text)
         text = ""
         focusManager.clearFocus()
+        keyboardController?.hide()
     }
 
     Surface(color = PikoColors.Background) {
