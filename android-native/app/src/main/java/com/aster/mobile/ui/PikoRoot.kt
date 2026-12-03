@@ -1,0 +1,109 @@
+package com.aster.mobile.ui
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import com.aster.mobile.state.PikoViewModel
+import com.aster.mobile.ui.theme.PikoColors
+
+private val tabs = listOf("对话", "连接", "用量", "设置")
+private val tabIcons = listOf(
+    Icons.Outlined.ChatBubbleOutline,
+    Icons.Outlined.Hub,
+    Icons.Outlined.DataUsage,
+    Icons.Outlined.Settings,
+)
+
+@Composable
+fun PikoRoot(vm: PikoViewModel) {
+    val ui by vm.ui.collectAsState()
+    var tab by rememberSaveable { mutableStateOf(0) }
+    val snackbar = remember { SnackbarHostState() }
+
+    LaunchedEffect(ui.toast) {
+        ui.toast?.let { snackbar.showSnackbar(it) }
+    }
+
+    val unpaired = ui.connection == PikoViewModel.ConnectionState.UNPAIRED ||
+        ui.connection == PikoViewModel.ConnectionState.ERROR
+
+    if (unpaired) {
+        PairScreen(ui = ui, onPair = vm::pair, onDismissError = vm::clearError)
+        return
+    }
+
+    Scaffold(
+        containerColor = PikoColors.Background,
+        snackbarHost = {
+            SnackbarHost(snackbar) { data ->
+                Snackbar(
+                    data,
+                    containerColor = PikoColors.Bubble,
+                    contentColor = PikoColors.Text,
+                )
+            }
+        },
+        bottomBar = {
+            NavigationBar(
+                containerColor = PikoColors.Card,
+                contentColor = PikoColors.Text,
+            ) {
+                tabs.forEachIndexed { i, label ->
+                    NavigationBarItem(
+                        selected = tab == i,
+                        onClick = { tab = i },
+                        icon = { Icon(tabIcons[i], contentDescription = label) },
+                        label = { Text(label) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = PikoColors.Online,
+                            selectedTextColor = PikoColors.Text,
+                            unselectedIconColor = PikoColors.TextFaint,
+                            unselectedTextColor = PikoColors.TextFaint,
+                            indicatorColor = PikoColors.Bubble,
+                        ),
+                    )
+                }
+            }
+        },
+    ) { padding ->
+        Box(Modifier.fillMaxSize().padding(padding)) {
+            when (tab) {
+                0 -> ChatScreen(vm, ui)
+                1 -> LoopbackWebTab(
+                    baseUrl = ui.baseUrl,
+                    path = "/connectors",
+                    title = "连接",
+                )
+                2 -> LoopbackWebTab(
+                    baseUrl = ui.baseUrl,
+                    path = "/usage",
+                    title = "用量",
+                )
+                else -> SettingsScreen(vm, ui)
+            }
+        }
+    }
+}

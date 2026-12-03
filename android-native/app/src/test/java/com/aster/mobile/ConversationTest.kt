@@ -1,0 +1,101 @@
+package com.aster.mobile
+
+import com.aster.mobile.net.QueuedRequest
+import com.aster.mobile.net.UiMessage
+import com.aster.mobile.state.Conversation
+import com.aster.mobile.state.OutgoingMessage
+import com.aster.mobile.state.OutgoingStatus
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ConversationTest {
+
+    private fun serverMsg(
+        id: String,
+        role: String = "user",
+        text: String = "t",
+        clientMessageId: String? = null,
+        requestId: String? = null,
+        createdAt: Long = 0,
+    ) = UiMessage(
+        id = id, role = role, text = text, createdAt = createdAt,
+        status = "complete", clientMessageId = clientMessageId, requestId = requestId,
+    )
+
+    @Test
+    fun `optimistic bubble is replaced once server echoes clientMessageId`() {
+        val outgoing = OutgoingMessage("cm1", "hello", 10, status = OutgoingStatus.SENDING)
+        var items = Conversation.mergeHistory(emptyList(), listOf(outgoing), emptyList())
+        assertEquals(1, items.size)
+        assertTrue(items[0].local)
+
+        val durable = serverMsg("m1", clientMessageId = "cm1", requestId = "r1", createdAt = 11)
+        items = Conversation.mergeHistory(listOf(durable), listOf(outgoing.copy(requestId = "r1")), emptyList())
+        assertEquals(1, items.size)
+        assertFalse(items[0].local)
+    }
+
+    @Test
+    fun `queued outgoing hides from bubbles but stays out of duplicates`() {
+        val outgoing = OutgoingMessage("cm1", "queued text", 10, status = OutgoingStatus.QUEUED, requestId = "r1")
+        val items = Conversation.mergeHistory(emptyList(), listOf(outgoing), emptyList())
+        assertTrue(items.isEmpty()) // queued lives in the queue panel only
+    }
+
+    @Test
+    fun `assistant requestId never dedups a user optimistic row`() {
+        val outgoing = OutgoingMessage("cm1", "hi", 10, status = OutgoingStatus.SENDING, requestId = "r1")
+        val assistant = serverMsg("m2", role = "assistant", requestId = "r1", createdAt = 12)
+        val items = Conversation.mergeHistory(listOf(assistant), listOf(outgoing), emptyList())
+        assertEquals(2, items.size) // local bubble stays until a *user* row echoes it
+    }
+
+    @Test
+    fun `remote steer row yields to durable history`() {
+        val steer = Conversation.remoteSteerRow("steer:x", "c9", "remote steer", 20)
+        var items = Conversation.mergeHistory(emptyList(), emptyList(), listOf(steer))
+        assertEquals(1, items.size)
+        assertTrue(items[0].steer)
+
+        val durable = serverMsg("m9", requestId = "steer:x", createdAt = 21)
+        items = Conversation.mergeHistory(listOf(durable), emptyList(), listOf(steer))
+        assertEquals(1, items.size)
+        assertTrue(items[0].steer)
+        assertFalse(items[0].local)
+    }
+
+    @Test
+    fun `queue changed reverts believed-steered outgoing to queued`() {
+        val o = OutgoingMessage("cm1", "t", 10, status = OutgoingStatus.DONE, steer = true, requestId = "steer:cm1")
+        val queue = listOf(QueuedRequest("r9", "cm1", "t", 10))
+        val out = Conversation.reconcileWithQueue(listOf(o), queue)
+        assertEquals(OutgoingStatus.QUEUED, out[0].status)
+        assertFalse(out[0].steer)
+        assertEquals("r9", out[0].requestId)
+    }
+
+    @Test
+    fun `steer decision and fallback codes`() {
+        assertTrue(Conversation.shouldSteer("r1", "running"))
+        assertFalse(Conversation.shouldSteer("r1", "queued"))
+        assertFalse(Conversation.shouldSteer(null, "running"))
+        assertTrue(Conversation.steerFallbackCodes("NO_ACTIVE_REQUEST"))
+        assertTrue(Conversation.steerFallbackCodes("REQUEST_NOT_ACTIVE"))
+        assertFalse(Conversation.steerFallbackCodes("TEXT_TOO_LONG"))
+    }
+
+    @Test
+    fun `markSubmitted and markSteerAccepted transitions`() {
+        val o = OutgoingMessage("cm1", "t", 10)
+        val submitted = Conversation.markSubmitted(o, "r1")
+        assertEquals(OutgoingStatus.QUEUED, submitted.status)
+        assertEquals("r1", submitted.requestId)
+
+        val steered = Conversation.markSteerAccepted(o, "steer:cm1")
+        assertEquals(OutgoingStatus.DONE, steered.status)
+        assertTrue(steered.steer)
+        assertEquals("steer:cm1", steered.requestId)
+    }
+}
