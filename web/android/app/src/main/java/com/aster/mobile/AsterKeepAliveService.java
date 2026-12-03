@@ -86,6 +86,8 @@ public class AsterKeepAliveService extends Service {
     // still advancing the cursor. MainActivity flips this to true only when it is really visible.
     private static volatile boolean appForeground = false;
     private static volatile boolean serviceRunning = false;
+    /** Live service instance, so setAppForeground() can park/resume the worker immediately. */
+    private static volatile AsterKeepAliveService activeInstance = null;
 
     private final AtomicBoolean active = new AtomicBoolean(false);
     private final AtomicInteger nextAlertId = new AtomicInteger(2000);
@@ -102,6 +104,10 @@ public class AsterKeepAliveService extends Service {
 
     public static void setAppForeground(boolean foreground) {
         appForeground = foreground;
+        AsterKeepAliveService service = activeInstance;
+        if (service != null) {
+            service.onForegroundChanged(foreground);
+        }
     }
 
     public static boolean isRunning() {
@@ -138,6 +144,7 @@ public class AsterKeepAliveService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        activeInstance = this;
         ensureChannels();
     }
 
@@ -218,10 +225,35 @@ public class AsterKeepAliveService extends Service {
 
     @Override
     public void onDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
         stopWorker();
         unregisterNetworkCallback();
         serviceRunning = false;
         super.onDestroy();
+    }
+
+    /**
+     * While the app is foreground the WebView already holds its own /api/v1/events
+     * stream, so the native SSE is suspended (current socket dropped, worker parked)
+     * to avoid doubling EasyTier traffic and CPU. Re-entering the background wakes
+     * the worker immediately so notification delivery resumes without a gap.
+     */
+    private void onForegroundChanged(boolean foreground) {
+        if (foreground) {
+            HttpURLConnection conn = currentConnection;
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                    // ignore
+                }
+            }
+        }
+        synchronized (wakeLock) {
+            wakeLock.notifyAll();
+        }
     }
 
     private void registerNetworkCallback() {
@@ -419,6 +451,23 @@ public class AsterKeepAliveService extends Service {
     private void runSseLoop() {
         int backoffIndex = 0;
         while (active.get()) {
+            // Foreground: the WebView keeps its own SSE — park this worker (and any
+            // socket it owned, closed by onForegroundChanged) until the app is
+            // backgrounded again. wait() wakes instantly on onForegroundChanged.
+            if (appForeground) {
+                synchronized (wakeLock) {
+                    // Re-check under the monitor: a background flip between the outer
+                    // check and wait() would otherwise be a missed notification.
+                    if (appForeground) {
+                        try {
+                            wakeLock.wait();
+                        } catch (InterruptedException ignored) {
+                            if (!active.get()) return;
+                        }
+                    }
+                }
+                continue;
+            }
             HttpURLConnection conn = null;
             try {
                 ensureLoopbackTunnel();
@@ -427,6 +476,10 @@ public class AsterKeepAliveService extends Service {
                 URL url = new URL(urlText);
                 conn = (HttpURLConnection) url.openConnection();
                 currentConnection = conn;
+                if (appForeground) {
+                    // Foreground flip raced our connect: drop this socket and park above.
+                    continue;
+                }
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("Accept", "text/event-stream");
                 conn.setRequestProperty("Cache-Control", "no-cache");

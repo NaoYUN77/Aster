@@ -32,8 +32,9 @@ type ConnectionState = {
 const SERVER_URL_KEY = "serverUrl";
 const PAIR_LINK_KEY = "pairLink";
 const TUNNEL_RETRY_BUDGET_MS = 8_000;
-const TUNNEL_RETRY_INTERVAL_MS = 500;
-const TUNNEL_ATTEMPT_TIMEOUT_MS = 2_500;
+const TUNNEL_RETRY_INTERVAL_MS = 300;
+const TUNNEL_FIRST_ATTEMPT_TIMEOUT_MS = 600;
+const TUNNEL_ATTEMPT_TIMEOUT_MS = 2_000;
 
 function isLoopbackIpv4(url: string): boolean {
   try {
@@ -68,11 +69,17 @@ async function checkHealthWithColdStartRetry(
   }
 
   const deadline = Date.now() + TUNNEL_RETRY_BUDGET_MS;
+  let attempt = 0;
   while (true) {
+    attempt += 1;
     const remainingMs = deadline - Date.now();
+    // First probe is deliberately short (600ms): a cold EasyTier tunnel that is
+    // still coming up must fail fast so we retry quickly instead of blocking
+    // 2.5s. Later attempts get more headroom within the same 8s budget.
+    const capMs = attempt === 1 ? TUNNEL_FIRST_ATTEMPT_TIMEOUT_MS : TUNNEL_ATTEMPT_TIMEOUT_MS;
     const attemptTimeoutMs = Math.max(
       TUNNEL_RETRY_INTERVAL_MS,
-      Math.min(TUNNEL_ATTEMPT_TIMEOUT_MS, remainingMs),
+      Math.min(capMs, remainingMs),
     );
     const startedAt = performance.now();
     try {
@@ -102,7 +109,10 @@ async function connectNativePairLink(link: string): Promise<{ localUrl: string; 
   throw new Error(pairUnsupportedMessage());
 }
 
-async function startPairingTunnel(input: string): Promise<SaveServerResult> {
+async function startPairingTunnel(
+  input: string,
+  opts?: { linkAlreadyStored?: boolean },
+): Promise<SaveServerResult> {
   const parsed = parsePairLink(input);
   if (!parsed.ok) return parsed;
   if (platform() !== "tauri" && platform() !== "capacitor") {
@@ -110,8 +120,12 @@ async function startPairingTunnel(input: string): Promise<SaveServerResult> {
   }
   try {
     const result = await connectNativePairLink(parsed.link);
-    await storageSet(SERVER_URL_KEY, result.localUrl);
-    await storageSet(PAIR_LINK_KEY, parsed.link);
+    await Promise.all([
+      storageSet(SERVER_URL_KEY, result.localUrl),
+      // Bootstrap restores the stored link verbatim — writing the same value
+      // back serially wastes cold-start time for zero effect.
+      opts?.linkAlreadyStored === true ? Promise.resolve() : storageSet(PAIR_LINK_KEY, parsed.link),
+    ]);
     configureApi({ baseUrl: result.localUrl });
     return { ok: true, url: result.localUrl };
   } catch (error) {
@@ -138,7 +152,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     if (platform() === "capacitor") {
       const storedLink = await storageGet(PAIR_LINK_KEY);
       if (storedLink && looksLikePairLink(storedLink)) {
-        const restored = await startPairingTunnel(storedLink);
+        // Native connect() is idempotent on the same link: a tunnel the app
+        // warm-up already started is reused instead of torn down and rebuilt.
+        const restored = await startPairingTunnel(storedLink, { linkAlreadyStored: true });
         if (restored.ok) {
           set({ ready: true, baseUrl: restored.url, needsServer: false });
           return;

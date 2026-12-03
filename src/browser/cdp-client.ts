@@ -76,6 +76,40 @@ const DEFAULT_VIEWPORT = { width: 1280, height: 800 } as const;
 const SCREENCAST_FORMAT = "jpeg";
 const SCREENCAST_QUALITY = 75;
 
+/**
+ * In-page geometry collector run via Runtime.callFunctionOn: receives the
+ * resolved target elements as arguments and returns a parallel array of
+ * centers in document coordinates (DOM.getBoxModel semantics: scroll offsets
+ * and iframe offsets are included) or null for elements without a layout box.
+ */
+const BATCH_CENTERS_FN = `function() {
+  const out = [];
+  for (let i = 0; i < arguments.length; i++) {
+    const el = arguments[i];
+    if (!el || el.nodeType !== 1 || typeof el.getClientRects !== "function"
+        || el.getClientRects().length === 0) {
+      out.push(null);
+      continue;
+    }
+    const rect = el.getBoundingClientRect();
+    let x = rect.left + rect.width / 2;
+    let y = rect.top + rect.height / 2;
+    let win = el.ownerDocument ? el.ownerDocument.defaultView : null;
+    while (win) {
+      x += win.scrollX || 0;
+      y += win.scrollY || 0;
+      const frame = win.frameElement;
+      if (!frame) break;
+      const frameRect = frame.getBoundingClientRect();
+      x += frameRect.left + (frame.clientLeft || 0);
+      y += frameRect.top + (frame.clientTop || 0);
+      win = win.parent === win ? null : win.parent;
+    }
+    out.push({ x: x, y: y });
+  }
+  return out;
+}`;
+
 // AX roles worth a @eN ref: everything a user could plausibly click, type into
 // or toggle. Static text is left out on purpose — snapshots stay compact.
 const INTERACTIVE_ROLES = new Set([
@@ -263,21 +297,35 @@ export class CdpBrowserClient {
    * AXTree + box-model pass assigning fresh @eN refs in tree order. Elements
    * without a layout box (display:none, off-DOM) are skipped. Refs reset on
    * every snapshot; click() resolves them through the latest map.
+   *
+   * Geometry is fetched in ONE round trip instead of serial DOM.getBoxModel
+   * per element: every candidate backendNodeId is resolved to a remote object
+   * (pipelined, not awaited one-by-one) and a single Runtime.callFunctionOn
+   * computes getBoundingClientRect() + scroll offsets in-page. Any failure
+   * falls back to the per-element DOM.getBoxModel path.
    */
   async snapshot(maxElements = 100): Promise<AxElement[]> {
     const tree = await this.command<{ nodes: AxNode[] }>("Accessibility.getFullAXTree");
-    const elements: AxElement[] = [];
-    const refs = new Map<string, { x: number; y: number }>();
-    let counter = 0;
+    const candidates: { node: AxNode; role: string; backendNodeId: number }[] = [];
     for (const node of tree.nodes ?? []) {
-      if (elements.length >= maxElements) break;
+      if (candidates.length >= maxElements) break;
       if (node.ignored) continue;
       const role = typeof node.role?.value === "string" ? node.role.value : "";
       if (!INTERACTIVE_ROLES.has(role)) continue;
       const backendNodeId = node.backendDOMNodeId;
       if (backendNodeId === undefined) continue;
-      const center = await this.elementCenter(backendNodeId).catch(() => null);
-      if (center === null) continue;
+      candidates.push({ node, role, backendNodeId });
+    }
+
+    const centers = await this.elementCenters(candidates.map((c) => c.backendNodeId));
+
+    const elements: AxElement[] = [];
+    const refs = new Map<string, { x: number; y: number }>();
+    let counter = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      const center = centers[i];
+      if (center === null || center === undefined) continue;
+      const { node, role } = candidates[i]!;
       const ref = `@e${++counter}`;
       refs.set(ref, center);
       const rawValue = node.value?.value;
@@ -316,8 +364,40 @@ export class CdpBrowserClient {
     await this.dispatchMouse("mouseReleased", x, y, { button, clickCount });
   }
 
+  /**
+   * Bulk text entry: one Input.insertText per run of printable text, so plain
+   * strings cost a single CDP call instead of 3 Input.dispatchKeyEvent per
+   * character. Control characters still produce real key events — \n/\r press
+   * Enter, \t presses Tab, \b/\x7f press Backspace — so mixed input keeps the
+   * same behavior as typing it key by key.
+   */
   async typeText(text: string): Promise<void> {
-    await this.command("Input.insertText", { text });
+    if (!/[\x00-\x1f\x7f]/.test(text)) {
+      await this.command("Input.insertText", { text });
+      return;
+    }
+    let run = "";
+    const flush = async (): Promise<void> => {
+      if (run === "") return;
+      const pending = run;
+      run = "";
+      await this.command("Input.insertText", { text: pending });
+    };
+    for (const ch of text) {
+      if (ch === "\n" || ch === "\r") {
+        await flush();
+        await this.pressKey("Enter");
+      } else if (ch === "\t") {
+        await flush();
+        await this.pressKey("Tab");
+      } else if (ch === "\b" || ch === "\x7f") {
+        await flush();
+        await this.pressKey("Backspace");
+      } else {
+        run += ch;
+      }
+    }
+    await flush();
   }
 
   /**
@@ -815,6 +895,95 @@ export class CdpBrowserClient {
       }
     });
   }
+
+  private async elementCenters(
+    backendNodeIds: readonly number[],
+  ): Promise<({ x: number; y: number } | null)[]> {
+    if (backendNodeIds.length === 0) return [];
+    let centers: ({ x: number; y: number } | null)[];
+    try {
+      centers = await this.batchElementCenters(backendNodeIds);
+    } catch {
+      centers = backendNodeIds.map(() => null);
+    }
+    // Elements the batched pass could not resolve still get the original
+    // DOM.getBoxModel lookup — all requests are pipelined in parallel.
+    const missing: number[] = [];
+    for (let i = 0; i < centers.length; i++) {
+      if (centers[i] === null) missing.push(i);
+    }
+    if (missing.length > 0) {
+      const recovered = await Promise.all(
+        missing.map((i) => this.elementCenter(backendNodeIds[i]!).catch(() => null)),
+      );
+      for (let j = 0; j < missing.length; j++) {
+        const point = recovered[j];
+        if (point !== null && point !== undefined) centers[missing[j]!] = point;
+      }
+    }
+    return centers;
+  }
+
+  /**
+   * One round trip for every target's center: backendNodeIds are resolved to
+   * remote objects in parallel, then a single Runtime.callFunctionOn runs
+   * getBoundingClientRect() in-page. Coordinates are returned in document
+   * space (scroll + iframe offsets applied), matching DOM.getBoxModel quads.
+   */
+  private async batchElementCenters(
+    backendNodeIds: readonly number[],
+  ): Promise<({ x: number; y: number } | null)[]> {
+    const objectGroup = `aster-snapshot-${this.snapshotGroupSeq++}`;
+    try {
+      const resolved = await Promise.all(
+        backendNodeIds.map((backendNodeId) =>
+          this.command<{ object?: { objectId?: unknown } }>("DOM.resolveNode", {
+            backendNodeId,
+            objectGroup,
+          })
+            .then((outcome) =>
+              typeof outcome.object?.objectId === "string" ? outcome.object.objectId : null,
+            )
+            .catch(() => null),
+        ),
+      );
+      const anchor = resolved.find((objectId) => objectId !== null);
+      if (anchor === undefined) throw new Error("no snapshot target could be resolved");
+      const response = await this.command<{
+        result?: { value?: unknown };
+        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      }>("Runtime.callFunctionOn", {
+        objectId: anchor,
+        functionDeclaration: BATCH_CENTERS_FN,
+        arguments: resolved.map((objectId) =>
+          objectId === null ? { value: null } : { objectId },
+        ),
+        returnByValue: true,
+      });
+      if (response.exceptionDetails !== undefined) {
+        throw new CdpError(
+          "Runtime.callFunctionOn",
+          response.exceptionDetails.exception?.description
+            ?? response.exceptionDetails.text
+            ?? "evaluation threw",
+        );
+      }
+      const value = response.result?.value;
+      if (!Array.isArray(value) || value.length !== backendNodeIds.length) {
+        throw new Error("batched rect collection returned an unexpected payload");
+      }
+      return value.map((entry): { x: number; y: number } | null => {
+        if (typeof entry !== "object" || entry === null) return null;
+        const point = entry as { x?: unknown; y?: unknown };
+        if (typeof point.x !== "number" || typeof point.y !== "number") return null;
+        return { x: point.x, y: point.y };
+      });
+    } finally {
+      void this.command("Runtime.releaseObjectGroup", { objectGroup }).catch(() => {});
+    }
+  }
+
+  private snapshotGroupSeq = 1;
 
   private async elementCenter(backendNodeId: number): Promise<{ x: number; y: number } | null> {
     const { model } = await this.command<{ model: { border?: number[] } }>("DOM.getBoxModel", { backendNodeId });
