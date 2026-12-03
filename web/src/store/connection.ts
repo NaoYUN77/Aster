@@ -31,6 +31,65 @@ type ConnectionState = {
 
 const SERVER_URL_KEY = "serverUrl";
 const PAIR_LINK_KEY = "pairLink";
+const TUNNEL_RETRY_BUDGET_MS = 8_000;
+const TUNNEL_RETRY_INTERVAL_MS = 500;
+const TUNNEL_ATTEMPT_TIMEOUT_MS = 2_500;
+
+function isLoopbackIpv4(url: string): boolean {
+  try {
+    return new URL(url).hostname === "127.0.0.1";
+  } catch {
+    return false;
+  }
+}
+
+function isRetryableTunnelError(error: unknown): boolean {
+  const apiError = toApiError(error);
+  return apiError.status === 0 || apiError.status >= 500;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function checkHealthWithColdStartRetry(
+  url: string,
+  allowColdStartRetry: boolean,
+): Promise<{ version: string; latencyMs: number }> {
+  if (!allowColdStartRetry) {
+    const startedAt = performance.now();
+    const health = await checkHealth(url);
+    return {
+      version: health.version,
+      latencyMs: Math.round(performance.now() - startedAt),
+    };
+  }
+
+  const deadline = Date.now() + TUNNEL_RETRY_BUDGET_MS;
+  while (true) {
+    const remainingMs = deadline - Date.now();
+    const attemptTimeoutMs = Math.max(
+      TUNNEL_RETRY_INTERVAL_MS,
+      Math.min(TUNNEL_ATTEMPT_TIMEOUT_MS, remainingMs),
+    );
+    const startedAt = performance.now();
+    try {
+      const health = await checkHealth(url, attemptTimeoutMs);
+      return {
+        version: health.version,
+        latencyMs: Math.round(performance.now() - startedAt),
+      };
+    } catch (error) {
+      const timeLeftMs = deadline - Date.now();
+      if (!isRetryableTunnelError(error) || timeLeftMs <= 0) {
+        throw error;
+      }
+      await sleep(Math.min(TUNNEL_RETRY_INTERVAL_MS, timeLeftMs));
+    }
+  }
+}
 
 function pairUnsupportedMessage(): string {
   return "配对链接需要在桌面或 Android 客户端中使用";
@@ -121,8 +180,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
 
   testConnection: async (input) => {
     const raw = input === undefined ? get().baseUrl : input;
+    const isPairInput = looksLikePairLink(raw);
     let target = raw;
-    if (looksLikePairLink(raw)) {
+    if (isPairInput) {
       const started = await startPairingTunnel(raw);
       if (!started.ok) return { ok: false, message: started.message };
       target = started.url;
@@ -134,13 +194,15 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const validation = validateServerUrl(target);
     if (!validation.ok) return { ok: false, message: validation.message };
 
-    const startedAt = performance.now();
     try {
-      const health = await checkHealth(validation.url);
+      const result = await checkHealthWithColdStartRetry(
+        validation.url,
+        isPairInput || isLoopbackIpv4(validation.url),
+      );
       return {
         ok: true,
-        version: health.version,
-        latencyMs: Math.round(performance.now() - startedAt),
+        version: result.version,
+        latencyMs: result.latencyMs,
       };
     } catch (error) {
       return { ok: false, message: toApiError(error).message };

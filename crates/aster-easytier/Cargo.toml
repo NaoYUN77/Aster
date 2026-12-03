@@ -23,4 +23,8 @@ url = "2"
 # EasyTier v2.6.4's `#[cfg(mobile)]` code (`setup_nic_ctx_for_mobile`) unconditionally references
 # `NicCtx` (gated by `tun`) and `create_magic_dns_runner` (gated by `magic-dns`), so both features
 # must be enabled to cross-compile for Android/iOS even though runtime uses `no_tun = true`.
-easytier = { git = "https://github.com/EasyTier/EasyTier.git", tag = "v2.6.4", default-features = false, features = ["smoltcp", "tun", "magic-dns"], optional = true }
+# `socks5` must be enabled because EasyTier v2.6.4 implements `[[port_forward]]` inside `Socks5Server`;
+# omitting it compiles out local loopback forwarding completely.
+# `aes-gcm` must also be enabled so `EncryptionAlgorithm::default()` matches the `easytier/easytier:v2.6.4`
+# server sidecar default (`AesGcm`); omitting it silently downgrades clients to `Xor` and breaks handshakes.
+easytier = { git = "https://github.com/EasyTier/EasyTier.git", tag = "v2.6.4", default-features = false, features = ["smoltcp", "socks5", "tun", "magic-dns", "aes-gcm"], optional = true }
