@@ -34,10 +34,16 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aster.mobile.ui.markdown.MarkdownBlocks
-import com.aster.mobile.ui.theme.PikoColors
+import com.aster.mobile.ui.theme.Piko
 
 /** Inline markdown → AnnotatedString: **bold**, *italic* / _italic_, `code`, [text](url). */
-fun inlineMarkdown(text: String, linkTag: String = "url"): AnnotatedString = buildAnnotatedString {
+fun inlineMarkdown(
+    text: String,
+    linkTag: String = "url",
+    codeBg: Color = Color(0xFF111114),
+    codeColor: Color = Color(0xFFF4F4F5),
+    linkColor: Color = Color(0xFF7EB8FF),
+): AnnotatedString = buildAnnotatedString {
     var i = 0
     val n = text.length
     while (i < n) {
@@ -46,7 +52,7 @@ fun inlineMarkdown(text: String, linkTag: String = "url"): AnnotatedString = bui
                 val end = text.indexOf("**", i + 2)
                 if (end > i + 2) {
                     withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                        append(inlineMarkdown(text.substring(i + 2, end), linkTag))
+                        append(inlineMarkdown(text.substring(i + 2, end), linkTag, codeBg, codeColor, linkColor))
                     }
                     i = end + 2
                 } else { append(text[i]); i += 1 }
@@ -57,8 +63,8 @@ fun inlineMarkdown(text: String, linkTag: String = "url"): AnnotatedString = bui
                     withStyle(
                         SpanStyle(
                             fontFamily = FontFamily.Monospace,
-                            background = PikoColors.CodeBg,
-                            color = PikoColors.Online,
+                            background = codeBg,
+                            color = codeColor,
                         )
                     ) { append(" ${text.substring(i + 1, end)} ") }
                     i = end + 1
@@ -73,7 +79,7 @@ fun inlineMarkdown(text: String, linkTag: String = "url"): AnnotatedString = bui
                     if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("mailto:")) {
                         pushStringAnnotation(linkTag, url)
                         withStyle(
-                            SpanStyle(color = Color(0xFF7EB8FF), textDecoration = TextDecoration.Underline)
+                            SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)
                         ) { append(label) }
                         pop()
                     } else {
@@ -87,7 +93,7 @@ fun inlineMarkdown(text: String, linkTag: String = "url"): AnnotatedString = bui
                 val end = text.indexOf(marker, i + 1)
                 if (end > i + 1 && !text.startsWith("**", i)) {
                     withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                        append(inlineMarkdown(text.substring(i + 1, end), linkTag))
+                        append(inlineMarkdown(text.substring(i + 1, end), linkTag, codeBg, codeColor, linkColor))
                     }
                     i = end + 1
                 } else { append(text[i]); i += 1 }
@@ -99,14 +105,15 @@ fun inlineMarkdown(text: String, linkTag: String = "url"): AnnotatedString = bui
 
 /** Clickable markdown text (links open via UriHandler). */
 @Composable
-fun MarkdownText(text: String, fontSize: Int = 15, color: Color = PikoColors.Text, modifier: Modifier = Modifier) {
+fun MarkdownText(text: String, fontSize: Int = 15, color: Color = Color.Unspecified, modifier: Modifier = Modifier) {
     val uriHandler = LocalUriHandler.current
-    val annotated = inlineMarkdown(text)
+    val fg = if (color == Color.Unspecified) Piko.foreground else color
+    val annotated = inlineMarkdown(text, codeBg = Piko.codeBg, codeColor = Piko.foreground, linkColor = Piko.link)
     ClickableText(
         text = annotated,
         modifier = modifier,
         style = androidx.compose.ui.text.TextStyle(
-            color = color,
+            color = fg,
             fontSize = fontSize.sp,
             lineHeight = (fontSize + 6).sp,
         ),
@@ -123,8 +130,8 @@ fun MarkdownText(text: String, fontSize: Int = 15, color: Color = PikoColors.Tex
 fun MarkdownBlockView(block: MarkdownBlocks.Block) {
     when (block) {
         is MarkdownBlocks.Block.Heading -> Text(
-            inlineMarkdown(block.text),
-            color = PikoColors.Text,
+            inlineMarkdown(block.text, codeBg = Piko.codeBg, codeColor = Piko.foreground, linkColor = Piko.link),
+            color = Piko.foreground,
             fontSize = (22 - block.level * 1.5f).sp,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(vertical = 4.dp),
@@ -132,15 +139,15 @@ fun MarkdownBlockView(block: MarkdownBlocks.Block) {
         is MarkdownBlocks.Block.Paragraph -> MarkdownText(block.text)
         is MarkdownBlocks.Block.Quote -> Row {
             androidx.compose.foundation.layout.Box(
-                Modifier.widthIn(min = 3.dp).background(PikoColors.Border)
+                Modifier.widthIn(min = 3.dp).background(Piko.border)
             )
-            MarkdownText(block.text, color = PikoColors.TextDim, modifier = Modifier.padding(start = 10.dp))
+            MarkdownText(block.text, color = Piko.textMuted, modifier = Modifier.padding(start = 10.dp))
         }
         is MarkdownBlocks.Block.Code -> CodeBlockView(block.language, block.code)
         is MarkdownBlocks.Block.Bullets -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             block.items.forEach { item ->
                 Row {
-                    Text("•", color = PikoColors.TextDim, modifier = Modifier.padding(end = 8.dp))
+                    Text("•", color = Piko.textMuted, modifier = Modifier.padding(end = 8.dp))
                     MarkdownText(item, modifier = Modifier.weight(1f))
                 }
             }
@@ -148,13 +155,13 @@ fun MarkdownBlockView(block: MarkdownBlocks.Block) {
         is MarkdownBlocks.Block.Numbered -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             block.items.forEachIndexed { idx, item ->
                 Row {
-                    Text("${idx + 1}.", color = PikoColors.TextDim, modifier = Modifier.padding(end = 8.dp))
+                    Text("${idx + 1}.", color = Piko.textMuted, modifier = Modifier.padding(end = 8.dp))
                     MarkdownText(item, modifier = Modifier.weight(1f))
                 }
             }
         }
         MarkdownBlocks.Block.Divider -> androidx.compose.foundation.layout.Box(
-            Modifier.fillMaxWidth().padding(vertical = 8.dp).height(1.dp).background(PikoColors.Border)
+            Modifier.fillMaxWidth().padding(vertical = 8.dp).height(1.dp).background(Piko.border)
         )
     }
 }
@@ -166,7 +173,7 @@ fun CodeBlockView(language: String, code: String) {
     Column(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .background(PikoColors.CodeBg),
+            .background(Piko.codeBg),
     ) {
         Row(
             Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 4.dp),
@@ -174,7 +181,7 @@ fun CodeBlockView(language: String, code: String) {
         ) {
             Text(
                 language.ifBlank { "code" },
-                color = PikoColors.TextFaint,
+                color = Piko.textMuted,
                 fontSize = 11.sp,
                 modifier = Modifier.weight(1f),
             )
@@ -182,14 +189,14 @@ fun CodeBlockView(language: String, code: String) {
                 Icon(
                     Icons.Outlined.ContentCopy,
                     contentDescription = "复制代码",
-                    tint = PikoColors.TextDim,
+                    tint = Piko.textMuted,
                     modifier = Modifier.widthIn(max = 16.dp),
                 )
             }
         }
         Text(
             code,
-            color = PikoColors.Text,
+            color = Piko.foreground,
             fontFamily = FontFamily.Monospace,
             fontSize = 12.5.sp,
             lineHeight = 18.sp,

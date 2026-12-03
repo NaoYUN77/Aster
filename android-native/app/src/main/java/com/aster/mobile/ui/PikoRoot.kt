@@ -1,18 +1,27 @@
 package com.aster.mobile.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.outlined.DataUsage
-import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
@@ -26,16 +35,24 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.aster.mobile.state.PikoViewModel
-import com.aster.mobile.ui.theme.PikoColors
+import com.aster.mobile.ui.theme.Piko
 
-private val tabs = listOf("对话", "连接", "用量", "设置")
-private val tabIcons = listOf(
-    Icons.Outlined.ChatBubbleOutline,
-    Icons.Outlined.Hub,
-    Icons.Outlined.DataUsage,
-    Icons.Outlined.Settings,
+private data class NavItem(val label: String, val icon: ImageVector)
+
+private val NAV_ITEMS = listOf(
+    NavItem("对话", Icons.Outlined.ChatBubbleOutline),
+    NavItem("连接", Icons.Outlined.Link),
+    NavItem("用量", Icons.Outlined.BarChart),
+    NavItem("设置", Icons.Outlined.Settings),
 )
 
 /**
@@ -61,7 +78,7 @@ internal fun shouldShowPairScreen(
 }
 
 @Composable
-fun PikoRoot(vm: PikoViewModel) {
+fun PikoRoot(vm: PikoViewModel, onRequestNotifications: () -> Unit = {}) {
     val ui by vm.ui.collectAsState()
     var tab by rememberSaveable { mutableStateOf(0) }
     val snackbar = remember { SnackbarHostState() }
@@ -85,42 +102,21 @@ fun PikoRoot(vm: PikoViewModel) {
         // Lifting the whole scaffold (content + bottom bar) above the IME keeps the
         // composer flush with the keyboard — no nav-bar-sized gap, no double padding.
         modifier = Modifier.imePadding(),
-        containerColor = PikoColors.Background,
+        containerColor = Piko.stage,
         snackbarHost = {
             SnackbarHost(snackbar) { data ->
                 Snackbar(
                     data,
-                    containerColor = PikoColors.Bubble,
-                    contentColor = PikoColors.Text,
+                    containerColor = Piko.card,
+                    contentColor = Piko.foreground,
                 )
             }
         },
-        bottomBar = {
-            NavigationBar(
-                containerColor = PikoColors.Card,
-                contentColor = PikoColors.Text,
-            ) {
-                tabs.forEachIndexed { i, label ->
-                    NavigationBarItem(
-                        selected = tab == i,
-                        onClick = { tab = i },
-                        icon = { Icon(tabIcons[i], contentDescription = label) },
-                        label = { Text(label) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = PikoColors.Online,
-                            selectedTextColor = PikoColors.Text,
-                            unselectedIconColor = PikoColors.TextFaint,
-                            unselectedTextColor = PikoColors.TextFaint,
-                            indicatorColor = PikoColors.Bubble,
-                        ),
-                    )
-                }
-            }
-        },
+        bottomBar = { RadicalCalmNavBar(tab, onSelect = { tab = it }) },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (tab) {
-                0 -> ChatScreen(vm, ui)
+                0 -> ChatScreen(vm, ui, onRequestNotifications)
                 1 -> LoopbackWebTab(
                     baseUrl = ui.baseUrl,
                     path = "/connectors",
@@ -132,6 +128,61 @@ fun PikoRoot(vm: PikoViewModel) {
                     title = "用量",
                 )
                 else -> SettingsScreen(vm, ui)
+            }
+        }
+    }
+}
+
+/**
+ * AppShell.tsx mobile nav port: flat shell bar + 1dp hairline on top, each active
+ * tab carries a 2dp centered white short bar above its icon — no M3 pill.
+ */
+@Composable
+private fun RadicalCalmNavBar(selected: Int, onSelect: (Int) -> Unit) {
+    Column(Modifier.fillMaxWidth().background(Piko.shell).navigationBarsPadding()) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Piko.hairline))
+        Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+            NAV_ITEMS.forEachIndexed { i, item ->
+                val active = selected == i
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { onSelect(i) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    // 2dp active short bar, centered above the icon.
+                    Box(
+                        Modifier
+                            .width(24.dp)
+                            .height(2.dp)
+                            .clip(
+                                androidx.compose.foundation.shape.RoundedCornerShape(
+                                    bottomStart = 2.dp,
+                                    bottomEnd = 2.dp,
+                                )
+                            )
+                            .background(if (active) Piko.primary else Color.Transparent),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Icon(
+                        item.icon,
+                        contentDescription = item.label,
+                        tint = if (active) Piko.foreground else Piko.textMuted,
+                        modifier = Modifier.size(19.dp),
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        item.label,
+                        color = if (active) Piko.foreground else Piko.textMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }

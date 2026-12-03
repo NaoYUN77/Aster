@@ -256,6 +256,12 @@ data class BrowserScreenshot(
 )
 
 @Serializable
+data class BrowserSessionOpResponse(
+    val ok: Boolean = false,
+    val status: BrowserStatusSnapshot = BrowserStatusSnapshot(),
+)
+
+@Serializable
 data class BrowserStreamFrame(
     val mimeType: String = "image/jpeg",
     val data: String = "",

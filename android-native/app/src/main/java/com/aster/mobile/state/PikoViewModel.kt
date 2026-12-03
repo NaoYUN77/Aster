@@ -70,6 +70,9 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         val sseState: PikoSseClient.State = PikoSseClient.State.IDLE,
         val keepAliveEnabled: Boolean = false,
         val notificationsGranted: Boolean = true,
+        val notifBannerDismissed: Boolean = false,
+        val themeMode: ThemeMode = ThemeMode.DARK,
+        val subagents: List<com.aster.mobile.net.SubagentSnapshot> = emptyList(),
         val toast: String? = null,
     )
 
@@ -96,6 +99,9 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
     private val keepAlivePrefs: SharedPreferences
         get() = app.getSharedPreferences("aster_keepalive", 0)
 
+    private val uiPrefs: SharedPreferences
+        get() = app.getSharedPreferences(ThemeMode.PREFS_NAME, 0)
+
     companion object {
         // Shared with AsterKeepAliveService (its PREFS_NAME/PREF_* are package-private Java).
         private const val KEY_BASE_URL = "baseUrl"
@@ -103,6 +109,12 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        update { s ->
+            s.copy(
+                themeMode = ThemeMode.fromStorage(uiPrefs.getString(ThemeMode.KEY_THEME_MODE, null)),
+                notifBannerDismissed = uiPrefs.getBoolean(ThemeMode.KEY_NOTIF_BANNER_DISMISSED, false),
+            )
+        }
         // SWR: paint the last snapshot immediately, before any network touches glass.
         // Corrupt SharedPreferences / payloads must never crash the launch.
         val cached = runCatching { cache.load() }.getOrDefault(emptyList())
@@ -278,6 +290,7 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
                         live = ev.live ?: s.live,
                         browser = ev.browser ?: s.browser,
                         pendingSecrets = ev.pendingSecretInjections ?: s.pendingSecrets,
+                        subagents = ev.activeSubagents ?: s.subagents,
                     )
                 }
                 ev.browser?.pendingHandoff?.let { h -> update { it.copy(handoff = h) } }
@@ -370,7 +383,17 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
             is ServerEvent.ConnectorChanged -> Unit
             is ServerEvent.McpChanged -> Unit
             is ServerEvent.ProvidersChanged -> refreshModels()
-            is ServerEvent.SubagentUpdated -> Unit
+            is ServerEvent.SubagentUpdated -> update { s ->
+                val finished = ev.subagent.status == "done" || ev.subagent.status == "failed" ||
+                    ev.subagent.finishedAt != null
+                s.copy(
+                    subagents = if (finished) {
+                        s.subagents.filterNot { it.id == ev.subagent.id }
+                    } else {
+                        s.subagents.filterNot { it.id == ev.subagent.id } + ev.subagent
+                    },
+                )
+            }
             is ServerEvent.Ignored -> Unit
         }
     }
@@ -628,6 +651,20 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         browserStream.stop()
     }
 
+    /** 清空 Cookie 与站点数据（任务运行中服务端会拒绝，由调用方禁用按钮）。 */
+    fun browserReset() = withApi { client ->
+        val status = client.browserReset()
+        update { it.copy(browser = status) }
+    }
+
+    /** Grab a fresh snapshot and paint it into the live stage. */
+    fun browserScreenshot() = withApi { client ->
+        val shot = client.browserScreenshot()
+        runCatching { android.util.Base64.decode(shot.data, android.util.Base64.DEFAULT) }
+            .getOrNull()
+            ?.let { browserStream.injectFrame(it) }
+    }
+
     fun browserClick(x: Int, y: Int) = withApi { it.browserInputClick(x, y) }
     fun browserWheel(x: Int, y: Int, dx: Int, dy: Int) = withApi { it.browserInputWheel(x, y, dx, dy) }
     fun browserMove(x: Int, y: Int) = withApi { it.browserInputMove(x, y) }
@@ -650,6 +687,56 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
     fun selectPrimaryModel() = withApi { client ->
         val resp = client.selectPrimaryModel()
         update { it.copy(models = resp.copy(scope = it.models?.scope)) }
+    }
+
+    /* ============================ theme & notifications ============================ */
+
+    fun setThemeMode(mode: ThemeMode) {
+        uiPrefs.edit().putString(ThemeMode.KEY_THEME_MODE, mode.storageKey).apply()
+        update { it.copy(themeMode = mode) }
+    }
+
+    /** Notification-permission banner "×" — never nags again once dismissed. */
+    fun dismissNotificationBanner() {
+        uiPrefs.edit().putBoolean(ThemeMode.KEY_NOTIF_BANNER_DISMISSED, true).apply()
+        update { it.copy(notifBannerDismissed = true) }
+    }
+
+    /* ============================ connectivity probe ============================ */
+
+    /** Result card for 设置 → 测试连接 (mirrors the web `ConnectionTestResult`). */
+    data class ConnTestResult(
+        val ok: Boolean,
+        val message: String,
+        val version: String = "",
+        val latencyMs: Long = 0,
+    )
+
+    /**
+     * One-shot health probe against `candidate` (or the live baseUrl when null).
+     * Never touches `api`/SSE — it only reports whether the address answers.
+     */
+    fun testConnection(candidate: String?, onDone: (ConnTestResult) -> Unit) {
+        val target = (candidate?.takeIf { it.isNotBlank() } ?: _ui.value.baseUrl).trimEnd('/')
+        if (target.isBlank()) {
+            onDone(ConnTestResult(false, "缺少服务器地址"))
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val started = System.currentTimeMillis()
+            val result = try {
+                val health = PikoApiClient(target).health()
+                ConnTestResult(
+                    ok = health.ok,
+                    message = if (health.ok) "" else "服务未就绪",
+                    version = health.version,
+                    latencyMs = System.currentTimeMillis() - started,
+                )
+            } catch (e: Exception) {
+                ConnTestResult(false, e.message ?: "连接失败")
+            }
+            withContext(Dispatchers.Main) { onDone(result) }
+        }
     }
 
     /* ============================ keep-alive ============================ */
@@ -693,6 +780,8 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
             UiState(
                 connection = ConnectionState.UNPAIRED,
                 notificationsGranted = it.notificationsGranted,
+                notifBannerDismissed = it.notifBannerDismissed,
+                themeMode = it.themeMode,
             )
         }
     }

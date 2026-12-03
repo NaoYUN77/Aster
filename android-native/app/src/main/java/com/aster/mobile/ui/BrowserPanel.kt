@@ -2,29 +2,43 @@ package com.aster.mobile.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.ArrowForward
+import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Mouse
 import androidx.compose.material.icons.outlined.OpenInFull
-import androidx.compose.material.icons.outlined.PanTool
-import androidx.compose.material.icons.outlined.UnfoldLess
+import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -42,91 +56,244 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aster.mobile.net.BrowserStatusSnapshot
 import com.aster.mobile.state.PikoViewModel
 import com.aster.mobile.ui.browser.ContainBox
-import com.aster.mobile.ui.theme.PikoColors
+import com.aster.mobile.ui.theme.Piko
+
+private fun hostOf(url: String): String = runCatching {
+    java.net.URI(url.ifBlank { "about:blank" }).host ?: url
+}.getOrDefault(url)
+
+private fun modeLabel(connected: Boolean, mode: String): String =
+    if (!connected) "启动中" else when (mode) {
+        "agent_running" -> "运行中"
+        "awaiting_human" -> "等待人工验证"
+        "human_takeover" -> "人工接管中"
+        else -> "待机中"
+    }
 
 /**
- * Compact inline browser strip pinned above the chat list: 16:9 live frame +
- * domain + 接管/收起/放大/关闭. Tapping 放大 opens the full-screen sheet.
+ * Docked live-browser strip pinned under the floating header, outside the scroll
+ * region — a 1:1 port of `BrowserDockedStrip.tsx` (PR #136): composer bg + 1dp
+ * border, row 1 = status, row 2 = 接管/收起/放大/关闭, expanded area = nav row +
+ * live frame. 放大 opens the full-screen sheet.
  */
 @Composable
-fun BrowserStrip(vm: PikoViewModel, status: BrowserStatusSnapshot, onExpand: () -> Unit) {
-    var collapsed by remember { mutableStateOf(false) }
-    val frame by vm.browserStream.frame.collectAsState()
-    val interactive = status.mode == "awaiting_human" || status.mode == "human_takeover"
-    val domain = runCatching { java.net.URI(status.url.ifBlank { "about:blank" }).host ?: status.url }
-        .getOrDefault(status.url)
+fun BrowserDockedStrip(vm: PikoViewModel, status: BrowserStatusSnapshot, onExpand: () -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val connected = status.connected
+    val mode = status.mode.ifBlank { "idle" }
+    val attention = mode == "awaiting_human"
+    val interactive = attention || mode == "human_takeover"
+    val domain = if (connected) hostOf(status.url).ifBlank { "about:blank" } else "正在启动…"
 
     Surface(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = PikoColors.Card,
-        tonalElevation = 2.dp,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = Piko.composer,
+        border = androidx.compose.foundation.BorderStroke(1.dp, Piko.border),
     ) {
         Column {
+            // Row 1: ● 实时浏览器 + domain pill + status.
             Row(
-                Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.size(7.dp).clip(CircleShape).background(PikoColors.Online))
-                Text(
-                    domain.ifBlank { "远程浏览器" },
-                    color = PikoColors.Text,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    modifier = Modifier.padding(start = 8.dp).weight(1f),
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(if (attention) Piko.attention else Piko.online),
                 )
-                IconButton(onClick = { vm.browserTakeover(!interactive) }) {
-                    Icon(
-                        Icons.Outlined.PanTool,
-                        contentDescription = "接管",
-                        tint = if (interactive) PikoColors.Amber else PikoColors.TextDim,
-                        modifier = Modifier.size(17.dp),
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "实时浏览器",
+                    color = Piko.foreground,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Piko.card,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Piko.border),
+                ) {
+                    Text(
+                        domain,
+                        color = Piko.textSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .widthIn(max = 140.dp)
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
                     )
                 }
-                IconButton(onClick = { collapsed = !collapsed }) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    modeLabel(connected, mode),
+                    color = if (attention) Piko.attention else Piko.textSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+
+            // Row 2: 接管控制 pill + 收起 + 放大 pill + ⏻ 关闭.
+            Row(
+                Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (connected) {
+                    val takeoverPrimary = mode == "human_takeover"
+                    Surface(
+                        onClick = { vm.browserTakeover(!interactive) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (takeoverPrimary) Piko.primary else Piko.card,
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            if (takeoverPrimary) Piko.primary else Piko.border,
+                        ),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                Icons.Outlined.Mouse,
+                                null,
+                                tint = if (takeoverPrimary) Piko.primaryForeground else Piko.foreground,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                if (takeoverPrimary) "退出接管" else "接管控制",
+                                color = if (takeoverPrimary) Piko.primaryForeground else Piko.foreground,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { expanded = !expanded }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        if (expanded) "收起" else "展开画面",
+                        color = Piko.textSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
                     Icon(
-                        Icons.Outlined.UnfoldLess,
-                        contentDescription = "收起",
-                        tint = PikoColors.TextDim,
-                        modifier = Modifier.size(17.dp),
+                        if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        null,
+                        tint = Piko.textSecondary,
+                        modifier = Modifier.size(14.dp),
                     )
                 }
-                IconButton(onClick = onExpand) {
-                    Icon(
-                        Icons.Outlined.OpenInFull,
-                        contentDescription = "放大",
-                        tint = PikoColors.TextDim,
-                        modifier = Modifier.size(17.dp),
-                    )
+                Surface(
+                    onClick = onExpand,
+                    shape = RoundedCornerShape(999.dp),
+                    color = Piko.card,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Piko.border),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Icon(Icons.Outlined.OpenInFull, null, tint = Piko.textSecondary, modifier = Modifier.size(12.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("放大", color = Piko.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    }
                 }
-                IconButton(onClick = { vm.browserClose() }) {
-                    Icon(
-                        Icons.Outlined.Close,
-                        contentDescription = "关闭",
-                        tint = PikoColors.TextDim,
-                        modifier = Modifier.size(17.dp),
-                    )
+                Spacer(Modifier.weight(1f))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { vm.browserClose() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Icon(Icons.Outlined.PowerSettingsNew, null, tint = Piko.textMuted, modifier = Modifier.size(12.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("关闭", color = Piko.textMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                 }
             }
-            if (!collapsed) {
-                LiveStage(
-                    vm = vm,
-                    interactive = interactive,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 10.dp, end = 10.dp, bottom = 10.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .aspectRatio(16f / 9f)
-                        .background(PikoColors.CodeBg),
-                )
+
+            if (expanded) {
+                Column(Modifier.border(1.dp, Piko.border).background(Piko.stage)) {
+                    // Row 3: ← → ↻ nav + 🔒 url pill.
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        NavButton(Icons.Outlined.ArrowBack, "后退") { vm.browserNavigate("back") }
+                        NavButton(Icons.Outlined.ArrowForward, "前进") { vm.browserNavigate("forward") }
+                        NavButton(Icons.Outlined.Refresh, "刷新") { vm.browserNavigate("reload") }
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Piko.card,
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Piko.border),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Icon(Icons.Outlined.Lock, null, tint = Piko.textMuted, modifier = Modifier.size(11.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    status.url.ifBlank { "about:blank" },
+                                    color = Piko.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    LiveStage(
+                        vm = vm,
+                        interactive = interactive,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 8.dp, end = 8.dp, bottom = 8.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(1.dp, Piko.border, RoundedCornerShape(8.dp))
+                            .aspectRatio(16f / 9f)
+                            .heightIn(max = 210.dp)
+                            .background(Piko.shell),
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun NavButton(icon: androidx.compose.ui.graphics.vector.ImageVector, desc: String, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(28.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, desc, tint = Piko.textSecondary, modifier = Modifier.size(15.dp))
     }
 }
 
@@ -193,7 +360,7 @@ fun LiveStage(vm: PikoViewModel, interactive: Boolean, modifier: Modifier = Modi
             Box(Modifier.fillMaxSize()) {
                 Text(
                     "等待画面…",
-                    color = PikoColors.TextFaint,
+                    color = Piko.textMuted,
                     fontSize = 12.sp,
                     modifier = Modifier.align(Alignment.Center),
                 )
@@ -216,73 +383,183 @@ fun LiveStage(vm: PikoViewModel, interactive: Boolean, modifier: Modifier = Modi
                         (box.top + c.y * box.height).toInt() - 5,
                     ) }
                     .clip(CircleShape)
-                    .background(if (c.clicking) PikoColors.Amber.copy(alpha = 0.5f) else PikoColors.Accent)
+                    .background(
+                        if (c.clicking) Piko.attention.copy(alpha = 0.5f) else Piko.foreground.copy(alpha = 0.8f)
+                    )
             )
         }
     }
 }
 
-/** Full-screen remote-browser sheet: live stage + nav/takeover/close controls. */
+/**
+ * `BrowserWindowModal` port — full-screen bottom sheet: drag cue, top control bar
+ * (title + status pill + actions + ×), full-width live viewport below.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun BrowserFullScreenSheet(vm: PikoViewModel, status: BrowserStatusSnapshot, onClose: () -> Unit) {
-    val interactive = status.mode == "awaiting_human" || status.mode == "human_takeover"
+fun BrowserWindowSheet(vm: PikoViewModel, status: BrowserStatusSnapshot, onClose: () -> Unit) {
+    val connected = status.connected
+    val mode = if (connected) status.mode.ifBlank { "idle" } else "starting"
+    val interactive = mode == "awaiting_human" || mode == "human_takeover"
+    val agentBusy = mode == "agent_running" || mode == "awaiting_human"
+
     ModalBottomSheet(
         onDismissRequest = onClose,
-        containerColor = PikoColors.Background,
+        containerColor = Piko.stage,
+        modifier = Modifier.heightIn(min = 400.dp),
     ) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(0.94f)) {
+            // Minimalist top control bar.
             Row(
-                Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    status.url.ifBlank { "远程浏览器" },
-                    color = PikoColors.TextDim,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    modifier = Modifier.weight(1f),
+                    "实时浏览器",
+                    color = Piko.foreground,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
                 )
-                CapsuleButton(if (interactive) "结束接管" else "接管") {
-                    vm.browserTakeover(!interactive)
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Piko.card,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Piko.border),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
+                    ) {
+                        Box(
+                            Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (mode == "awaiting_human" || mode == "starting") Piko.attention else Piko.online),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            when (mode) {
+                                "agent_running" -> "Sub-Agent 运行中"
+                                "awaiting_human" -> "等待人工介入"
+                                "human_takeover" -> "人工接管中"
+                                "starting" -> "正在启动"
+                                else -> "待机中"
+                            },
+                            color = Piko.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
                 }
-                CapsuleButton("后退") { vm.browserNavigate("back") }
-                CapsuleButton("前进") { vm.browserNavigate("forward") }
-                CapsuleButton("刷新") { vm.browserNavigate("reload") }
-                CapsuleButton("关闭会话") { vm.browserClose(); onClose() }
+                Spacer(Modifier.weight(1f))
+                Box(
+                    Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .border(1.dp, Piko.border, CircleShape)
+                        .background(Piko.card)
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Outlined.Close, "收起窗口回到对话", tint = Piko.textSecondary, modifier = Modifier.size(16.dp))
+                }
             }
+
+            // Action row.
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val takeoverPrimary = mode == "human_takeover"
+                Surface(
+                    onClick = { if (connected) vm.browserTakeover(!interactive) },
+                    shape = RoundedCornerShape(999.dp),
+                    color = Piko.primary,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Piko.primary),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Outlined.Mouse, null, tint = Piko.primaryForeground, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            if (takeoverPrimary) "退出接管" else "接管控制",
+                            color = Piko.primaryForeground,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+                Surface(
+                    onClick = { if (connected) vm.browserScreenshot() },
+                    shape = RoundedCornerShape(999.dp),
+                    color = Piko.card,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Piko.border),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Outlined.CameraAlt, null, tint = Piko.foreground, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("截图", color = Piko.foreground, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(enabled = connected && !agentBusy) {
+                            vm.browserReset()
+                        }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        Icons.Outlined.DeleteOutline,
+                        null,
+                        tint = if (connected && !agentBusy) Piko.textMuted else Piko.textMuted.copy(alpha = 0.4f),
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "清空",
+                        color = if (connected && !agentBusy) Piko.textMuted else Piko.textMuted.copy(alpha = 0.4f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                Surface(
+                    onClick = { vm.browserClose(); onClose() },
+                    shape = RoundedCornerShape(999.dp),
+                    color = Piko.stage,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Piko.destructive.copy(alpha = 0.5f)),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Outlined.PowerSettingsNew, null, tint = Piko.destructive, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("关闭浏览器", color = Piko.destructive, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+
+            // Full-width live viewport.
             LiveStage(
                 vm = vm,
                 interactive = interactive,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
+                    .padding(12.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(PikoColors.CodeBg),
+                    .border(1.dp, Piko.border, RoundedCornerShape(10.dp))
+                    .background(Piko.shell),
             )
-            SpacerH(12)
+            Spacer(Modifier.height(12.dp))
         }
     }
-}
-
-@Composable
-fun CapsuleButton(label: String, amber: Boolean = false, onClick: () -> Unit) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(999.dp),
-        color = if (amber) PikoColors.Amber.copy(alpha = 0.18f) else PikoColors.Bubble,
-        modifier = Modifier.padding(start = 6.dp),
-    ) {
-        Text(
-            label,
-            color = if (amber) PikoColors.Amber else PikoColors.TextDim,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-        )
-    }
-}
-
-@Composable
-fun SpacerH(dp: Int) {
-    androidx.compose.foundation.layout.Spacer(Modifier.height(dp.dp))
 }
