@@ -172,9 +172,17 @@ const browserHandoffSchema = z.object({
   status: z.enum(["pending", "resolved", "aborted"]),
 });
 
+const browserTabSchema = z.object({
+  id: z.string(),
+  url: z.string(),
+  title: z.string(),
+  active: z.boolean(),
+});
+
 const browserStatusSchema = z.object({
   configured: z.boolean(),
   connected: z.boolean(),
+  running: z.boolean().optional(),
   mode: z.enum(["idle", "agent_running", "awaiting_human", "human_takeover"]),
   url: z.string(),
   title: z.string(),
@@ -182,6 +190,8 @@ const browserStatusSchema = z.object({
   activeSubagentId: z.string().nullable(),
   steps: z.array(browserStepSchema),
   pendingHandoff: browserHandoffSchema.nullable(),
+  tabs: z.array(browserTabSchema).optional(),
+  targetFps: z.number().optional(),
   updatedAt: z.number(),
 });
 

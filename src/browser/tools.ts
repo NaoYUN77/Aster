@@ -223,6 +223,7 @@ export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
     execute: async (args) => run("browser_navigate", `navigate ${args.url}`, async () => {
       const target = assertSafeBrowserUrl(args.url);
       await client.navigate(target.toString());
+      void deps.sessions.refreshFrame?.(0);
       return success({ url: client.currentUrl(), title: client.currentTitle() });
     }),
   });

@@ -62,6 +62,8 @@ export type BrowserCursorTelemetry = {
 export type BrowserStatusSnapshot = {
   readonly configured: boolean;
   readonly connected: boolean;
+  /** True when the on-demand browser has been started by the agent and should be shown to the user. */
+  readonly running?: boolean;
   readonly mode: BrowserControlMode;
   readonly url: string;
   readonly title: string;

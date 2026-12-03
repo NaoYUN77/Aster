@@ -40,8 +40,12 @@ function computeContainBox(stageW: number, stageH: number, frameW: number, frame
 }
 
 export type BrowserViewportProps = {
-  /** "workbench" renders full Chromium tab+address chrome; "embedded" renders bare live stage. */
-  variant?: "workbench" | "embedded";
+  /**
+   * "workbench": full Chromium tab+address bar (used in BrowserWindowModal);
+   * "compact": slim single-row navigation+address bar (used in inline chat mini-window);
+   * "embedded": bare live stage (used in BrowserHandoffCard).
+   */
+  variant?: "workbench" | "compact" | "embedded";
   /** Optional snapshot data URL shown immediately while live stream frames warm up. */
   fallbackImageUrl?: string | null;
   className?: string;
@@ -79,11 +83,22 @@ export function BrowserViewport({
   const [navBusy, setNavBusy] = useState(false);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const [canvasReady, setCanvasReady] = useState(false);
+  const [blobFallbackUrl, setBlobFallbackUrl] = useState<string | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
 
   const interactive =
     status !== null &&
     (status.mode === "human_takeover" || status.mode === "awaiting_human");
   interactiveRef.current = interactive;
+
+  useEffect(() => {
+    return () => {
+      if (blobUrlRef.current !== null) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+    };
+  }, []);
 
   // 跟踪画布容器尺寸以精确计算 object-contain 内部绘制区域（保证光标与点击 1:1 对齐）。
   useEffect(() => {
@@ -100,14 +115,37 @@ export function BrowserViewport({
     return () => ro.disconnect();
   }, []);
 
-  // WebSocket 二进制 JPEG Blob → createImageBitmap → <canvas> 零堆积 30fps 渲染管线。
+  // WebSocket 二进制 JPEG Blob → createImageBitmap → <canvas> 零堆积 30fps 渲染管线；
+  // 若旧版 WebView 不支持或解码失败，自动无缝回退到 Blob ObjectURL + <img> 层。
   useEffect(() => {
+    const revokeFallback = () => {
+      if (blobUrlRef.current !== null) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+      setBlobFallbackUrl(null);
+    };
+
     if (!frameBlob) {
       setCanvasReady(false);
+      revokeFallback();
       return;
     }
+
+    const useImgFallback = (blob: Blob) => {
+      setCanvasReady(false);
+      if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
+      const nextUrl = URL.createObjectURL(blob);
+      if (blobUrlRef.current !== null) URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = nextUrl;
+      setBlobFallbackUrl(nextUrl);
+    };
+
     const canvas = canvasRef.current;
-    if (!canvas || typeof createImageBitmap !== "function") return;
+    if (!canvas || typeof createImageBitmap !== "function") {
+      useImgFallback(frameBlob);
+      return;
+    }
 
     const renderBlob = async (blob: Blob) => {
       decodingRef.current = true;
@@ -122,12 +160,15 @@ export function BrowserViewport({
           if (ctx) {
             ctx.drawImage(bitmap, 0, 0);
             setCanvasReady(true);
+            if (blobUrlRef.current !== null) revokeFallback();
+          } else {
+            useImgFallback(blob);
           }
         } finally {
           bitmap.close?.();
         }
       } catch {
-        /* 损坏帧直接跳过等待下一帧 */
+        useImgFallback(blob);
       } finally {
         decodingRef.current = false;
         const queued = pendingBlobRef.current;
@@ -259,7 +300,7 @@ export function BrowserViewport({
   };
 
   const mode = status?.mode ?? "idle";
-  const displayImage = frameDataUrl ?? fallbackImageUrl;
+  const displayImage = frameDataUrl ?? blobFallbackUrl ?? fallbackImageUrl;
   const hasVisual = canvasReady || Boolean(displayImage);
   const frameW = frameMeta?.width ?? status?.viewport.width ?? 1280;
   const frameH = frameMeta?.height ?? status?.viewport.height ?? 800;
@@ -337,38 +378,49 @@ export function BrowserViewport({
         />
       ) : null}
 
-      {/* 无画面时的清晰空态 */}
+      {/* 无画面时的清晰中文加载态（绝不呈现死黑屏） */}
       {!hasVisual && (
-        <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+        <div
+          data-browser-loading-state="true"
+          className="flex h-full flex-col items-center justify-center gap-2.5 bg-card/70 px-6 text-center"
+        >
           {!statusLoaded ? (
             <>
-              <Loader2 className="size-6 animate-spin text-text-muted" aria-hidden />
-              <p className="text-sm text-text-secondary">正在获取浏览器状态…</p>
+              <Loader2 className="size-5 animate-spin text-text-muted" aria-hidden />
+              <p className="text-xs font-medium text-foreground">正在获取浏览器状态…</p>
             </>
           ) : status && !status.configured ? (
             <>
-              <MonitorOff className="size-8 text-text-muted" aria-hidden />
-              <p className="text-sm font-medium text-foreground">浏览器服务未配置</p>
-              <p className="max-w-sm text-xs leading-relaxed text-text-secondary">
-                请在服务端为浏览器子代理配置 CDP 地址（AGENT_BROWSER_CDP），随后回到此页重试。
+              <MonitorOff className="size-7 text-text-muted" aria-hidden />
+              <p className="text-xs font-medium text-foreground">浏览器服务未配置</p>
+              <p className="max-w-sm text-[11px] leading-relaxed text-text-secondary">
+                请在服务端配置 AGENT_BROWSER_CDP 后重试。
+              </p>
+            </>
+          ) : status && status.running && !status.connected ? (
+            <>
+              <Loader2 className="size-5 animate-spin text-foreground" aria-hidden />
+              <p className="text-xs font-medium text-foreground">正在启动浏览器…</p>
+              <p className="max-w-xs text-[11px] leading-relaxed text-text-secondary">
+                正在按需拉起独立 Chromium 实例并恢复历史登录态，画面很快出现。
               </p>
             </>
           ) : status && !status.connected ? (
             <>
-              <MonitorOff className="size-8 text-text-muted" aria-hidden />
-              <p className="text-sm font-medium text-foreground">浏览器未连接</p>
-              <p className="max-w-sm text-xs leading-relaxed text-text-secondary">
-                无法连上远端浏览器会话，请确认浏览器 Sidecar 已启动后重试。
+              <MonitorOff className="size-7 text-text-muted" aria-hidden />
+              <p className="text-xs font-medium text-foreground">浏览器当前已休眠</p>
+              <p className="max-w-xs text-[11px] leading-relaxed text-text-secondary">
+                当 Agent 需要操作网页时会自动按需启动并显示实时窗口。
               </p>
             </>
           ) : (
             <>
-              <Globe className="size-8 text-text-muted" aria-hidden />
-              <p className="text-sm font-medium text-foreground">
-                {streamState === "open" ? "等待第一帧画面…" : "正在建立实时画面通道…"}
+              <Loader2 className="size-5 animate-spin text-foreground" aria-hidden />
+              <p className="text-xs font-medium text-foreground">
+                {streamState === "open" ? "正在加载首帧画面…" : "正在连接浏览器实时画面…"}
               </p>
-              <p className="max-w-sm text-xs leading-relaxed text-text-secondary">
-                当浏览器子代理开始执行任务时，这里会实时显示远端页面。
+              <p className="max-w-xs text-[11px] leading-relaxed text-text-secondary">
+                已连上远端页面，正在同步当前视图。
               </p>
             </>
           )}
@@ -411,6 +463,80 @@ export function BrowserViewport({
 
   if (variant === "embedded") {
     return stageElement;
+  }
+
+  const addressBar = (
+    <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-border bg-card px-2 sm:gap-2 sm:px-3">
+      <div className="flex shrink-0 items-center gap-0.5">
+        <button
+          type="button"
+          aria-label="后退"
+          disabled={!status?.connected || navBusy}
+          onClick={() => void handleNav("back")}
+          className="flex size-7 items-center justify-center rounded-full text-text-muted transition-colors hover:bg-chip hover:text-foreground disabled:opacity-40"
+        >
+          <ArrowLeft className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          aria-label="前进"
+          disabled={!status?.connected || navBusy}
+          onClick={() => void handleNav("forward")}
+          className="flex size-7 items-center justify-center rounded-full text-text-muted transition-colors hover:bg-chip hover:text-foreground disabled:opacity-40"
+        >
+          <ArrowRight className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          aria-label="刷新页面"
+          disabled={!status?.connected || navBusy}
+          onClick={() => void handleNav("reload")}
+          className="flex size-7 items-center justify-center rounded-full text-text-secondary transition-colors hover:bg-chip hover:text-foreground disabled:opacity-40"
+        >
+          <RotateCw className={cn("size-3.5", navBusy && "animate-spin")} />
+        </button>
+      </div>
+
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-full border border-border bg-stage px-2.5 py-1 sm:gap-2 sm:px-3">
+        <Lock
+          className={cn("size-3 shrink-0", isHttps ? "text-online" : "text-text-muted")}
+          aria-hidden
+        />
+        <span className="truncate font-mono text-[11px] text-foreground">
+          {status?.url || "about:blank"}
+        </span>
+      </div>
+
+      {variant === "compact" && (
+        <span
+          data-browser-telemetry="true"
+          className="hidden shrink-0 items-center gap-1 rounded-full border border-border bg-shell px-2 py-0.5 font-mono text-[10px] tabular-nums text-text-secondary sm:inline-flex"
+        >
+          <span
+            className={cn(
+              "size-1.5 rounded-full",
+              streamState === "open" ? "bg-online animate-pulse" : "bg-neutral-block",
+            )}
+            aria-hidden
+          />
+          <span>{displayedFps} fps</span>
+        </span>
+      )}
+    </div>
+  );
+
+  if (variant === "compact") {
+    return (
+      <div
+        className={cn(
+          "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-card",
+          className,
+        )}
+      >
+        {addressBar}
+        {stageElement}
+      </div>
+    );
   }
 
   return (
@@ -466,48 +592,8 @@ export function BrowserViewport({
         </span>
       </div>
 
-      {/* Chromium Row 2: Navigation Controls + Full-Width Address Bar (40px) */}
-      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border bg-card px-2 sm:px-3">
-        <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            aria-label="后退"
-            disabled={!status?.connected || navBusy}
-            onClick={() => void handleNav("back")}
-            className="flex size-7 items-center justify-center rounded-full text-text-muted transition-colors hover:bg-chip hover:text-foreground disabled:opacity-40"
-          >
-            <ArrowLeft className="size-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="前进"
-            disabled={!status?.connected || navBusy}
-            onClick={() => void handleNav("forward")}
-            className="flex size-7 items-center justify-center rounded-full text-text-muted transition-colors hover:bg-chip hover:text-foreground disabled:opacity-40"
-          >
-            <ArrowRight className="size-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="刷新页面"
-            disabled={!status?.connected || navBusy}
-            onClick={() => void handleNav("reload")}
-            className="flex size-7 items-center justify-center rounded-full text-text-secondary transition-colors hover:bg-chip hover:text-foreground disabled:opacity-40"
-          >
-            <RotateCw className={cn("size-3.5", navBusy && "animate-spin")} />
-          </button>
-        </div>
-
-        <div className="flex min-w-0 flex-1 items-center gap-2 rounded-full border border-border bg-stage px-3 py-1">
-          <Lock
-            className={cn("size-3 shrink-0", isHttps ? "text-online" : "text-text-muted")}
-            aria-hidden
-          />
-          <span className="truncate font-mono text-[11px] text-foreground">
-            {status?.url || "about:blank"}
-          </span>
-        </div>
-      </div>
+      {/* Chromium Row 2: Navigation Controls + Full-Width Address Bar */}
+      {addressBar}
 
       {/* Embedded Live Stage */}
       {stageElement}

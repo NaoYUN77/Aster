@@ -70,6 +70,12 @@ export type BrowserSessionOptions = {
   readonly configured: boolean;
   /** Lazily builds the shared client; may return a not-yet-connected client. */
   readonly clientFactory?: () => Promise<CdpBrowserClient> | CdpBrowserClient;
+  /** Optional on-demand launcher control base URL (e.g. http://127.0.0.1:9223). */
+  readonly controlUrl?: string;
+  /** Auto-stop Chromium after idle with no handoff/takeover (default 180_000ms; 0 disables). */
+  readonly idleStopMs?: number;
+  /** Injectable fetch implementation for launcher control calls (tests). */
+  readonly controlFetch?: typeof fetch;
 };
 
 type LeaseWaiter = {
@@ -87,6 +93,10 @@ const WATCH_FPS = 15;
 const WATCH_QUALITY = 75;
 const INTERACTIVE_FPS = 30;
 const INTERACTIVE_QUALITY = 62;
+const DEFAULT_IDLE_STOP_MS = 180_000;
+const CONTROL_START_TIMEOUT_MS = 30_000;
+const CONTROL_STOP_TIMEOUT_MS = 12_000;
+const FRESH_FRAME_THRESHOLD_MS = 300;
 
 export type ViewerOptions = {
   /** Preferred maximum frame width in pixels (e.g. 800 for compact card, 1280 for full page). */
@@ -101,9 +111,17 @@ type ViewerEntry = {
 export class BrowserSessionManager {
   private readonly configured: boolean;
   private readonly clientFactory: (() => Promise<CdpBrowserClient> | CdpBrowserClient) | undefined;
+  private readonly controlUrl: string | undefined;
+  private readonly idleStopMs: number;
+  private readonly explicitIdleStop: boolean;
+  private readonly controlFetch: typeof fetch;
 
   private activeClient: CdpBrowserClient | null = null;
   private clientPromise: Promise<CdpBrowserClient | null> | null = null;
+  private browserRunning = false;
+  private startPromise: Promise<void> | null = null;
+  private stopPromise: Promise<void> | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly waiters: LeaseWaiter[] = [];
   private lease: BrowserLease | null = null;
@@ -120,6 +138,8 @@ export class BrowserSessionManager {
 
   private readonly viewers = new Map<(frame: ScreencastFrame) => void, ViewerEntry>();
   private screencastClient: CdpBrowserClient | null = null;
+  private lastFrame: ScreencastFrame | null = null;
+  private lastFrameAt = 0;
   private readonly listeners = new Set<(snapshot: BrowserStatusSnapshot) => void>();
   private readonly cursorListeners = new Set<(cursor: BrowserCursorTelemetry) => void>();
   private lastCursor: BrowserCursorTelemetry | null = null;
@@ -127,6 +147,11 @@ export class BrowserSessionManager {
   constructor(opts: BrowserSessionOptions) {
     this.configured = opts.configured;
     this.clientFactory = opts.clientFactory;
+    const trimmedControl = opts.controlUrl?.trim().replace(/\/+$/, "");
+    this.controlUrl = trimmedControl ? trimmedControl : undefined;
+    this.explicitIdleStop = opts.idleStopMs !== undefined;
+    this.idleStopMs = opts.idleStopMs ?? DEFAULT_IDLE_STOP_MS;
+    this.controlFetch = opts.controlFetch ?? fetch;
   }
 
   get mode(): BrowserControlMode {
@@ -186,6 +211,11 @@ export class BrowserSessionManager {
         timestamp: Date.now(),
       });
     }
+    if (mode === "idle") {
+      this.scheduleIdleStopIfEligible();
+    } else {
+      this.clearIdleTimer();
+    }
     this.notify();
     if (this.viewers.size > 0) {
       void this.reconfigureScreencast();
@@ -194,6 +224,11 @@ export class BrowserSessionManager {
 
   setPendingHandoff(view: BrowserHandoffView | null): void {
     this.pendingHandoffView = view;
+    if (view !== null) {
+      this.clearIdleTimer();
+    } else {
+      this.scheduleIdleStopIfEligible();
+    }
     this.notify();
   }
 
@@ -244,15 +279,168 @@ export class BrowserSessionManager {
    * Screencast ref-counting: the first viewer starts Page.startScreencast, the
    * last unsubscribe stops it. Adaptive fps (15 watch / 30 interactive) and
    * maxWidth dynamically track active viewers and control mode.
+   * Newly subscribed viewers immediately receive a fresh frame (<=300ms) or
+   * trigger a proactive Page.captureScreenshot so static pages never show black.
    */
   addViewer(onFrame: (frame: ScreencastFrame) => void, opts: ViewerOptions = {}): () => void {
     const maxWidth = clampViewerWidth(opts.maxWidth);
     this.viewers.set(onFrame, { onFrame, maxWidth });
+    if (this.lastFrame !== null && Date.now() - this.lastFrameAt <= FRESH_FRAME_THRESHOLD_MS) {
+      const cached = this.lastFrame;
+      queueMicrotask(() => {
+        if (this.viewers.has(onFrame)) {
+          try {
+            onFrame(cached);
+          } catch {
+            // Ignore viewer error on initial sync.
+          }
+        }
+      });
+    } else if (this.screencastClient !== null) {
+      void this.refreshFrame(FRESH_FRAME_THRESHOLD_MS);
+    }
     void this.syncScreencast();
     return () => {
       this.viewers.delete(onFrame);
       void this.syncScreencast();
     };
+  }
+
+  /**
+   * Ensures Chromium (via optional on-demand launcher) and the CDP client are up.
+   * Only called when an Agent/Sub-Agent runs browser_* tools or explicit lifecycle ops;
+   * passive viewer subscriptions never wake a dormant on-demand browser.
+   */
+  async ensureStarted(): Promise<void> {
+    this.clearIdleTimer();
+    if (this.stopPromise !== null) {
+      await this.stopPromise;
+    }
+    if (this.controlUrl !== undefined && !this.browserRunning) {
+      if (this.startPromise === null) {
+        this.startPromise = this.callLauncher("/start", CONTROL_START_TIMEOUT_MS)
+          .then(() => {
+            this.browserRunning = true;
+            this.notify();
+          })
+          .finally(() => {
+            this.startPromise = null;
+          });
+      }
+      await this.startPromise;
+    }
+    const client = await this.ensureClient();
+    if (client !== null) {
+      this.browserRunning = true;
+      this.notify();
+      if (this.viewers.size > 0) {
+        void this.syncScreencast();
+      }
+    }
+  }
+
+  /**
+   * Gracefully stops the browser process (preserving /browser-profile on disk),
+   * closes CDP, clears transient stream state, and broadcasts running=false.
+   */
+  async stop(): Promise<void> {
+    this.clearIdleTimer();
+    if (this.stopPromise !== null) {
+      return this.stopPromise;
+    }
+    this.stopPromise = (async () => {
+      const scClient = this.screencastClient;
+      this.screencastClient = null;
+      if (scClient !== null) {
+        await Promise.resolve(scClient.stopScreencast()).catch(() => {});
+      }
+      const client = this.activeClient;
+      this.activeClient = null;
+      this.clientPromise = null;
+      this.lastFrame = null;
+      this.lastFrameAt = 0;
+      if (client !== null) {
+        await Promise.resolve(client.close()).catch(() => {});
+      }
+      if (this.lastCursor?.visible) {
+        this.emitCursor({
+          ...this.lastCursor,
+          clicking: false,
+          visible: false,
+          timestamp: Date.now(),
+        });
+      }
+      this.controlMode = "idle";
+      this.activeSubagent = null;
+      this.pendingHandoffView = null;
+      const wasRunning = this.browserRunning;
+      this.browserRunning = false;
+      if (this.controlUrl !== undefined && wasRunning) {
+        await this.callLauncher("/stop", CONTROL_STOP_TIMEOUT_MS).catch(() => {});
+      }
+      this.notify();
+    })();
+    try {
+      await this.stopPromise;
+    } finally {
+      this.stopPromise = null;
+    }
+  }
+
+  /** Captures a fresh JPEG screenshot from the currently connected CDP client, if any. */
+  async captureScreenshot(opts?: { quality?: number }): Promise<{
+    readonly mimeType: string;
+    readonly data: string;
+    readonly url: string;
+    readonly title: string;
+    readonly width: number;
+    readonly height: number;
+  } | null> {
+    const client = this.activeClient;
+    if (client === null || !client.isConnected() || typeof client.screenshot !== "function") {
+      return null;
+    }
+    try {
+      const shot = await client.screenshot({ format: "jpeg", quality: opts?.quality ?? 70 });
+      if (typeof shot.data !== "string" || shot.data.length === 0) return null;
+      const now = Date.now();
+      this.lastFrame = {
+        mimeType: shot.mimeType,
+        data: shot.data,
+        width: shot.width,
+        height: shot.height,
+        timestamp: now,
+      };
+      this.lastFrameAt = now;
+      return {
+        mimeType: shot.mimeType,
+        data: shot.data,
+        url: client.currentUrl(),
+        title: client.currentTitle(),
+        width: shot.width,
+        height: shot.height,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Proactively captures and fans out a JPEG frame when no frame was produced within `staleMs`. */
+  async refreshFrame(staleMs = 0): Promise<void> {
+    if (this.viewers.size === 0) return;
+    if (staleMs > 0 && this.lastFrame !== null && Date.now() - this.lastFrameAt <= staleMs) {
+      return;
+    }
+    const shot = await this.captureScreenshot({ quality: this.screencastProfile().quality });
+    if (shot === null) return;
+    const frame: ScreencastFrame = {
+      mimeType: shot.mimeType,
+      data: shot.data,
+      width: shot.width,
+      height: shot.height,
+      timestamp: Date.now(),
+    };
+    this.deliverFrame(frame);
   }
 
   /** Updates a connected viewer's preferred frame width (e.g. card expand/collapse). */
@@ -320,12 +508,15 @@ export class BrowserSessionManager {
 
   /** Browser toolbar navigation helper (back / forward / reload). */
   async navigateAction(action: "back" | "forward" | "reload"): Promise<void> {
-    const client = this.activeClient ?? (await this.ensureClient());
+    this.clearIdleTimer();
+    const client = this.activeClient ?? (this.controlUrl === undefined ? await this.ensureClient() : null);
     if (client === null) throw new BrowserNotInteractiveError("The browser is not connected.");
     if (action === "back") await client.navigateBack?.();
     else if (action === "forward") await client.navigateForward?.();
     else await client.reload?.();
     this.notify();
+    void this.refreshFrame(0);
+    if (this.controlMode === "idle") this.scheduleIdleStopIfEligible();
   }
 
   /** Human input passthrough — gated on human_takeover / awaiting_human. */
@@ -333,7 +524,8 @@ export class BrowserSessionManager {
     if (this.controlMode !== "human_takeover" && this.controlMode !== "awaiting_human") {
       throw new BrowserNotInteractiveError();
     }
-    const client = this.activeClient ?? (await this.ensureClient());
+    this.clearIdleTimer();
+    const client = this.activeClient ?? (this.controlUrl === undefined ? await this.ensureClient() : null);
     if (client === null) throw new BrowserNotInteractiveError("The browser is not connected.");
     switch (event.type) {
       case "click":
@@ -368,17 +560,27 @@ export class BrowserSessionManager {
         "BROWSER_BUSY",
       );
     }
+    if (this.controlUrl !== undefined && !this.browserRunning) {
+      await this.ensureStarted();
+    }
     const client = await this.ensureClient();
     await client?.clearBrowserState();
     this.notify();
+    void this.refreshFrame(0);
+    if (this.controlMode === "idle") this.scheduleIdleStopIfEligible();
   }
 
   status(): BrowserStatusSnapshot {
     const client = this.activeClient;
+    const connected = client?.isConnected() ?? false;
     const interactive = this.controlMode === "human_takeover" || this.controlMode === "awaiting_human";
+    const running = this.controlUrl !== undefined
+      ? this.browserRunning
+      : (this.browserRunning || connected || this.controlMode !== "idle");
     return {
       configured: this.configured,
-      connected: client?.isConnected() ?? false,
+      connected,
+      running,
       mode: this.controlMode,
       url: client?.currentUrl() ?? "",
       title: client?.currentTitle() ?? "",
@@ -398,6 +600,7 @@ export class BrowserSessionManager {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    this.clearIdleTimer();
     for (const waiter of this.waiters.splice(0)) {
       waiter.settled = true;
       if (waiter.onAbort !== undefined) waiter.signal?.removeEventListener("abort", waiter.onAbort);
@@ -409,13 +612,20 @@ export class BrowserSessionManager {
     this.listeners.clear();
     this.cursorListeners.clear();
     this.lastCursor = null;
+    this.lastFrame = null;
+    this.lastFrameAt = 0;
     const client = this.activeClient;
     this.activeClient = null;
     this.clientPromise = null;
+    const wasRunning = this.browserRunning;
+    this.browserRunning = false;
     try {
       await client?.close();
     } catch {
       // Shutdown must not fail on a dying socket.
+    }
+    if (this.controlUrl !== undefined && wasRunning) {
+      await this.callLauncher("/stop", CONTROL_STOP_TIMEOUT_MS).catch(() => {});
     }
   }
 
@@ -426,7 +636,9 @@ export class BrowserSessionManager {
     const waiter = this.waiters[0];
     if (waiter === undefined) return;
     this.starting = true;
+    this.clearIdleTimer();
     try {
+      await this.ensureStarted();
       const client = await this.ensureClient();
       if (!this.waiters.includes(waiter)) return; // aborted while the client was being created
       this.waiters.shift();
@@ -463,7 +675,82 @@ export class BrowserSessionManager {
       this.controlMode = "idle";
     }
     this.notify();
-    void this.pump();
+    if (this.waiters.length > 0) {
+      void this.pump();
+    } else {
+      this.scheduleIdleStopIfEligible();
+    }
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private scheduleIdleStopIfEligible(): void {
+    this.clearIdleTimer();
+    if (this.shuttingDown) return;
+    if (this.idleStopMs <= 0) return;
+    if (this.controlUrl === undefined && !this.explicitIdleStop) return;
+    if (!this.browserRunning) return;
+    if (this.lease !== null || this.waiters.length > 0) return;
+    if (this.controlMode !== "idle") return;
+    if (this.pendingHandoffView !== null) return;
+
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (
+        this.shuttingDown ||
+        !this.browserRunning ||
+        this.lease !== null ||
+        this.waiters.length > 0 ||
+        this.controlMode !== "idle" ||
+        this.pendingHandoffView !== null
+      ) {
+        return;
+      }
+      void this.stop().catch(() => {});
+    }, this.idleStopMs);
+    this.idleTimer.unref?.();
+  }
+
+  private async callLauncher(path: "/start" | "/stop", timeoutMs: number): Promise<void> {
+    if (this.controlUrl === undefined) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      const response = await this.controlFetch(`${this.controlUrl}${path}`, {
+        method: "POST",
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try {
+          const body = (await response.json()) as { error?: unknown };
+          if (typeof body?.error === "string" && body.error) detail = body.error;
+        } catch {
+          // Ignore non-JSON error bodies.
+        }
+        throw new Error(`Browser launcher ${path} failed: ${detail}`);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private deliverFrame(frame: ScreencastFrame): void {
+    this.lastFrame = frame;
+    this.lastFrameAt = Date.now();
+    for (const entry of this.viewers.values()) {
+      try {
+        entry.onFrame(frame);
+      } catch {
+        // A throwing viewer never stops the screencast for the others.
+      }
+    }
   }
 
   private ensureClient(): Promise<CdpBrowserClient | null> {
@@ -478,6 +765,7 @@ export class BrowserSessionManager {
         const wasConnected = client.isConnected();
         if (!wasConnected) await client.connect();
         this.activeClient = client;
+        this.browserRunning = true;
         if (this.screencastClient !== null && (!wasConnected || this.screencastClient !== client)) {
           this.screencastClient = null;
           void this.syncScreencast();
@@ -498,25 +786,30 @@ export class BrowserSessionManager {
       if (client !== null) await Promise.resolve(client.stopScreencast()).catch(() => {});
       return;
     }
+    // When on-demand lifecycle control is active, passive viewers must NOT wake Chromium.
+    if (this.controlUrl !== undefined && !this.browserRunning) {
+      return;
+    }
     // The shared client is created lazily — viewers need no active lease.
     const client = this.activeClient ?? (await this.ensureClient());
     if (client === null) return;
     if (this.screencastClient === client) {
       await this.reconfigureScreencast();
+      if (this.lastFrame === null || Date.now() - this.lastFrameAt > FRESH_FRAME_THRESHOLD_MS) {
+        void this.refreshFrame(FRESH_FRAME_THRESHOLD_MS);
+      }
       return;
     }
     this.screencastClient = client;
     try {
       const profile = this.screencastProfile();
       await Promise.resolve(client.startScreencast((frame) => {
-        for (const entry of this.viewers.values()) {
-          try {
-            entry.onFrame(frame);
-          } catch {
-            // A throwing viewer never stops the screencast for the others.
-          }
-        }
+        this.deliverFrame(frame);
       }, profile));
+      // Guarantee an immediate first frame even if the CDP client stub did not push one on start.
+      if (this.lastFrame === null || Date.now() - this.lastFrameAt > FRESH_FRAME_THRESHOLD_MS) {
+        void this.refreshFrame(FRESH_FRAME_THRESHOLD_MS);
+      }
     } catch {
       if (this.screencastClient === client) this.screencastClient = null;
     }

@@ -71,6 +71,8 @@ export type BrowserCursorTelemetry = {
 export type BrowserStatusSnapshot = {
   readonly configured: boolean;
   readonly connected: boolean;
+  /** 按需启动状态：true 表示 Agent 已启动浏览器窗口需要展示，false 表示已休眠/关闭。 */
+  readonly running?: boolean;
   readonly mode: BrowserControlMode;
   readonly url: string;
   readonly title: string;
@@ -253,6 +255,13 @@ export function abortBrowserTask(): Promise<{ ok: true; status: BrowserStatusSna
   );
 }
 
+export function closeBrowserSession(): Promise<{ ok: true; status: BrowserStatusSnapshot }> {
+  return apiRequest<{ ok: true; status: BrowserStatusSnapshot }>(
+    "/api/v1/browser/close",
+    { method: "POST" },
+  );
+}
+
 /* ------------------------------------------------------------------ */
 /* /browser/stream SSE（fetch + ReadableStream，无游标、指数退避重连）     */
 /* ------------------------------------------------------------------ */
@@ -291,9 +300,12 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/** WebSocket 建连或首帧超时阈值（ms）：超时自动回退 SSE，避免 Capacitor 混合内容下长时间黑屏。 */
+const WS_FIRST_FRAME_TIMEOUT_MS = 3_000;
+
 /**
  * 尝试通过二进制 WebSocket 订阅实时推流（原始 JPEG Blob 帧 + JSON status/cursor）。
- * 返回 "fallback" 表示端点不支持 WS（如 MSW Mock 或旧反向代理），调用方应无缝回退到 SSE。
+ * 返回 "fallback" 表示端点不支持 WS、被混合内容拦截或 3 秒未收到首帧，调用方应无缝回退到 SSE。
  */
 function runWebSocketSession(options: BrowserStreamHandlers): Promise<"closed" | "reconnect" | "fallback"> {
   return new Promise((resolve) => {
@@ -303,13 +315,39 @@ function runWebSocketSession(options: BrowserStreamHandlers): Promise<"closed" |
     }
     let settled = false;
     let opened = false;
+    let receivedFrame = false;
+    let lastStatusConnected = true;
     let frameMeta = { width: 1280, height: 800 };
-    const ws = new WebSocket(browserWsUrl(options.baseUrl, options.maxWidth));
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(browserWsUrl(options.baseUrl, options.maxWidth));
+    } catch {
+      // Android Capacitor WebView (https://localhost → ws://127.0.0.1) 可能直接抛 SecurityError。
+      resolve("fallback");
+      return;
+    }
     ws.binaryType = "blob";
+
+    let firstFrameTimer: number | undefined;
+    const clearFirstFrameTimer = () => {
+      if (firstFrameTimer !== undefined) {
+        window.clearTimeout(firstFrameTimer);
+        firstFrameTimer = undefined;
+      }
+    };
+    const armFirstFrameTimer = () => {
+      clearFirstFrameTimer();
+      firstFrameTimer = window.setTimeout(() => {
+        if (!settled && !receivedFrame && (!opened || lastStatusConnected)) {
+          finish("fallback");
+        }
+      }, WS_FIRST_FRAME_TIMEOUT_MS);
+    };
 
     const finish = (outcome: "closed" | "reconnect" | "fallback") => {
       if (settled) return;
       settled = true;
+      clearFirstFrameTimer();
       options.signal.removeEventListener("abort", onAbort);
       try {
         if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
@@ -323,11 +361,13 @@ function runWebSocketSession(options: BrowserStreamHandlers): Promise<"closed" |
 
     const onAbort = () => finish("closed");
     options.signal.addEventListener("abort", onAbort, { once: true });
+    armFirstFrameTimer();
 
     ws.onopen = () => {
       opened = true;
       options.onTransport?.("ws");
       options.onState?.("open");
+      armFirstFrameTimer();
     };
 
     ws.onmessage = (event) => {
@@ -336,8 +376,12 @@ function runWebSocketSession(options: BrowserStreamHandlers): Promise<"closed" |
           const msg = JSON.parse(event.data) as { type?: string; data?: unknown };
           if (msg.type === "status" && msg.data) {
             const snap = msg.data as BrowserStatusSnapshot;
+            lastStatusConnected = snap.connected;
             if (snap.viewport.width > 0 && snap.viewport.height > 0) {
               frameMeta = { width: snap.viewport.width, height: snap.viewport.height };
+            }
+            if (snap.connected && !receivedFrame && firstFrameTimer === undefined) {
+              armFirstFrameTimer();
             }
             options.onStatus(snap);
           } else if (msg.type === "cursor" && msg.data) {
@@ -354,12 +398,16 @@ function runWebSocketSession(options: BrowserStreamHandlers): Promise<"closed" |
         return;
       }
       if (event.data instanceof Blob) {
+        receivedFrame = true;
+        clearFirstFrameTimer();
         options.onBinaryFrame?.(event.data, {
           width: frameMeta.width,
           height: frameMeta.height,
           timestamp: Date.now(),
         });
       } else if (event.data instanceof ArrayBuffer) {
+        receivedFrame = true;
+        clearFirstFrameTimer();
         options.onBinaryFrame?.(new Blob([event.data], { type: "image/jpeg" }), {
           width: frameMeta.width,
           height: frameMeta.height,
@@ -369,13 +417,13 @@ function runWebSocketSession(options: BrowserStreamHandlers): Promise<"closed" |
     };
 
     ws.onerror = () => {
-      if (!opened) finish("fallback");
+      if (!opened || !receivedFrame) finish("fallback");
     };
 
     ws.onclose = () => {
       if (options.signal.aborted) {
         finish("closed");
-      } else if (!opened) {
+      } else if (!opened || !receivedFrame) {
         finish("fallback");
       } else {
         finish("reconnect");

@@ -204,6 +204,7 @@ export class CdpBrowserClient {
   async navigate(url: string): Promise<{ url: string; title: string }> {
     await this.command("Page.navigate", { url });
     await this.refreshLocation();
+    if (this.frameCallback !== null) void this.pushSnapshotFrameIfStale(0);
     return { url: this.url, title: this.title };
   }
 
@@ -213,6 +214,7 @@ export class CdpBrowserClient {
     if (prev !== undefined) {
       await this.command("Page.navigateToHistoryEntry", { entryId: prev.id });
       await this.refreshLocation();
+      if (this.frameCallback !== null) void this.pushSnapshotFrameIfStale(0);
     }
     return { url: this.url, title: this.title };
   }
@@ -223,6 +225,7 @@ export class CdpBrowserClient {
     if (next !== undefined) {
       await this.command("Page.navigateToHistoryEntry", { entryId: next.id });
       await this.refreshLocation();
+      if (this.frameCallback !== null) void this.pushSnapshotFrameIfStale(0);
     }
     return { url: this.url, title: this.title };
   }
@@ -230,6 +233,7 @@ export class CdpBrowserClient {
   async reload(): Promise<{ url: string; title: string }> {
     await this.command("Page.reload", {});
     await this.refreshLocation();
+    if (this.frameCallback !== null) void this.pushSnapshotFrameIfStale(0);
     return { url: this.url, title: this.title };
   }
 
@@ -446,6 +450,44 @@ export class CdpBrowserClient {
       maxHeight: this.activeScreencastOpts.maxHeight,
       everyNthFrame: this.activeScreencastOpts.everyNthFrame,
     });
+    // Page.startScreencast only emits on compositor repaints — proactively capture
+    // an initial JPEG frame so static pages render immediately instead of staying black.
+    await this.pushSnapshotFrameIfStale(300);
+  }
+
+  /**
+   * Captures a single JPEG frame via Page.captureScreenshot and delivers it to the
+   * active screencast subscriber when no frame was produced within `minAgeMs`.
+   */
+  async pushSnapshotFrameIfStale(minAgeMs = 300): Promise<void> {
+    const callback = this.frameCallback;
+    if (callback === null || !this.isConnected()) return;
+    const now = Date.now();
+    if (minAgeMs > 0 && this.lastDeliveredFrameAt > 0 && now - this.lastDeliveredFrameAt <= minAgeMs) {
+      return;
+    }
+    try {
+      const shot = await this.screenshot({
+        format: SCREENCAST_FORMAT,
+        quality: this.activeScreencastOpts.quality,
+      });
+      if (typeof shot.data !== "string" || shot.data.length === 0) return;
+      const deliveredAt = Date.now();
+      if (minAgeMs > 0 && this.lastDeliveredFrameAt > 0 && deliveredAt - this.lastDeliveredFrameAt <= minAgeMs) {
+        return;
+      }
+      if (this.frameCallback !== callback) return;
+      this.lastDeliveredFrameAt = deliveredAt;
+      callback({
+        mimeType: shot.mimeType,
+        data: shot.data,
+        width: shot.width,
+        height: shot.height,
+        timestamp: deliveredAt,
+      });
+    } catch {
+      // Best-effort initial frame; live screencast events will still flow on repaint.
+    }
   }
 
   /** Reconfigures adaptive fps / quality / resolution while keeping the current subscriber. */

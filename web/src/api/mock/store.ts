@@ -773,7 +773,7 @@ function nextReply(text: string): { text: string; tool?: { name: string; status:
   if (command === "$demo browser") {
     mockTriggerBrowserDemo();
     return {
-      text: "已启动浏览器子任务演示：导航栏「浏览器」会出现绿点，聊天页右下角出现 PiP 小窗。点进 /browser 可看实时画面与步骤流。",
+      text: "已模拟 Agent 按需启动浏览器：对话顶部已展开紧凑实时窗口，可直接收起/放大/接管或关闭释放内存。",
     };
   }
   if (command === "$demo handoff") {
@@ -2277,6 +2277,7 @@ const MOCK_BROWSER_VIEWPORT = { width: 1280, height: 800 } as const;
 type MockBrowserRuntime = {
   configured: boolean;
   connected: boolean;
+  running: boolean;
   mode: BrowserStatusSnapshot["mode"];
   url: string;
   title: string;
@@ -2288,6 +2289,7 @@ function freshMockBrowser(): MockBrowserRuntime {
   return {
     configured: true,
     connected: false,
+    running: false,
     mode: "idle",
     url: "about:blank",
     title: "",
@@ -2313,6 +2315,7 @@ function browserSnapshot(): BrowserStatusSnapshot {
   return {
     configured: mockBrowser.configured,
     connected: mockBrowser.connected,
+    running: mockBrowser.running,
     mode: mockBrowser.mode,
     url: mockBrowser.url,
     title: mockBrowser.title,
@@ -2432,7 +2435,10 @@ export function mockBrowserCursor() {
 }
 
 export function mockBrowserNavigate(action: "back" | "forward" | "reload"): BrowserStatusSnapshot {
-  if (!mockBrowser.connected) mockBrowser.connected = true;
+  if (!mockBrowser.connected) {
+    mockBrowser.connected = true;
+    mockBrowser.running = true;
+  }
   if (action === "back") {
     mockBrowser.url = "https://portal.example.com/orders";
     mockBrowser.title = "采购平台 — 订单中心";
@@ -2445,7 +2451,10 @@ export function mockBrowserNavigate(action: "back" | "forward" | "reload"): Brow
 }
 
 export function mockBrowserTakeover(active: boolean): BrowserStatusSnapshot {
-  if (!mockBrowser.connected) mockBrowser.connected = true;
+  if (!mockBrowser.connected) {
+    mockBrowser.connected = true;
+    mockBrowser.running = true;
+  }
   mockBrowser.mode = active
     ? "human_takeover"
     : mockBrowser.pendingHandoff
@@ -2465,7 +2474,7 @@ export function mockBrowserInputOk(): { ok: true } | { ok: false; status: number
 }
 
 export function mockBrowserReset(): { ok: true; status: BrowserStatusSnapshot } {
-  mockBrowser = { ...freshMockBrowser(), connected: true };
+  mockBrowser = { ...freshMockBrowser(), connected: true, running: true };
   mockBrowserStepIndex = 0;
   emitBrowserStatus();
   return { ok: true, status: browserSnapshot() };
@@ -2478,6 +2487,23 @@ export function mockBrowserAbort(): { ok: true; status: BrowserStatusSnapshot } 
     emit("browser.handoff.resolved", { handoffId, action: "abort" });
   }
   settleRunningStep("failed");
+  mockBrowser.mode = "idle";
+  emitBrowserStatus();
+  return { ok: true, status: browserSnapshot() };
+}
+
+export function mockBrowserClose(): { ok: true; status: BrowserStatusSnapshot } {
+  const timerKey = "browser:demo";
+  timers.get(timerKey)?.forEach((timer) => window.clearTimeout(timer));
+  timers.delete(timerKey);
+  if (mockBrowser.pendingHandoff) {
+    const handoffId = mockBrowser.pendingHandoff.id;
+    mockBrowser.pendingHandoff = null;
+    emit("browser.handoff.resolved", { handoffId, action: "abort" });
+  }
+  settleRunningStep("done");
+  mockBrowser.running = false;
+  mockBrowser.connected = false;
   mockBrowser.mode = "idle";
   emitBrowserStatus();
   return { ok: true, status: browserSnapshot() };
@@ -2538,7 +2564,7 @@ export function mockTriggerBrowserDemo(): void {
   timers.get(timerKey)?.forEach((timer) => window.clearTimeout(timer));
 
   const now = Date.now();
-  mockBrowser = { ...freshMockBrowser(), connected: true, mode: "agent_running" };
+  mockBrowser = { ...freshMockBrowser(), connected: true, running: true, mode: "agent_running" };
   mockBrowser.url = "https://example.com";
   mockBrowser.title = "Example Domain";
   mockBrowserStepIndex = 0;
@@ -2594,7 +2620,7 @@ export function mockTriggerHandoffDemo(
   timers.get(timerKey)?.forEach((timer) => window.clearTimeout(timer));
 
   if (!mockBrowser.connected || mockBrowser.mode === "idle") {
-    mockBrowser = { ...freshMockBrowser(), connected: true };
+    mockBrowser = { ...freshMockBrowser(), connected: true, running: true };
     mockBrowser.url = "https://portal.example.com/login";
     mockBrowser.title = "Example Portal · 登录";
     mockBrowserStepIndex = 0;

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Navigate, Outlet, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { setUnauthorizedHandler } from "@/api/client";
-import { BrowserPage } from "@/features/browser/BrowserPage";
+import { BrowserWindowModal } from "@/features/browser/BrowserWindowModal";
 import { ChatPage } from "@/features/chat/ChatPage";
 import { useChatEvents } from "@/features/chat/use-chat-events";
 import { ConnectorsPage } from "@/features/connectors/ConnectorsPage";
@@ -16,11 +16,13 @@ import { startAndroidKeepAlive, stopAndroidKeepAlive } from "@/lib/android-keepa
 import { isCapacitor, platform } from "@/lib/platform";
 import { initAudioUnlock } from "@/lib/sound";
 import { useAuthStore } from "@/store/auth";
+import { isBrowserActive, useBrowserStore } from "@/store/browser";
 import { useChatStore } from "@/store/chat";
 import { useConnectionStore } from "@/store/connection";
 import { useNotificationStore } from "@/store/notifications";
 import { useSoundStore } from "@/store/sound";
 import { AppShell } from "./AppShell";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { Splash } from "./Splash";
 
 let lastUnauthorizedAt = 0;
@@ -90,7 +92,18 @@ function WorkspaceShell() {
   return <AuthenticatedShell />;
 }
 
-/** 常驻外壳：SSE 与安全注入弹窗在对话/连接器/用量/设置页之间保持。 */
+/** 访问旧路径 /browser 时重定向回对话页；若浏览器正活跃则顺手打开放大窗口。 */
+function LegacyBrowserRedirect() {
+  useEffect(() => {
+    const state = useBrowserStore.getState();
+    if (isBrowserActive(state.status) || state.pendingHandoff !== null) {
+      state.setWindowOpen(true);
+    }
+  }, []);
+  return <Navigate to="/" replace />;
+}
+
+/** 常驻外壳：SSE 与按需浏览器窗口 / 安全注入弹窗在对话/连接/用量/设置页之间保持。 */
 function AuthenticatedShell() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -138,7 +151,10 @@ function AuthenticatedShell() {
 
   return (
     <AppShell>
-      <Outlet />
+      <ErrorBoundary>
+        <Outlet />
+      </ErrorBoundary>
+      <BrowserWindowModal />
       <FloatingApprovalCapsule />
       <CredentialRequestDialog suppressInjection={location.pathname === "/"} />
     </AppShell>
@@ -162,19 +178,21 @@ export function App() {
   if (!ready) return <Splash />;
 
   return (
-    <Routes>
-      <Route element={<WorkspaceShell />}>
-        <Route path="/" element={<ChatPage />} />
-        <Route path="/browser" element={<BrowserPage />} />
-        <Route path="/connectors" element={<ConnectorsPage />} />
-        <Route path="/connectors/mcp" element={<ConnectorsPage />} />
-        <Route path="/usage" element={<UsagePage />} />
-        <Route path="/settings" element={<SettingsPage />} />
-        <Route path="/settings/models" element={<SettingsPage />} />
-      </Route>
-      <Route path="/setup" element={<Navigate to="/settings" replace />} />
-      <Route path="/login" element={<Navigate to="/" replace />} />
-      <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
+    <ErrorBoundary>
+      <Routes>
+        <Route element={<WorkspaceShell />}>
+          <Route path="/" element={<ChatPage />} />
+          <Route path="/browser" element={<LegacyBrowserRedirect />} />
+          <Route path="/connectors" element={<ConnectorsPage />} />
+          <Route path="/connectors/mcp" element={<ConnectorsPage />} />
+          <Route path="/usage" element={<UsagePage />} />
+          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/settings/models" element={<SettingsPage />} />
+        </Route>
+        <Route path="/setup" element={<Navigate to="/settings" replace />} />
+        <Route path="/login" element={<Navigate to="/" replace />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </ErrorBoundary>
   );
 }

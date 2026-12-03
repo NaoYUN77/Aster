@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { create } from "zustand";
 import {
+  getBrowserScreenshot,
   getBrowserStatus,
   subscribeBrowserStream,
   type BrowserCursorTelemetry,
@@ -12,13 +13,28 @@ import {
 import { useConnectionStore } from "@/store/connection";
 
 const STRIP_EXPANDED_KEY = "piko.browserStripExpanded";
+const SCREENSHOT_FALLBACK_INITIAL_MS = 1_500;
+const SCREENSHOT_FALLBACK_POLL_MS = 2_500;
 
 function readStripExpanded(): boolean {
   try {
-    return window.sessionStorage.getItem(STRIP_EXPANDED_KEY) === "1";
+    const raw = window.sessionStorage.getItem(STRIP_EXPANDED_KEY);
+    // 默认展开为对话内紧凑小窗；用户手动收起后在会话内记住收起偏好。
+    return raw === null ? true : raw === "1";
   } catch {
-    return false;
+    return true;
   }
+}
+
+/**
+ * 判断浏览器当前是否处于需要向用户展示窗口的活跃状态：
+ * - 后端显式下发 running=true（按需已启动）或 mode !== "idle"（运行/接管/等待人工）；
+ * - 平时 running=false && mode="idle" 时彻底隐藏，对话界面保持完全干净。
+ */
+export function isBrowserActive(status: BrowserStatusSnapshot | null): boolean {
+  if (!status) return false;
+  if (status.mode !== "idle") return true;
+  return status.running === true;
 }
 
 export type BrowserLiveState = {
@@ -30,7 +46,7 @@ export type BrowserLiveState = {
   pendingHandoff: BrowserHandoffView | null;
   /** 最新一帧二进制 JPEG Blob（WebSocket 30fps Canvas 路径）。 */
   frameBlob: Blob | null;
-  /** 最新一帧的 dataURL（SSE / Mock 回退路径）。 */
+  /** 最新一帧的 dataURL（SSE / 截图兜底 / Mock 回退路径）。 */
   frameDataUrl: string | null;
   frameVersion: number;
   frameMeta: Pick<BrowserStreamFrame, "width" | "height" | "timestamp"> | null;
@@ -38,12 +54,14 @@ export type BrowserLiveState = {
   cursor: BrowserCursorTelemetry | null;
   /** 实时测得帧率（每秒帧数）。 */
   fps: number;
-  transport: "ws" | "sse" | null;
+  transport: "ws" | "sse" | "screenshot" | null;
   streamState: BrowserStreamState;
-  /** 当前活跃观看者数（/browser 页 + 展开的吸附条 + 实时验证卡）。 */
+  /** 当前活跃观看者数（展开的紧凑小窗 + 放大窗口模态框 + 实时验证卡）。 */
   viewers: number;
-  /** 对话页顶部吸附式实时浏览器条是否展开（默认收起，遇验证卡自动收起）。 */
+  /** 对话页内联紧凑浏览器小窗是否展开（Agent 启动时默认展开，绝不自动弹全屏遮住对话）。 */
   stripExpanded: boolean;
+  /** 仅在用户主动点击「放大 / 详细」或「放大窗口接管」时打开的大窗 / 手机 Sheet。 */
+  windowOpen: boolean;
 
   setStatus: (status: BrowserStatusSnapshot) => void;
   refreshStatus: () => Promise<void>;
@@ -53,6 +71,7 @@ export type BrowserLiveState = {
   setBinaryFrame: (blob: Blob, meta: { width: number; height: number; timestamp: number }) => void;
   setCursor: (cursor: BrowserCursorTelemetry | null) => void;
   setStripExpanded: (expanded: boolean) => void;
+  setWindowOpen: (open: boolean) => void;
   acquireViewer: (baseUrl: string, maxWidth?: number) => void;
   releaseViewer: (baseUrl: string) => void;
   reset: () => void;
@@ -65,6 +84,8 @@ export type BrowserLiveState = {
 let streamAbort: AbortController | null = null;
 let streamBaseUrl: string | null = null;
 let streamMaxWidth = 1280;
+let lastLiveFrameAt = 0;
+let fallbackTimer: number | null = null;
 const frameTimestamps: number[] = [];
 
 function recordFrameFps(now: number): number {
@@ -76,10 +97,63 @@ function recordFrameFps(now: number): number {
   return frameTimestamps.length;
 }
 
+function clearScreenshotFallback(): void {
+  if (fallbackTimer !== null) {
+    window.clearTimeout(fallbackTimer);
+    fallbackTimer = null;
+  }
+}
+
+function scheduleScreenshotFallback(controller: AbortController, delayMs: number): void {
+  clearScreenshotFallback();
+  if (controller.signal.aborted || streamAbort !== controller) return;
+  fallbackTimer = window.setTimeout(() => {
+    fallbackTimer = null;
+    if (controller.signal.aborted || streamAbort !== controller) return;
+    const state = useBrowserStore.getState();
+    const now = Date.now();
+    // 若最近 2.5s 内已有实时 WS/SSE 帧流到达，则继续静默待命即可。
+    if (lastLiveFrameAt > 0 && now - lastLiveFrameAt < SCREENSHOT_FALLBACK_POLL_MS) {
+      scheduleScreenshotFallback(controller, SCREENSHOT_FALLBACK_POLL_MS);
+      return;
+    }
+    if (state.status && !state.status.connected && state.status.running === false) {
+      scheduleScreenshotFallback(controller, SCREENSHOT_FALLBACK_POLL_MS);
+      return;
+    }
+    void getBrowserScreenshot()
+      .then((shot) => {
+        if (controller.signal.aborted || streamAbort !== controller) return;
+        if (typeof shot.data === "string" && shot.data.length > 0) {
+          useBrowserStore.getState().setFrame({
+            mimeType: shot.mimeType,
+            data: shot.data,
+            width: shot.width,
+            height: shot.height,
+            timestamp: shot.capturedAt || Date.now(),
+          });
+          if (useBrowserStore.getState().transport === null) {
+            useBrowserStore.setState({ transport: "screenshot" });
+          }
+        }
+      })
+      .catch(() => {
+        /* 浏览器尚未就绪时静默重试 */
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && streamAbort === controller) {
+          scheduleScreenshotFallback(controller, SCREENSHOT_FALLBACK_POLL_MS);
+        }
+      });
+  }, delayMs);
+}
+
 function stopStream(): void {
+  clearScreenshotFallback();
   streamAbort?.abort();
   streamAbort = null;
   streamBaseUrl = null;
+  lastLiveFrameAt = 0;
   frameTimestamps.length = 0;
   useBrowserStore.setState({ streamState: "closed", transport: null, fps: 0 });
 }
@@ -90,14 +164,24 @@ function startStream(baseUrl: string, maxWidth: number): void {
   streamAbort = controller;
   streamBaseUrl = baseUrl;
   streamMaxWidth = maxWidth;
+  lastLiveFrameAt = 0;
+
+  // 若 WS/SSE 在 1.5s 内未推送首帧，自动走 /api/v1/browser/screenshot 定时兜底，绝不死黑屏。
+  scheduleScreenshotFallback(controller, SCREENSHOT_FALLBACK_INITIAL_MS);
 
   void subscribeBrowserStream({
     baseUrl,
     maxWidth,
     preferWebSocket: true,
     signal: controller.signal,
-    onFrame: (frame) => useBrowserStore.getState().setFrame(frame),
-    onBinaryFrame: (blob, meta) => useBrowserStore.getState().setBinaryFrame(blob, meta),
+    onFrame: (frame) => {
+      lastLiveFrameAt = Date.now();
+      useBrowserStore.getState().setFrame(frame);
+    },
+    onBinaryFrame: (blob, meta) => {
+      lastLiveFrameAt = Date.now();
+      useBrowserStore.getState().setBinaryFrame(blob, meta);
+    },
     onStatus: (status) => useBrowserStore.getState().setStatus(status),
     onCursor: (cursor) => useBrowserStore.getState().setCursor(cursor),
     onTransport: (transport) => {
@@ -129,17 +213,44 @@ export const useBrowserStore = create<BrowserLiveState>((set, get) => ({
   streamState: "closed",
   viewers: 0,
   stripExpanded: readStripExpanded(),
+  windowOpen: false,
 
   setStatus: (status) => {
     const hideCursor = status.mode === "human_takeover" || status.mode === "idle";
-    set((prev) => ({
-      status,
-      statusLoaded: true,
-      pendingHandoff: status.pendingHandoff,
-      ...(hideCursor && prev.cursor?.visible
-        ? { cursor: { ...prev.cursor, visible: false, clicking: false } }
-        : {}),
-    }));
+    set((prev) => {
+      const wasActive = isBrowserActive(prev.status);
+      const nextActive = isBrowserActive(status);
+      const hasHandoff = status.pendingHandoff !== null;
+
+      // 浏览器休眠/关闭：收起放大窗并清空旧画面，下次启动不闪旧帧。
+      if (!nextActive && !hasHandoff) {
+        return {
+          status,
+          statusLoaded: true,
+          pendingHandoff: null,
+          windowOpen: false,
+          frameBlob: null,
+          frameDataUrl: null,
+          frameMeta: null,
+          fps: 0,
+          ...(prev.cursor?.visible
+            ? { cursor: { ...prev.cursor, visible: false, clicking: false } }
+            : {}),
+        };
+      }
+
+      // Agent 刚启动新浏览器会话：桌面和手机默认在对话内展开紧凑小窗（绝不主动弹全屏模态框）。
+      const autoExpandInline = !wasActive && nextActive && !hasHandoff;
+      return {
+        status,
+        statusLoaded: true,
+        pendingHandoff: status.pendingHandoff,
+        ...(autoExpandInline ? { stripExpanded: true } : {}),
+        ...(hideCursor && prev.cursor?.visible
+          ? { cursor: { ...prev.cursor, visible: false, clicking: false } }
+          : {}),
+      };
+    });
   },
 
   refreshStatus: async () => {
@@ -216,6 +327,14 @@ export const useBrowserStore = create<BrowserLiveState>((set, get) => ({
     }
   },
 
+  setWindowOpen: (open) => {
+    set((prev) => ({
+      windowOpen: open,
+      // 打开放大窗口时收起对话内联小窗，避免双画布并发订阅。
+      ...(open && prev.stripExpanded ? { stripExpanded: false } : {}),
+    }));
+  },
+
   acquireViewer: (baseUrl, maxWidth = 1280) => {
     const { viewers } = get();
     set({ viewers: viewers + 1 });
@@ -232,6 +351,7 @@ export const useBrowserStore = create<BrowserLiveState>((set, get) => ({
   },
 
   reset: () => {
+    stopStream();
     set({
       status: null,
       statusLoaded: false,
@@ -242,12 +362,13 @@ export const useBrowserStore = create<BrowserLiveState>((set, get) => ({
       frameMeta: null,
       cursor: null,
       fps: 0,
+      windowOpen: false,
     });
   },
 }));
 
 /**
- * 挂载期间声明「我在看实时画面」：第一个观看者开启实时推流（WS 二进制优先 + SSE 回退），
+ * 挂载期间声明「我在看实时画面」：第一个观看者开启实时推流（WS 二进制优先 + SSE 回退 + 截图兜底），
  * 最后一个离开时中止（服务端同步停止 CDP Screencast 节能）。
  */
 export function useBrowserStreamViewer(maxWidth = 1280): void {

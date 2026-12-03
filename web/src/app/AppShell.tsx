@@ -7,7 +7,6 @@ import {
 import { useLocation, useNavigate } from "react-router-dom";
 import {
   BarChart3,
-  Globe,
   Link2,
   MessageCircle,
   Moon,
@@ -23,7 +22,6 @@ import { useMcpServers } from "@/features/connectors/use-mcp";
 import { USE_MOCK } from "@/lib/env";
 import { platformLabel } from "@/lib/platform";
 import { cn } from "@/lib/utils";
-import { useBrowserStore } from "@/store/browser";
 import { useChatStore } from "@/store/chat";
 import { useThemeStore } from "@/store/theme";
 
@@ -46,9 +44,8 @@ export function useMobileNav() {
   return useContext(MobileNavContext);
 }
 
-const NAV_ITEMS = [
+export const NAV_ITEMS = [
   { path: "/", label: "对话", shortLabel: "对话", icon: MessageCircle },
-  { path: "/browser", label: "浏览器", shortLabel: "浏览", icon: Globe },
   { path: "/connectors", label: "连接器", shortLabel: "连接", icon: Link2 },
   { path: "/usage", label: "用量", shortLabel: "用量", icon: BarChart3 },
   { path: "/settings", label: "设置", shortLabel: "设置", icon: Settings },
@@ -65,7 +62,6 @@ export function AppShell({ children }: { children: ReactNode }) {
   const toggleTheme = useThemeStore((state) => state.toggle);
   const connectorsQuery = useConnectors();
   const mcpQuery = useMcpServers();
-  const browserStatus = useBrowserStore((state) => state.status);
 
   const connectedCount =
     connectorsQuery.data?.connectors.filter((c) => c.status === "connected")
@@ -78,16 +74,6 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const conn = CONNECTION_META[sseState];
   const pulsing = sseState === "connecting" || sseState === "reconnecting";
-
-  // 浏览器导航点：awaiting_human → amber 脉冲；运行/接管 → emerald 活点。
-  const browserDot =
-    !browserStatus?.connected || browserStatus.mode === "idle"
-      ? null
-      : browserStatus.mode === "awaiting_human"
-        ? "bg-attention animate-pulse"
-        : browserStatus.mode === "agent_running"
-          ? "bg-online animate-pulse"
-          : "bg-online";
 
   const handleNav = (to: string) => {
     setMobileOpen(false);
@@ -143,19 +129,6 @@ export function AppShell({ children }: { children: ReactNode }) {
                     />
                   ) : item.path === "/connectors" && (connectedCount > 0 || mcpReadyCount > 0) ? (
                     <span className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-online" />
-                  ) : null}
-                  {item.path === "/browser" && browserDot ? (
-                    <span
-                      className={cn(
-                        "absolute right-1.5 top-1.5 size-1.5 rounded-full",
-                        browserDot,
-                      )}
-                      title={
-                        browserStatus?.mode === "awaiting_human"
-                          ? "浏览器等待人工介入"
-                          : "浏览器任务进行中"
-                      }
-                    />
                   ) : null}
                 </button>
               );
@@ -216,12 +189,6 @@ export function AppShell({ children }: { children: ReactNode }) {
                 )}
                 <Icon className="size-[19px]" />
                 <span className="truncate">{item.shortLabel}</span>
-                {item.path === "/browser" && browserDot ? (
-                  <span
-                    className={cn("absolute right-1 top-1 size-1.5 rounded-full", browserDot)}
-                    aria-hidden
-                  />
-                ) : null}
               </button>
             );
           })}
