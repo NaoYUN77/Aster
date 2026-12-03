@@ -127,15 +127,26 @@ function BrowserWindowModalContent({ onMinimize }: { onMinimize: () => void }) {
 
         {/* Minimalist Top Control Bar */}
         <header className="shrink-0 border-b border-border bg-stage">
-          <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-2.5 gap-y-2 px-3 py-2 sm:px-4">
-            <div className="flex min-w-0 items-center gap-2">
-              <h2 className="shrink-0 text-sm font-semibold tracking-tight sm:text-base">
-                实时浏览器
-              </h2>
-              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5">
-                <span className={cn("size-1.5 shrink-0 rounded-full", meta.dot)} aria-hidden />
-                <span className="text-[11px] font-medium text-text-secondary">{meta.label}</span>
-              </span>
+          <div className="flex min-h-12 flex-col gap-2 px-3 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-x-2.5 sm:px-4">
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <h2 className="shrink-0 text-sm font-semibold tracking-tight sm:text-base">
+                  实时浏览器
+                </h2>
+                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5">
+                  <span className={cn("size-1.5 shrink-0 rounded-full", meta.dot)} aria-hidden />
+                  <span className="text-[11px] font-medium text-text-secondary">{meta.label}</span>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={onMinimize}
+                aria-label="收起窗口回到对话"
+                title="收起窗口回到对话（保持浏览器运行）"
+                className="flex size-8 shrink-0 items-center justify-center rounded-full border border-border bg-card text-text-secondary transition-colors hover:bg-selected hover:text-foreground sm:hidden"
+              >
+                <X className="size-4" aria-hidden />
+              </button>
             </div>
 
             <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
@@ -183,7 +194,7 @@ function BrowserWindowModalContent({ onMinimize }: { onMinimize: () => void }) {
                 onClick={onMinimize}
                 aria-label="收起窗口回到对话"
                 title="收起窗口回到对话（保持浏览器运行）"
-                className="flex size-8 items-center justify-center rounded-full border border-border bg-card text-text-secondary transition-colors hover:bg-selected hover:text-foreground"
+                className="hidden size-8 items-center justify-center rounded-full border border-border bg-card text-text-secondary transition-colors hover:bg-selected hover:text-foreground sm:flex"
               >
                 <X className="size-4" aria-hidden />
               </button>

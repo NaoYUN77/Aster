@@ -42,7 +42,7 @@ function DockedLiveWindow() {
 
   return (
     <div className="border-t border-border bg-stage p-2">
-      <div className="aspect-video max-h-[380px] w-full overflow-hidden rounded-lg border border-border bg-shell">
+      <div className="aspect-video max-h-[210px] w-full overflow-hidden rounded-lg border border-border bg-shell sm:max-h-[320px]">
         <BrowserViewport variant="compact" className="h-full w-full" />
       </div>
     </div>
