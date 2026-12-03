@@ -40,6 +40,7 @@ type AgentRuntimeOptions = Pick<
   | "subagentProvidedTools"
   | "subagentRunProviders"
   | "usageLedger"
+  | "toolSpill"
 >;
 
 /**

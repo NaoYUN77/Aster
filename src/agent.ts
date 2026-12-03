@@ -50,7 +50,7 @@ import {
 } from "./providers.js";
 import { createReminderExtension, type ReminderStore } from "./reminders.js";
 import { NO_REPORT, type RoutineDelivery, type RoutineRunRequest } from "./routines/protocol.js";
-import { createToolRegistry, personalTools, type ToolAuthority } from "./tools.js";
+import { createToolRegistry, personalTools, type ToolAuthority, type ToolOutputSpill } from "./tools.js";
 import { bindDurableApprovals, createDurableApprovalGateExtension, type ApprovalService } from "./approvals/index.js";
 import type { EventHub, SseEventName } from "./http/events.js";
 import { attachLiveStreamBridge, type LiveStreamBridge } from "./http/live-stream.js";
@@ -208,6 +208,12 @@ export type OpenAgentOptions = {
   readonly subagentRunProviders?: readonly SubagentRunProvider[];
   /** Optional standalone durable token usage ledger (ADR-0007). */
   readonly usageLedger?: UsageLedger;
+  /**
+   * Oversized tool-output interceptor (v7): results above the threshold are persisted under the
+   * runtime artifact tree and the model receives a bounded preview plus the pointer. Absent
+   * leaves every result byte-identical to what the tool returned.
+   */
+  readonly toolSpill?: ToolOutputSpill;
   /**
    * The multi-vendor provider registry. When present it owns the model pool entirely: the agent
    * wraps it in a swappable facade and re-arms failover, selection and role resolution on every
@@ -508,6 +514,7 @@ export async function openAgent(
   const registry = createToolRegistry([codingTools, personalTools], {
     authority: options.toolAuthority,
     log: options.toolReviewLog,
+    ...(options.toolSpill === undefined ? {} : { spill: options.toolSpill }),
     ...(usageLedger === undefined ? {} : {
       onGeneration: (message, api) => {
         const u = message.usage;

@@ -31,6 +31,8 @@ export type SseEventName =
   | "browser.handoff.resolved"
   | "secret.injection.requested"
   | "secret.injection.resolved"
+  | "runtime.event"
+  | "runtime.approval"
   | "live.stream"
   | "heartbeat";
 

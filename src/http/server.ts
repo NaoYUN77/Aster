@@ -33,6 +33,20 @@ import type {
   ProviderTestInput,
   ProviderUpdateInput,
 } from "../model-config/types.js";
+import {
+  EVENT_KINDS,
+  RuntimeError,
+  type EventKind,
+  type JsonValue,
+  type RuntimeHost,
+} from "../runtime/index.js";
+import {
+  ArtifactError,
+  CheckpointError,
+  TriggerRuleError,
+  type CreateTriggerRuleInput,
+  type UpdateTriggerRuleInput,
+} from "../runtime/oneshot/index.js";
 
 import type { EventHub } from "./events.js";
 
@@ -121,6 +135,8 @@ export type WebServerOptions = {
   readonly browser?: BrowserServiceBundle | FlatBrowserRuntime;
   /** Blind secret injection vault; registered independently of the browser. */
   readonly secrets?: { readonly vault: SecretInjectionVault };
+  /** v7 durable runtime host; when absent every /api/v1/runtime/* route answers 503. */
+  readonly runtime?: RuntimeHost;
   readonly log?: (line: string) => void;
 };
 
@@ -186,6 +202,35 @@ function skillReply(error: unknown, reply: FastifyReply) {
     return reply.code(status).send(errorBody(error.code, error.message));
   }
   return reply.code(500).send(errorBody("SKILL_FAILED", "skill operation failed"));
+}
+
+/** Map every runtime failure class onto the API's error envelope; foreign errors stay opaque. */
+function runtimeReply(error: unknown, reply: FastifyReply) {
+  if (error instanceof ArtifactError) {
+    const status = error.code === "ARTIFACT_NOT_FOUND" ? 404
+      : error.code === "ARTIFACT_PATH_INVALID" ? 400
+      : error.code === "ARTIFACT_TOO_LARGE" ? 413 : 500;
+    return reply.code(status).send(errorBody(error.code, error.message));
+  }
+  if (error instanceof CheckpointError) {
+    const status = error.code === "CHECKPOINT_NOT_FOUND" ? 404
+      : error.code === "CHECKPOINT_CONSUMED" || error.code === "CHECKPOINT_EXISTS" ? 409
+      : error.code === "CHECKPOINT_PATH_INVALID" ? 400 : 500;
+    return reply.code(status).send(errorBody(error.code, error.message));
+  }
+  if (error instanceof TriggerRuleError) {
+    const status = error.code === "TRIGGER_RULE_NOT_FOUND" ? 404
+      : error.code === "TRIGGER_RULE_EXISTS" ? 409
+      : error.code === "TRIGGER_RULE_INVALID" ? 400 : 500;
+    return reply.code(status).send(errorBody(error.code, error.message));
+  }
+  if (error instanceof RuntimeError) {
+    const status = error.code.endsWith("_INPUT_INVALID") ? 400
+      : error.code.endsWith("_NOT_FOUND") || error.code === "LEASE_NOT_HELD" ? 404
+      : error.code.endsWith("_STATE_CONFLICT") || error.code === "FENCING_TOKEN_STALE" ? 409 : 500;
+    return reply.code(status).send(errorBody(error.code, error.message));
+  }
+  return reply.code(500).send(errorBody("RUNTIME_FAILED", "runtime operation failed"));
 }
 
 function isSafeRedirectUrl(raw: string): boolean {
@@ -1672,6 +1717,174 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
         }
       }
       throw error;
+    }
+  });
+
+  // --------------------------------------------------------------- v7 runtime
+  // The durable runtime surface: runs, artifacts, approvals, trigger rules and the event box.
+  // Reads are bounded slices and listings; mutations go through the host's own validation, so a
+  // malformed body surfaces as the store's typed error rather than a 500.
+  const runtime = options.runtime;
+  const runtimeUnavailable = (reply: FastifyReply) =>
+    reply.code(503).send(errorBody("RUNTIME_NOT_CONFIGURED", "v7 runtime is not enabled"));
+
+  app.get("/api/v1/runtime/overview", async (_request, reply) => {
+    if (runtime === undefined) return runtimeUnavailable(reply);
+    return runtime.overview();
+  });
+
+  app.get("/api/v1/runtime/runs", async (request, reply) => {
+    if (runtime === undefined) return runtimeUnavailable(reply);
+    const query = request.query as { limit?: unknown };
+    return { runs: runtime.listRuns(readLimit(query.limit) ?? 50) };
+  });
+
+  app.get("/api/v1/runtime/runs/:runId/artifacts/:name", async (request, reply) => {
+    if (runtime === undefined) return runtimeUnavailable(reply);
+    const params = request.params as { runId: string; name: string };
+    const query = request.query as { offsetLines?: unknown; maxLines?: unknown; maxChars?: unknown };
+    const numeric = (raw: unknown): number | undefined => {
+      if (typeof raw !== "string" || !/^\d+$/.test(raw)) return undefined;
+      const value = Number(raw);
+      return Number.isSafeInteger(value) ? value : undefined;
+    };
+    try {
+      return runtime.readArtifactSlice(params.runId, params.name, {
+        ...(numeric(query.offsetLines) === undefined ? {} : { offsetLines: numeric(query.offsetLines) }),
+        ...(numeric(query.maxLines) === undefined ? {} : { maxLines: numeric(query.maxLines) }),
+        ...(numeric(query.maxChars) === undefined ? {} : { maxChars: numeric(query.maxChars) }),
+      });
+    } catch (error) {
+      return runtimeReply(error, reply);
+    }
+  });
+
+  app.post("/api/v1/runtime/runs/:runId/cancel", async (request, reply) => {
+    if (runtime === undefined) return runtimeUnavailable(reply);
+    const params = request.params as { runId: string };
+    try {
+      return { envelope: await runtime.cancelRun(params.runId) };
+    } catch (error) {
+      return runtimeReply(error, reply);
+    }
+  });
+
+  app.post("/api/v1/runtime/approvals/:approvalId/resolve", async (request, reply) => {
+    if (runtime === undefined) return runtimeUnavailable(reply);
+    const params = request.params as { approvalId: string };
+    const body = request.body as { decision?: unknown } | undefined;
+    if (body?.decision !== "approve" && body?.decision !== "reject") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "decision must be approve or reject"));
+    }
+    try {
+      return await runtime.resolveApproval(
+        params.approvalId,
+        body.decision === "approve" ? "approved" : "denied",
+      );
+    } catch (error) {
+      return runtimeReply(error, reply);
+    }
+  });
+
+  app.get("/api/v1/runtime/triggers", async (_request, reply) => {
+    if (runtime === undefined) return runtimeUnavailable(reply);
+    return { rules: runtime.triggerRules.listRules() };
+  });
+
+  app.post("/api/v1/runtime/triggers", async (request, reply) => {
+    if (runtime === undefined) return runtimeUnavailable(reply);
+    const body = request.body as Partial<CreateTriggerRuleInput> | undefined;
+    if (body === null || typeof body !== "object"
+      || typeof body.name !== "string" || typeof body.eventKind !== "string"
+      || typeof body.objectiveTemplate !== "string") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "name, eventKind and objectiveTemplate are required strings"));
+    }
+    try {
+      return reply.code(201).send({ rule: runtime.createTriggerRule(body as CreateTriggerRuleInput) });
+    } catch (error) {
+      return runtimeReply(error, reply);
+    }
+  });
+
+  app.patch("/api/v1/runtime/triggers/:ruleId", async (request, reply) => {
+    if (runtime === undefined) return runtimeUnavailable(reply);
+    const params = request.params as { ruleId: string };
+    const body = request.body as UpdateTriggerRuleInput | undefined;
+    if (body === null || typeof body !== "object" || Array.isArray(body)) {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "a trigger-rule patch object is required"));
+    }
+    try {
+      return { rule: runtime.updateTriggerRule(params.ruleId, body) };
+    } catch (error) {
+      return runtimeReply(error, reply);
+    }
+  });
+
+  app.delete("/api/v1/runtime/triggers/:ruleId", async (request, reply) => {
+    if (runtime === undefined) return runtimeUnavailable(reply);
+    const params = request.params as { ruleId: string };
+    if (!runtime.deleteTriggerRule(params.ruleId)) {
+      return reply.code(404).send(errorBody("TRIGGER_RULE_NOT_FOUND", `trigger rule ${params.ruleId} does not exist`));
+    }
+    return { deleted: true };
+  });
+
+  app.post("/api/v1/runtime/triggers/:ruleId/run-now", async (request, reply) => {
+    if (runtime === undefined) return runtimeUnavailable(reply);
+    const params = request.params as { ruleId: string };
+    const query = request.query as { waitMs?: unknown };
+    const waitMs = typeof query.waitMs === "string" && /^\d+$/.test(query.waitMs)
+      ? Math.min(Number(query.waitMs), 120_000)
+      : 0;
+    try {
+      const { runId } = runtime.triggerRuleNow(params.ruleId);
+      if (waitMs <= 0) return { runId };
+      const waited = await runtime.waitRun(runId, waitMs);
+      if (waited === undefined) return { runId };
+      return waited.timedOut ? { runId, timedOut: true } : { runId, envelope: waited.envelope };
+    } catch (error) {
+      return runtimeReply(error, reply);
+    }
+  });
+
+  app.post("/api/v1/runtime/events", async (request, reply) => {
+    if (runtime === undefined) return runtimeUnavailable(reply);
+    const body = request.body as {
+      kind?: unknown; source?: unknown; dedupeKey?: unknown; payload?: unknown;
+      priority?: unknown; maxAttempts?: unknown; notBefore?: unknown;
+    } | undefined;
+    if (body === null || typeof body !== "object"
+      || typeof body.kind !== "string" || !(EVENT_KINDS as readonly string[]).includes(body.kind)
+      || typeof body.source !== "string" || body.source.trim() === "") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "kind (a known event kind) and source are required"));
+    }
+    const priority = Number.isInteger(body.priority) ? Number(body.priority) : undefined;
+    if (priority !== undefined && (priority < 0 || priority > 2)) {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "priority must be 0, 1 or 2"));
+    }
+    try {
+      return runtime.ingestEvent({
+        kind: body.kind as EventKind,
+        source: body.source,
+        ...(typeof body.dedupeKey === "string" && body.dedupeKey.trim() !== ""
+          ? { dedupeKey: body.dedupeKey } : {}),
+        ...(body.payload === undefined ? {} : { payload: body.payload as JsonValue }),
+        ...(priority === undefined ? {} : { priority: priority as 0 | 1 | 2 }),
+        ...(Number.isInteger(body.maxAttempts) ? { maxAttempts: Number(body.maxAttempts) } : {}),
+        ...(typeof body.notBefore === "number" ? { notBefore: body.notBefore } : {}),
+      });
+    } catch (error) {
+      return runtimeReply(error, reply);
+    }
+  });
+
+  app.post("/api/v1/runtime/events/:eventId/requeue", async (request, reply) => {
+    if (runtime === undefined) return runtimeUnavailable(reply);
+    const params = request.params as { eventId: string };
+    try {
+      return { event: runtime.requeueDeadLetter(params.eventId) };
+    } catch (error) {
+      return runtimeReply(error, reply);
     }
   });
 
