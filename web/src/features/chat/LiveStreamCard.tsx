@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, ChevronDown, Loader2 } from "lucide-react";
+import { Check, ChevronDown, Loader2, Wrench } from "lucide-react";
 import type { LiveStreamSnapshot, LiveStreamToolSlot } from "@/api/events";
 import { cn } from "@/lib/utils";
 import { Markdown } from "./Markdown";
@@ -34,33 +34,136 @@ function LiveToolPill({ slot }: { slot: LiveStreamToolSlot }) {
             : "运行中";
 
   return (
-    <span
+    <div
       className={cn(
-        "inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors",
+        "flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition-colors",
         isSleeping
           ? "border-attention-border bg-attention-bg text-attention"
           : isDone
-            ? "border-hairline bg-card/60 text-text-muted"
-            : "border-border bg-card text-foreground",
+            ? "border-hairline/80 bg-stage/70 text-text-muted"
+            : "border-border bg-stage text-foreground",
       )}
       title={`${slot.name} · ${statusLabel}`}
     >
-      {isDone ? (
-        <Check className="size-3 shrink-0 text-text-secondary" aria-hidden />
-      ) : (
-        <span
+      <span className="flex min-w-0 items-center gap-1.5">
+        {isDone ? (
+          <Check className="size-3 shrink-0 text-text-secondary" aria-hidden />
+        ) : (
+          <span
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              isSleeping ? "bg-attention animate-pulse" : "bg-foreground/80 animate-pulse",
+            )}
+            aria-hidden
+          />
+        )}
+        <span className="truncate font-mono text-[11px]">{slot.name}</span>
+      </span>
+      <span className={cn("shrink-0 text-[10.5px]", isSleeping ? "text-attention" : "text-text-muted")}>
+        {statusLabel}
+      </span>
+    </div>
+  );
+}
+
+/** 实时流式阶段的工具调用单胶囊（默认折叠，点击展开逐条查看）。 */
+export function LiveToolGroupCapsule({
+  tools,
+  defaultExpanded = false,
+}: {
+  tools: LiveStreamToolSlot[];
+  defaultExpanded?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+
+  if (tools.length === 0) return null;
+
+  const hasSleeping = tools.some((t) => t.status === "sleeping");
+  const doneCount = tools.filter((t) => t.status === "done").length;
+  const allDone = doneCount === tools.length;
+  const activeSlot =
+    tools.find((t) => t.status === "sleeping") ??
+    tools.find((t) => t.status === "running") ??
+    tools.find((t) => t.status !== "done") ??
+    tools[tools.length - 1]!;
+  const single = tools.length === 1 ? tools[0]! : null;
+
+  const titleLabel = single
+    ? single.name
+    : allDone
+      ? `已调用 ${tools.length} 个工具`
+      : `调用工具 · ${tools.length} 项`;
+  const statusLabel = hasSleeping
+    ? "待审批"
+    : allDone
+      ? single
+        ? "完成"
+        : "全部完成"
+      : single
+        ? activeSlot.status === "waiting"
+          ? "等待中"
+          : activeSlot.status === "pending"
+            ? "排队中"
+            : "运行中"
+        : `已完成 ${doneCount}/${tools.length}`;
+
+  return (
+    <div
+      data-live-tool-capsule="true"
+      data-tool-count={tools.length}
+      className={cn("min-w-0", expanded ? "w-full" : "w-fit max-w-full")}
+    >
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((prev) => !prev)}
+        className={cn(
+          "inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
+          hasSleeping
+            ? "border-attention-border bg-attention-bg text-attention"
+            : allDone
+              ? "border-border bg-card/80 text-text-secondary hover:bg-selected hover:text-foreground"
+              : "border-border bg-card text-foreground hover:bg-selected",
+        )}
+      >
+        {allDone ? (
+          <Wrench className="size-3 shrink-0 text-text-muted" aria-hidden />
+        ) : (
+          <span
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              hasSleeping ? "bg-attention animate-pulse" : "bg-foreground/80 animate-pulse",
+            )}
+            aria-hidden
+          />
+        )}
+        <span className={cn("truncate", single && "max-w-[14rem] font-mono")}>
+          {titleLabel}
+        </span>
+        <span className="text-border">·</span>
+        <span className={cn("shrink-0", hasSleeping ? "text-attention" : "text-text-muted")}>
+          {statusLabel}
+        </span>
+        <ChevronDown
           className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            isSleeping ? "bg-attention animate-pulse" : "bg-foreground/80 animate-pulse",
+            "size-3 shrink-0 text-text-muted transition-transform duration-150",
+            expanded && "rotate-180",
           )}
           aria-hidden
         />
+      </button>
+
+      {expanded && (
+        <div
+          data-live-tool-list="true"
+          className="mt-1.5 space-y-1.5 rounded-xl border border-border bg-card/85 p-2"
+        >
+          {tools.map((slot) => (
+            <LiveToolPill key={slot.callId} slot={slot} />
+          ))}
+        </div>
       )}
-      <span className="max-w-[14rem] truncate font-mono text-[11px]">{slot.name}</span>
-      <span className={cn("shrink-0 text-[10.5px]", isSleeping ? "text-attention" : "text-text-muted")}>
-        · {statusLabel}
-      </span>
-    </span>
+    </div>
   );
 }
 
@@ -192,8 +295,8 @@ export function LiveStreamCard({
         )}
       </div>
 
-      {/* 回复下方：模型元信息 + 实时工具槽位胶囊 */}
-      <div className="mt-1.5 flex flex-wrap items-center gap-2 px-1 text-[11px] text-text-muted">
+      {/* 回复下方：模型元信息 + 单个可展开实时工具调用胶囊 */}
+      <div className="mt-1.5 flex flex-col items-start gap-1.5 px-1 text-[11px] text-text-muted">
         <div className="flex flex-wrap items-center gap-1.5 py-0.5">
           {modelLabel && (
             <span className="max-w-[16rem] truncate font-mono" title={modelLabel}>
@@ -204,13 +307,7 @@ export function LiveStreamCard({
           <span className="font-mono">{statusLabel}</span>
         </div>
 
-        {live.tools.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {live.tools.map((slot) => (
-              <LiveToolPill key={slot.callId} slot={slot} />
-            ))}
-          </div>
-        )}
+        {live.tools.length > 0 && <LiveToolGroupCapsule tools={live.tools} />}
       </div>
     </div>
   );

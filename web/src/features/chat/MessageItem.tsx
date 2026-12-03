@@ -7,7 +7,7 @@ import { cn } from "@/lib/utils";
 import { formatTime } from "@/lib/time";
 import { DegradedNotice } from "@/features/models/DegradedNotice";
 import { Markdown } from "./Markdown";
-import { ToolRow } from "./ToolRow";
+import { ToolCallGroupCapsule, type ToolCallEntry } from "./ToolRow";
 import type { DisplayMessage } from "./use-display-messages";
 
 function ErrorLine({
@@ -34,26 +34,27 @@ function ErrorLine({
   );
 }
 
-function renderToolItem(toolMessage: DisplayMessage, inline = false) {
-  if (!toolMessage.tool) return null;
-  const tool = toolMessage.tool as {
-    name: string;
-    status: "done" | "failed";
-    args?: unknown;
-    input?: unknown;
-    result?: unknown;
-    output?: unknown;
-  };
-  return (
-    <ToolRow
-      key={toolMessage.id}
-      name={tool.name}
-      status={tool.status}
-      args={tool.args ?? tool.input}
-      result={tool.result ?? tool.output}
-      inline={inline}
-    />
-  );
+function toToolCallEntries(messages: DisplayMessage[]): ToolCallEntry[] {
+  const entries: ToolCallEntry[] = [];
+  for (const toolMessage of messages) {
+    if (!toolMessage.tool) continue;
+    const tool = toolMessage.tool as {
+      name: string;
+      status: "done" | "failed";
+      args?: unknown;
+      input?: unknown;
+      result?: unknown;
+      output?: unknown;
+    };
+    entries.push({
+      id: toolMessage.id,
+      name: tool.name,
+      status: tool.status,
+      args: tool.args ?? tool.input,
+      result: tool.result ?? tool.output,
+    });
+  }
+  return entries;
 }
 
 export function MessageItem({
@@ -63,12 +64,14 @@ export function MessageItem({
 }: {
   message: DisplayMessage;
   onRetry: (message: DisplayMessage) => void;
-  /** 归属本轮回复的工具调用记录，统一展示在回复卡片下方。 */
+  /** 归属本轮回复的工具调用记录，统一收起为单个可展开胶囊展示在回复卡片下方。 */
   trailingTools?: DisplayMessage[];
 }) {
-  // 独立的工具消息（例如工具已返回但尚无紧随的文本回复时）仍直接渲染 ToolRow。
+  // 独立的工具消息组（例如工具已返回但尚无紧随的文本回复时）也收起为单个可展开胶囊。
   if (message.tool) {
-    return renderToolItem(message, false);
+    const standaloneGroup =
+      trailingTools && trailingTools.length > 0 ? trailingTools : [message];
+    return <ToolCallGroupCapsule tools={toToolCallEntries(standaloneGroup)} />;
   }
 
   if (message.role === "system") {
@@ -173,8 +176,8 @@ export function MessageItem({
         )}
       </div>
 
-      {/* 回复底部元信息 + 工具调用胶囊（统一置于回复下方） */}
-      <div className="mt-1.5 flex flex-wrap items-start gap-2 px-1 text-[11px] text-text-muted">
+      {/* 回复底部元信息 + 单个可展开工具调用胶囊（统一置于回复下方） */}
+      <div className="mt-1.5 flex flex-col items-start gap-1.5 px-1 text-[11px] text-text-muted">
         <div className="flex flex-wrap items-center gap-1.5 py-0.5">
           {showAutoBadge && <Badge variant="auto">自动降级</Badge>}
           {modelLabel && (
@@ -190,9 +193,7 @@ export function MessageItem({
         </div>
 
         {tools.length > 0 && (
-          <div className="flex flex-wrap items-start gap-1.5">
-            {tools.map((toolMessage) => renderToolItem(toolMessage, true))}
-          </div>
+          <ToolCallGroupCapsule tools={toToolCallEntries(tools)} />
         )}
       </div>
     </div>
