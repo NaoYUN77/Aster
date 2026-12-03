@@ -43,7 +43,7 @@ import kotlin.coroutines.resume
  * to `GET /api/v1/browser/screenshot` polling.
  */
 class BrowserStreamClient(
-    private val api: PikoApiClient,
+    private val apiProvider: () -> PikoApiClient?,
     private val scope: CoroutineScope,
 ) {
 
@@ -88,9 +88,19 @@ class BrowserStreamClient(
         _transport.value = null
     }
 
+    /** Current API client, or null while unpaired / CONNECTING — never throws. */
+    private fun currentApi(): PikoApiClient? = runCatching { apiProvider() }.getOrNull()
+
     private suspend fun run() {
         while (scope.isActive && job?.isActive == true) {
-            val outcome = runWsSession()
+            val api = currentApi()
+            if (api == null) {
+                // Not paired yet (CONNECTING) or torn down — idle-poll until the
+                // ViewModel supplies a client or stop() cancels the job.
+                delay(1_000)
+                continue
+            }
+            val outcome = runWsSession(api)
             when (outcome) {
                 WsOutcome.CLOSED -> return
                 WsOutcome.RECONNECT -> { delay(1_000); continue }
@@ -99,8 +109,13 @@ class BrowserStreamClient(
         }
         // SSE frame stream fallback (base64 JSON `frame` events).
         while (scope.isActive && job?.isActive == true) {
+            val api = currentApi()
+            if (api == null) {
+                delay(1_000)
+                continue
+            }
             try {
-                runSseSession()
+                runSseSession(api)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -113,7 +128,7 @@ class BrowserStreamClient(
 
     private enum class WsOutcome { CLOSED, RECONNECT, FALLBACK }
 
-    private suspend fun runWsSession(): WsOutcome = suspendCancellableCoroutine { cont ->
+    private suspend fun runWsSession(api: PikoApiClient): WsOutcome = suspendCancellableCoroutine { cont ->
         val opened = AtomicBoolean(false)
         val receivedFrame = AtomicBoolean(false)
         val settled = AtomicBoolean(false)
@@ -130,41 +145,39 @@ class BrowserStreamClient(
             .header(PikoApiClient.CLIENT_HEADER, PikoApiClient.CLIENT_HEADER_VALUE)
             .build()
 
-        val socket = api.let {
-            OkHttpClient.Builder()
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(0, TimeUnit.SECONDS)
-                .build()
-                .newWebSocket(request, object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        opened.set(true)
-                        _transport.value = Transport.WS
-                    }
+        val socket = OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.SECONDS)
+            .build()
+            .newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    opened.set(true)
+                    _transport.value = Transport.WS
+                }
 
-                    override fun onMessage(webSocket: WebSocket, text: String) {
-                        handleTextFrame(text, onStatusConnected = { connected ->
-                            if (connected && !receivedFrame.get()) armFirstFrameWatchdog(::finish)
-                        })
-                    }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    handleTextFrame(text, onStatusConnected = { connected ->
+                        if (connected && !receivedFrame.get()) armFirstFrameWatchdog(::finish)
+                    })
+                }
 
-                    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                        receivedFrame.set(true)
-                        enqueueDecode(bytes.toByteArray())
-                    }
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    receivedFrame.set(true)
+                    enqueueDecode(bytes.toByteArray())
+                }
 
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        finish(if (opened.get() && receivedFrame.get()) WsOutcome.RECONNECT else WsOutcome.FALLBACK)
-                    }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    finish(if (opened.get() && receivedFrame.get()) WsOutcome.RECONNECT else WsOutcome.FALLBACK)
+                }
 
-                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                        webSocket.close(1000, null)
-                    }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
 
-                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        finish(if (receivedFrame.get()) WsOutcome.RECONNECT else WsOutcome.FALLBACK)
-                    }
-                })
-        }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    finish(if (receivedFrame.get()) WsOutcome.RECONNECT else WsOutcome.FALLBACK)
+                }
+            })
         ws = socket
         armFirstFrameWatchdog(::finish)
         cont.invokeOnCancellation { finish(WsOutcome.CLOSED) }
@@ -245,7 +258,7 @@ class BrowserStreamClient(
         }
     }
 
-    private suspend fun runSseSession() {
+    private suspend fun runSseSession(api: PikoApiClient) {
         val base = api.baseUrl.trimEnd('/')
         val request = Request.Builder()
             .url("$base/api/v1/browser/stream?maxWidth=$maxWidth")
@@ -261,9 +274,9 @@ class BrowserStreamClient(
             if (!response.isSuccessful) throw ApiException("HTTP_${response.code}", "stream ${response.code}")
             _transport.value = Transport.SSE
             val parser = com.aster.mobile.SseEventParser()
-            val reader = BufferedReader(
-                InputStreamReader(response.body!!.byteStream(), StandardCharsets.UTF_8)
-            )
+            val stream = response.body?.byteStream()
+                ?: throw ApiException("NETWORK_ERROR", "browser stream empty body")
+            val reader = BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8))
             while (scope.isActive && job?.isActive == true) {
                 val line = reader.readLine() ?: break
                 parser.feedLine(line) { eventType, data, _ ->

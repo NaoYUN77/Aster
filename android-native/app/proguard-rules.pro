@@ -10,6 +10,13 @@
 # kotlinx.serialization — generated serializers are looked up reflectively.
 -keepattributes *Annotation*, InnerClasses, Signature
 -dontnote kotlinx.serialization.**
+# Keep every @Serializable DTO in the app: names, members, constructors and
+# Companion/serializer entry points must survive R8 unchanged or decodeFromString
+# dies with SerializationException / MissingFieldException in release builds.
+-keep @kotlinx.serialization.Serializable class com.aster.mobile.** { *; }
+-keepclasseswithmembers class com.aster.mobile.** {
+    @kotlinx.serialization.Serializable <init>(...);
+}
 -keep,includedescriptorclasses class com.aster.mobile.**$$serializer { *; }
 -keepclassmembers class com.aster.mobile.** {
     *** Companion;

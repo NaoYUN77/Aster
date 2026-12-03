@@ -86,11 +86,11 @@ object MarkdownBlocks {
         }
         val bulletRe = Regex("^\\s*[-*+]\\s+(.*)$")
         if (lines.size >= 1 && lines.all { bulletRe.matches(it) }) {
-            return Block.Bullets(lines.map { bulletRe.matchEntire(it)!!.groupValues[1].trim() })
+            return Block.Bullets(lines.mapNotNull { bulletRe.matchEntire(it)?.groupValues?.get(1)?.trim() })
         }
         val numRe = Regex("^\\s*\\d+[.)]\\s+(.*)$")
         if (lines.size >= 1 && lines.all { numRe.matches(it) }) {
-            return Block.Numbered(lines.map { numRe.matchEntire(it)!!.groupValues[1].trim() })
+            return Block.Numbered(lines.mapNotNull { numRe.matchEntire(it)?.groupValues?.get(1)?.trim() })
         }
         return Block.Paragraph(raw.trim())
     }

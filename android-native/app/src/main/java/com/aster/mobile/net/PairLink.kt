@@ -25,7 +25,12 @@ object PairLink {
 
     /** Normalize user input into a [Parsed]; throws [ParseException] on garbage. */
     fun parse(raw: String): Parsed {
+        // Trim whitespace and any wrapping quotes the clipboard may have picked
+        // up (chat apps often quote pasted links).
         val input = raw.trim()
+            .removeSurrounding("\"")
+            .removeSurrounding("'")
+            .trim()
         if (input.isEmpty()) throw ParseException("配对链接不能为空")
 
         if (input.startsWith("aster://")) {

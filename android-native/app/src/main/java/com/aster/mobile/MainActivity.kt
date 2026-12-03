@@ -55,7 +55,7 @@ class MainActivity : ComponentActivity() {
     private fun handleDeepLink(intent: Intent?) {
         val data = intent?.data ?: return
         if (data.scheme == "aster" && data.host == "pair") {
-            vm.pair(data.toString())
+            runCatching { vm.pair(data.toString()) }
             intent.data = null
         }
     }
