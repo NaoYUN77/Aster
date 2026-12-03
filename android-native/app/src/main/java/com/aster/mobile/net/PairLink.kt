@@ -87,6 +87,62 @@ object PairLink {
         return "已识别配对链接 · 网络 $net · $target"
     }
 
+    /**
+     * What the settings pairing card displays — the real mesh endpoint, never the
+     * loopback forwarder (`127.0.0.1:<port>`) and never the pair-link secret.
+     *
+     * - EasyTier pair link → `peer` `host:port` (transport scheme stripped; falls
+     *   back to `target` when no peer is present), `net` as the sub-line.
+     * - Direct http(s) base URL → its `host[:port]`.
+     */
+    data class NodeDisplay(val primary: String, val network: String? = null)
+
+    fun displayNode(pairLink: String?, baseUrl: String): NodeDisplay {
+        val link = pairLink?.trim().orEmpty()
+        if (link.startsWith("aster://")) {
+            val uri = try {
+                URI(link)
+            } catch (e: Exception) {
+                null
+            }
+            val params = queryParams(uri?.rawQuery)
+            val peer = params["peer"].orEmpty()
+                .split(',', ' ', '\t')
+                .firstOrNull { it.isNotBlank() }
+                .orEmpty()
+            val peerHost = stripTransport(peer)
+            val target = params["target"].orEmpty().trim()
+            val net = params["net"].orEmpty().trim().takeIf { it.isNotBlank() }
+            val primary = when {
+                peerHost.isNotBlank() -> peerHost
+                target.isNotBlank() -> target
+                else -> "" // never fall back to the loopback forwarder
+            }
+            return NodeDisplay(primary = primary, network = net)
+        }
+        return NodeDisplay(primary = hostPort(baseUrl))
+    }
+
+    /** `tcp://host:port` / `udp://host:port` → `host:port`; anything else passes through trimmed. */
+    private fun stripTransport(value: String): String {
+        val v = value.trim()
+        val idx = v.indexOf("://")
+        return if (idx >= 0) v.substring(idx + 3) else v
+    }
+
+    /** `https://host:port/path` → `host:port`; falls back to the trimmed input on garbage. */
+    private fun hostPort(url: String): String {
+        val trimmed = url.trim().trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        val uri = try {
+            URI(trimmed)
+        } catch (e: Exception) {
+            return trimmed
+        }
+        val host = uri.host ?: return trimmed
+        return if (uri.port >= 0) "$host:${uri.port}" else host
+    }
+
     /** Pull the first `aster://pair…` token out of a paste (may include banner text). */
     private fun extractToken(input: String): String? {
         val start = input.lowercase().indexOf("aster://pair")

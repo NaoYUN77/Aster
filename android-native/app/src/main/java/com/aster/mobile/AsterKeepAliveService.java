@@ -11,6 +11,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.os.Build;
@@ -72,7 +74,12 @@ public class AsterKeepAliveService extends Service {
     static final String PREF_LAST_EVENT_ID = "lastEventId";
 
     private static final String CHANNEL_KEEPALIVE = "aster_keepalive";
-    private static final String CHANNEL_ALERTS = "aster_alerts";
+    /**
+     * v2 alert channel: a fresh id so devices upgrading from builds that created
+     * {@code aster_alerts} pick up the explicit sound + vibration pattern —
+     * channel audio settings are immutable once registered.
+     */
+    public static final String CHANNEL_ALERTS_V2 = "aster_alerts_v2";
     private static final String CHANNEL_ALERTS_SILENT = "aster_alerts_silent";
 
     private static final int KEEPALIVE_NOTIFICATION_ID = 101;
@@ -346,14 +353,22 @@ public class AsterKeepAliveService extends Service {
         keepAlive.enableVibration(false);
         manager.createNotificationChannel(keepAlive);
 
-        if (manager.getNotificationChannel(CHANNEL_ALERTS) == null) {
+        if (manager.getNotificationChannel(CHANNEL_ALERTS_V2) == null) {
             NotificationChannel alerts = new NotificationChannel(
-                CHANNEL_ALERTS,
+                CHANNEL_ALERTS_V2,
                 "Aster 提醒",
                 NotificationManager.IMPORTANCE_HIGH
             );
             alerts.setDescription("敏感操作审批、定时提醒与后台任务通知");
+            alerts.setSound(
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+                new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            );
             alerts.enableVibration(true);
+            alerts.setVibrationPattern(new long[]{0, 180, 120, 220});
             manager.createNotificationChannel(alerts);
         }
 
@@ -576,7 +591,7 @@ public class AsterKeepAliveService extends Service {
             }
         }
 
-        String channelId = muted ? CHANNEL_ALERTS_SILENT : CHANNEL_ALERTS;
+        String channelId = muted ? CHANNEL_ALERTS_SILENT : CHANNEL_ALERTS_V2;
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, channelId)
             .setSmallIcon(getApplicationInfo().icon)
             .setContentTitle(title)

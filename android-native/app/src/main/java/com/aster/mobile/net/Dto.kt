@@ -500,6 +500,30 @@ data class CreateConnectorResponse(
 @Serializable
 data class OAuthStartResponse(val url: String = "")
 
+/** GET/PUT /connectors/{provider}/oauth-config — never echoes the stored secret back. */
+@Serializable
+data class ConnectorOAuthConfig(
+    val provider: String = "",
+    val configured: Boolean = false,
+    val source: String = "",
+    val clientId: String? = null,
+    val hasClientSecret: Boolean = false,
+    val callbackUrl: String = "",
+)
+
+@Serializable
+data class ConnectorOAuthConfigRequest(
+    val clientId: String,
+    val clientSecret: String? = null,
+    val callbackBaseUrl: String? = null,
+)
+
+@Serializable
+data class ConnectorOAuthCompleteRequest(val callbackUrl: String)
+
+@Serializable
+data class ConnectorOAuthCompleteResponse(val connection: ConnectorConnection = ConnectorConnection())
+
 /* ============================ mcp ============================ */
 
 @Serializable
@@ -507,6 +531,10 @@ data class McpServerSummary(
     val name: String = "",
     val transport: String = "http",
     val url: String? = null,
+    val command: String? = null,
+    val args: List<String>? = null,
+    val headers: Map<String, String>? = null,
+    val envKeys: List<String>? = null,
     val hasOAuth: Boolean = false,
     val authStatus: String = "none",
     val available: Boolean = false,
@@ -518,6 +546,51 @@ data class McpServerSummary(
 
 @Serializable
 data class McpServersResponse(val items: List<McpServerSummary> = emptyList())
+
+/** POST/PATCH /mcp/servers upsert payload — also the dry-run body for /mcp/servers/test. */
+@Serializable
+data class McpServerUpsertRequest(
+    val name: String,
+    // No default: Json(encodeDefaults=false) would otherwise drop transport=="http"
+    // from the wire payload.
+    val transport: String,
+    val url: String? = null,
+    val command: String? = null,
+    val args: List<String>? = null,
+    val headers: Map<String, String>? = null,
+    val env: Map<String, String>? = null,
+    val oauth: Boolean? = null,
+)
+
+@Serializable
+data class McpServerMutationResponse(
+    val server: McpServerSummary = McpServerSummary(),
+    val items: List<McpServerSummary> = emptyList(),
+)
+
+@Serializable
+data class McpServerDeleteResponse(
+    val deleted: Boolean = false,
+    val name: String = "",
+    val items: List<McpServerSummary> = emptyList(),
+)
+
+@Serializable
+data class McpImportRequest(val rawJson: String)
+
+@Serializable
+data class McpImportResponse(
+    val imported: List<String> = emptyList(),
+    val items: List<McpServerSummary> = emptyList(),
+)
+
+@Serializable
+data class McpTestResponse(
+    val ok: Boolean = false,
+    val latencyMs: Long = 0,
+    val toolCount: Int? = null,
+    val message: String? = null,
+)
 
 @Serializable
 data class McpOAuthStartRequest(val mode: String = "web", val redirectUrl: String? = null)
@@ -553,6 +626,39 @@ data class SavedSecretsResponse(val secrets: List<SavedSecretMetadata> = emptyLi
 
 @Serializable
 data class RevokeSecretResponse(val ok: Boolean = false, val id: String = "")
+
+/* ============================ skills ============================ */
+
+@Serializable
+data class SkillItem(
+    val name: String = "",
+    val description: String = "",
+    val files: List<String> = emptyList(),
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class SkillsListResponse(
+    val enabled: Boolean = false,
+    val dir: String = "",
+    val items: List<SkillItem> = emptyList(),
+)
+
+@Serializable
+data class SkillDetailResponse(
+    val name: String = "",
+    val description: String = "",
+    val body: String = "",
+    val files: List<String> = emptyList(),
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class SkillDeleteResponse(
+    val deleted: Boolean = false,
+    val name: String = "",
+    val items: List<SkillItem> = emptyList(),
+)
 
 /* ============================ providers & model routing ============================ */
 

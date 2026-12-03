@@ -166,11 +166,11 @@ private fun SectionCard(
 
 /* ---------------- appearance & system alerts ---------------- */
 
-/** 「外观与系统提醒」card: theme capsule + keep-alive switch + battery + notifications. */
+/** 「外观与系统提示音」card: theme + cue sounds + haptics + keep-alive + channel. */
 @Composable
 private fun AppearanceAndAlertsCard(vm: PikoViewModel, ui: PikoViewModel.UiState) {
     val ctx = LocalContext.current
-    SectionCard(icon = Icons.Outlined.Palette, title = "外观与系统提醒") {
+    SectionCard(icon = Icons.Outlined.Palette, title = "外观与系统提示音") {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("界面主题", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
@@ -204,7 +204,111 @@ private fun AppearanceAndAlertsCard(vm: PikoViewModel, ui: PikoViewModel.UiState
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("常驻连接", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text("前台交互提示音", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    "回复完成、审批请求与失败事件播放合成铃声",
+                    color = Piko.textMuted, fontSize = 11.sp,
+                )
+            }
+            PikoSwitch(checked = ui.soundEnabled, onToggle = { vm.setSoundEnabled(!ui.soundEnabled) })
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("触觉震动反馈", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    "审批与告警事件附带震动",
+                    color = Piko.textMuted, fontSize = 11.sp,
+                )
+            }
+            PikoSwitch(checked = ui.hapticsEnabled, onToggle = { vm.setHapticsEnabled(!ui.hapticsEnabled) })
+        }
+        Spacer(Modifier.height(12.dp))
+
+        // Nested preview card — one-tap audition for each synthesized cue.
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = Piko.shell,
+            border = androidx.compose.foundation.BorderStroke(1.dp, Piko.hairline),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(12.dp)) {
+                Text("提示音场景与一键试听", color = Piko.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(10.dp))
+                SoundPreviewRow(
+                    dot = Piko.online,
+                    title = "回复完成",
+                    subtitle = "清脆上升双音叮咚",
+                    cue = com.aster.mobile.PikoSynthesis.SoundCue.REPLY_DONE,
+                    vm = vm,
+                )
+                Spacer(Modifier.height(10.dp))
+                SoundPreviewRow(
+                    dot = Piko.attention,
+                    title = "审批 / 接管 / 定时提醒",
+                    subtitle = "三连清脆铃音 + 震动",
+                    cue = com.aster.mobile.PikoSynthesis.SoundCue.ATTENTION,
+                    vm = vm,
+                )
+                Spacer(Modifier.height(10.dp))
+                SoundPreviewRow(
+                    dot = Piko.destructive,
+                    title = "任务失败 / 断连告警",
+                    subtitle = "清晰双低音提示",
+                    cue = com.aster.mobile.PikoSynthesis.SoundCue.ERROR,
+                    vm = vm,
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable {
+                    if (android.os.Build.VERSION.SDK_INT >= 26) {
+                        runCatching {
+                            ctx.startActivity(
+                                Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                                    .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                                    .putExtra(
+                                        Settings.EXTRA_CHANNEL_ID,
+                                        com.aster.mobile.AsterKeepAliveService.CHANNEL_ALERTS_V2,
+                                    )
+                            )
+                        }
+                    }
+                },
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("后台通知铃声通道", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    "高优先级渠道，显式系统铃声与震动节奏",
+                    color = Piko.textMuted, fontSize = 11.sp,
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Piko.online.copy(alpha = 0.12f),
+                border = androidx.compose.foundation.BorderStroke(1.dp, Piko.online.copy(alpha = 0.35f)),
+            ) {
+                Text(
+                    "v2 响铃已启用",
+                    color = Piko.online,
+                    fontSize = 10.5.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Piko.hairline))
+        Spacer(Modifier.height(12.dp))
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("后台常驻保活", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 Text(
                     "锁屏或切后台时保持实时连接，及时送达任务与审批通知",
                     color = Piko.textMuted, fontSize = 11.sp,
@@ -261,6 +365,26 @@ private fun AppearanceAndAlertsCard(vm: PikoViewModel, ui: PikoViewModel.UiState
     }
 }
 
+/** One cue row inside the preview card: colored dot + label + ▶ 试听. */
+@Composable
+private fun SoundPreviewRow(
+    dot: androidx.compose.ui.graphics.Color,
+    title: String,
+    subtitle: String,
+    cue: com.aster.mobile.PikoSynthesis.SoundCue,
+    vm: PikoViewModel,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(6.dp).clip(CircleShape).background(dot))
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Piko.foreground, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = Piko.textMuted, fontSize = 11.sp)
+        }
+        PikoPillButton("▶ 试听", PillStyle.Outline) { vm.previewSound(cue) }
+    }
+}
+
 /* ---------------- pairing ---------------- */
 
 @Composable
@@ -298,7 +422,17 @@ private fun PairingCard(vm: PikoViewModel, ui: PikoViewModel.UiState) {
         },
     ) {
 
-        Text("当前网关地址", color = Piko.textMuted, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+        // Real mesh node (EasyTier peer / direct host) — the local 127.0.0.1
+        // forwarder port is never shown or copied.
+        val savedTarget = remember(ui.baseUrl) { vm.savedPairTarget() }
+        val node = remember(savedTarget, ui.baseUrl) {
+            com.aster.mobile.net.PairLink.displayNode(
+                savedTarget.takeIf { it.startsWith("aster://") },
+                ui.baseUrl.ifBlank { savedTarget },
+            )
+        }
+
+        Text("当前节点", color = Piko.textMuted, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
         Spacer(Modifier.height(6.dp))
         Row(
             Modifier
@@ -309,16 +443,26 @@ private fun PairingCard(vm: PikoViewModel, ui: PikoViewModel.UiState) {
                 .padding(start = 10.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                ui.baseUrl.ifBlank { "未配置" },
-                color = Piko.foreground,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (ui.baseUrl.isNotBlank()) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    node.primary.ifBlank { "未配置" },
+                    color = Piko.foreground,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                node.network?.let {
+                    Text(
+                        "网络 $it",
+                        color = Piko.textMuted,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (node.primary.isNotBlank()) {
                 Box(
                     Modifier
                         .size(28.dp)
@@ -326,14 +470,14 @@ private fun PairingCard(vm: PikoViewModel, ui: PikoViewModel.UiState) {
                         .border(1.dp, Piko.hairline, RoundedCornerShape(8.dp))
                         .background(Piko.card)
                         .clickable {
-                            clipboard.setText(androidx.compose.ui.text.AnnotatedString(ui.baseUrl))
+                            clipboard.setText(androidx.compose.ui.text.AnnotatedString(node.primary))
                             copied = true
                         },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
-                        "复制地址",
+                        "复制节点地址",
                         tint = if (copied) Piko.online else Piko.textMuted,
                         modifier = Modifier.size(13.dp),
                     )
