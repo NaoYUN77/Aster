@@ -7,6 +7,14 @@ license = "AGPL-3.0-only"
 edition = "2024"
 rust-version = "1.85"
 
+# Same slim profile for standalone builds of this crate (e.g. desktop sidecars).
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = "z"
+strip = true
+panic = "abort"
+
 [features]
 default = ["runtime"]
 # Pulls in easytier (the v2.6.4 crate that also builds the easytier-core binary).

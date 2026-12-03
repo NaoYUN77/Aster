@@ -76,6 +76,36 @@ describe("useConnectionStore.testConnection cold-start retry", () => {
     expect(useConnectionStore.getState().baseUrl).toBe("http://127.0.0.1:48787");
   });
 
+  it("uses a short 600ms timeout on the first cold-start probe", async () => {
+    checkHealthMock.mockResolvedValueOnce({ ok: true, version: "1.0.0" });
+
+    const result = await useConnectionStore
+      .getState()
+      .testConnection("http://127.0.0.1:48787");
+
+    expect(result).toMatchObject({ ok: true });
+    expect(checkHealthMock).toHaveBeenCalledTimes(1);
+    expect(checkHealthMock.mock.calls[0]![0]).toBe("http://127.0.0.1:48787");
+    expect(checkHealthMock.mock.calls[0]![1]).toBe(600);
+  });
+
+  it("gives subsequent retries the larger per-attempt timeout", async () => {
+    checkHealthMock
+      .mockRejectedValueOnce(new ApiError("NETWORK_ERROR", "连接失败", 0))
+      .mockResolvedValueOnce({ ok: true, version: "1.0.0" });
+
+    const promise = useConnectionStore
+      .getState()
+      .testConnection("http://127.0.0.1:48787");
+    await vi.advanceTimersByTimeAsync(400);
+    const result = await promise;
+
+    expect(result).toMatchObject({ ok: true });
+    expect(checkHealthMock).toHaveBeenCalledTimes(2);
+    expect(checkHealthMock.mock.calls[0]![1]).toBe(600);
+    expect(checkHealthMock.mock.calls[1]![1]).toBe(2000);
+  });
+
   it("retries checkHealth for an existing 127.0.0.1 loopback target", async () => {
     checkHealthMock
       .mockRejectedValueOnce(new TypeError("Failed to fetch"))
@@ -124,5 +154,61 @@ describe("useConnectionStore.testConnection cold-start retry", () => {
 
     expect(result).toEqual({ ok: false, message: "隧道未就绪" });
     expect(checkHealthMock.mock.calls.length).toBeGreaterThanOrEqual(10);
+  });
+});
+
+describe("useConnectionStore.bootstrap capacitor restore", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    platformMock.mockReturnValue("capacitor");
+    storageSetMock.mockResolvedValue(undefined);
+    storageRemoveMock.mockResolvedValue(undefined);
+    useConnectionStore.setState({
+      ready: false,
+      baseUrl: "",
+      needsServer: true,
+    });
+  });
+
+  it("restores the stored pairing link without writing the same link back", async () => {
+    storageGetMock.mockImplementation(async (key: string) =>
+      key === "pairLink" ? DUMMY_PAIR_LINK : null,
+    );
+    connectAndroidPairLinkMock.mockResolvedValue({
+      localUrl: "http://127.0.0.1:48787",
+      localPort: 48787,
+    });
+
+    await useConnectionStore.getState().bootstrap();
+
+    const state = useConnectionStore.getState();
+    expect(state).toMatchObject({
+      ready: true,
+      baseUrl: "http://127.0.0.1:48787",
+      needsServer: false,
+    });
+    expect(connectAndroidPairLinkMock).toHaveBeenCalledTimes(1);
+    expect(connectAndroidPairLinkMock).toHaveBeenCalledWith(DUMMY_PAIR_LINK);
+    // serverUrl is refreshed; the identical pairLink must NOT be rewritten.
+    expect(storageSetMock).toHaveBeenCalledWith("serverUrl", "http://127.0.0.1:48787");
+    expect(
+      storageSetMock.mock.calls.filter((call) => call[0] === "pairLink"),
+    ).toHaveLength(0);
+    expect(configureApiMock).toHaveBeenCalledWith({
+      baseUrl: "http://127.0.0.1:48787",
+    });
+  });
+
+  it("writes the pairLink when saveServerUrl pairs a fresh link", async () => {
+    connectAndroidPairLinkMock.mockResolvedValue({
+      localUrl: "http://127.0.0.1:48787",
+      localPort: 48787,
+    });
+
+    const result = await useConnectionStore.getState().saveServerUrl(DUMMY_PAIR_LINK);
+
+    expect(result).toEqual({ ok: true, url: "http://127.0.0.1:48787" });
+    expect(storageSetMock).toHaveBeenCalledWith("pairLink", DUMMY_PAIR_LINK);
+    expect(useConnectionStore.getState().baseUrl).toBe("http://127.0.0.1:48787");
   });
 });

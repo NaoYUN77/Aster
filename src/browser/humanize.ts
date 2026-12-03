@@ -14,6 +14,12 @@ export type Point = { readonly x: number; readonly y: number };
 export type HumanizeConfig = {
   /** Enabled by default; tests may pass false for instant deterministic execution. */
   readonly enabled: boolean;
+  /**
+   * "char" (default): realistic keyDown/char/keyUp per character.
+   * "insert": single Input.insertText for the whole text — ~3x fewer round
+   * trips while control keys (Enter/Tab/Backspace) still get real key events.
+   */
+  readonly typing?: "char" | "insert";
   readonly rng?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
 };
@@ -226,7 +232,7 @@ export async function humanizedTypeText(
     }));
   }
 
-  if (!enabled) {
+  if (!enabled || opts.config?.typing === "insert") {
     await driver.typeText(text);
     return;
   }
