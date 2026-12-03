@@ -1,4 +1,4 @@
-import { open, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { open, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { obj, str } from "@earendil-works/pi-schema";
 import { defineExtension, defineTool, type Extension, type ToolExecutionResult } from "@earendil-works/pi-durable";
@@ -54,6 +54,14 @@ export type LoadedSkill = SkillSummary & {
   readonly body: string;
   /** File names inside references/, scripts/ and assets/, not their contents. */
   readonly files: readonly string[];
+  /** SKILL.md mtime, or null when the stat could not be taken. */
+  readonly updatedAt: string | null;
+};
+
+/** Management view of one skill: everything the API lists without reading the body. */
+export type SkillDetail = SkillSummary & {
+  readonly files: readonly string[];
+  readonly updatedAt: string | null;
 };
 
 export type SkillIndexOptions = {
@@ -200,11 +208,18 @@ async function readHead(path: string): Promise<string> {
  */
 export class SkillIndex {
   readonly #root: string;
-  readonly #summaries: readonly SkillSummary[];
+  readonly #options: SkillIndexOptions;
+  #summaries: readonly SkillSummary[];
 
-  private constructor(root: string, summaries: readonly SkillSummary[]) {
+  private constructor(root: string, summaries: readonly SkillSummary[], options: SkillIndexOptions = {}) {
     this.#root = root;
     this.#summaries = summaries;
+    this.#options = options;
+  }
+
+  /** The directory the index scans; also the confinement root for `load` and `remove`. */
+  get root(): string {
+    return this.#root;
   }
 
   /**
@@ -218,7 +233,7 @@ export class SkillIndex {
     try {
       entries = await readdir(root, { withFileTypes: true });
     } catch {
-      return new SkillIndex(root, []);
+      return new SkillIndex(root, [], options);
     }
     const summaries: SkillSummary[] = [];
     const seen = new Set<string>();
@@ -272,11 +287,52 @@ export class SkillIndex {
           : description,
       });
     }
-    return new SkillIndex(root, summaries);
+    return new SkillIndex(root, summaries, options);
   }
 
   summaries(): readonly SkillSummary[] {
     return this.#summaries;
+  }
+
+  /**
+   * Rescan the root and swap the in-memory index. The skills extension renders `promptSection()`
+   * on every request, so a reloaded index takes effect on the next turn without a restart.
+   */
+  async reload(): Promise<readonly SkillSummary[]> {
+    this.#summaries = (await SkillIndex.scan(this.#root, this.#options)).summaries();
+    return this.#summaries;
+  }
+
+  /** List view: files and SKILL.md mtime for every indexed skill, without reading any body. */
+  async items(): Promise<SkillDetail[]> {
+    return await Promise.all(this.#summaries.map(async (summary) => ({
+      ...summary,
+      files: await bundledFiles(join(this.#root, summary.name)),
+      updatedAt: await mtime(join(this.#root, summary.name, "SKILL.md")),
+    })));
+  }
+
+  /**
+   * Delete a skill directory. The name is a single path segment, the summary must exist, and the
+   * resolved directory must stay under the root — the same confinement `load` applies to reads.
+   */
+  async remove(rawName: string): Promise<void> {
+    const name = rawName.trim().toLowerCase();
+    if (!NAME_SHAPE.test(name)) throw new SkillError("SKILL_NOT_FOUND", "no skill has that name");
+    if (!this.#summaries.some((skill) => skill.name === name)) {
+      throw new SkillError("SKILL_NOT_FOUND", "no skill has that name");
+    }
+    const directory = join(this.#root, name);
+    const rootResolved = await realpath(this.#root).catch(() => this.#root);
+    const resolved = await realpath(directory).catch(() => {
+      throw new SkillError("SKILL_NOT_FOUND", "no skill has that name");
+    });
+    if (resolved !== join(rootResolved, name) && !resolved.startsWith(`${rootResolved}${sep}`)) {
+      throw new SkillError("SKILL_UNREADABLE", "the skill directory resolves outside the skills root");
+    }
+    // A symlinked directory would have failed the boundary above; rm never follows one out anyway.
+    await rm(resolved, { recursive: true, force: true });
+    await this.reload();
   }
 
   has(name: string): boolean {
@@ -323,7 +379,17 @@ export class SkillIndex {
       ...summary,
       body: truncated ? `${body.slice(0, MAX_BODY_CHARS)}\n\n[skill truncated at ${MAX_BODY_CHARS} characters]` : body,
       files,
+      updatedAt: info.mtime.toISOString(),
     };
+  }
+}
+
+/** SKILL.md modification time as ISO text, or null when the file cannot be stat'ed. */
+async function mtime(path: string): Promise<string | null> {
+  try {
+    return (await stat(path)).mtime.toISOString();
+  } catch {
+    return null;
   }
 }
 

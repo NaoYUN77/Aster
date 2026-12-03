@@ -2,9 +2,10 @@ import type { ConnectorsConfig } from "../config.js";
 import type { BrokerClient } from "./broker-client.js";
 import { decryptCredential, encryptCredential } from "./crypto.js";
 import { ConnectorError } from "./errors.js";
+import { resolveOAuthApp, type OAuthAppSource } from "./oauth-apps.js";
 import { boundedJson, credentialAad, expiresAtIso, specFor, tokenFromJson, type OAuthToken } from "./providers.js";
 import type { SecretProvider } from "./secrets.js";
-import { isOAuthProvider, type ConnectorConnection, type ConnectorStore } from "./store.js";
+import { isOAuthProvider, type ConnectorConnection, type ConnectorStore, type OAuthProvider } from "./store.js";
 
 export type TokenVaultMeta = {
   readonly accountLabel: string;
@@ -26,6 +27,8 @@ export type LocalTokenVaultOptions = {
   readonly store: ConnectorStore;
   readonly secrets: SecretProvider;
   readonly config: ConnectorsConfig;
+  /** Server-side OAuth app registrations consulted before the provisioned secret files. */
+  readonly apps?: OAuthAppSource;
   readonly fetch?: typeof fetch;
   readonly now?: () => Date;
 };
@@ -35,6 +38,7 @@ export class LocalTokenVault implements TokenVault {
   readonly #store: ConnectorStore;
   readonly #secrets: SecretProvider;
   readonly #config: ConnectorsConfig;
+  readonly #apps: OAuthAppSource | undefined;
   readonly #fetch: typeof fetch;
   readonly #now: () => Date;
 
@@ -42,6 +46,7 @@ export class LocalTokenVault implements TokenVault {
     this.#store = options.store;
     this.#secrets = options.secrets;
     this.#config = options.config;
+    this.#apps = options.apps;
     this.#fetch = options.fetch ?? fetch;
     this.#now = options.now ?? (() => new Date());
   }
@@ -82,22 +87,35 @@ export class LocalTokenVault implements TokenVault {
   }
 
   async #refresh(connection: ConnectorConnection, previous: OAuthToken): Promise<OAuthToken> {
-    const spec = specFor(connection.provider);
-    const [clientId, clientSecret] = await Promise.all([
-      this.#secrets.readText(spec.clientIdSecret),
-      this.#secrets.readText(spec.clientSecretSecret),
-    ]);
-    const body = new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: previous.refresh_token!,
-      client_id: clientId,
-      client_secret: clientSecret,
-    });
-    // Google and Microsoft issue a token only for the scopes named here; the broker sends the same set.
-    if (spec.refreshScope !== undefined) body.set("scope", spec.refreshScope);
+    const provider = connection.provider as OAuthProvider;
+    const spec = specFor(provider);
+    const { clientId, clientSecret } = await resolveOAuthApp(provider, spec, this.#secrets, this.#apps);
+    let headers: Record<string, string>;
+    let body: string;
+    if (spec.tokenRequest === "json") {
+      // Feishu refresh posts the same JSON envelope as the exchange did.
+      headers = { accept: "application/json", "content-type": "application/json" };
+      body = JSON.stringify({
+        grant_type: "refresh_token",
+        refresh_token: previous.refresh_token!,
+        client_id: clientId,
+        ...(clientSecret === undefined ? {} : { client_secret: clientSecret }),
+      });
+    } else {
+      const form = new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: previous.refresh_token!,
+        client_id: clientId,
+      });
+      if (clientSecret !== undefined) form.set("client_secret", clientSecret);
+      // Google and Microsoft issue a token only for the scopes named here; the broker sends the same set.
+      if (spec.refreshScope !== undefined) form.set("scope", spec.refreshScope);
+      headers = { accept: "application/json", "content-type": "application/x-www-form-urlencoded" };
+      body = form.toString();
+    }
     const response = await this.#fetch(spec.tokenUrl, {
       method: "POST",
-      headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+      headers,
       body,
       signal: AbortSignal.timeout(this.#config.httpTimeoutMs),
     });

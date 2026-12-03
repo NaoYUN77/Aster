@@ -19,6 +19,11 @@ const READ_TOOL_NAMES = new Set([
   "connector_notion_search", "connector_notion_get_page",
   "connector_google_calendar_list_events", "connector_google_calendar_get_event",
   "connector_google_drive_search_files", "connector_google_drive_get_file",
+  "connector_feishu_list_chats", "connector_feishu_get_messages", "connector_feishu_read_doc",
+  "connector_feishu_list_events",
+  "connector_slack_list_channels", "connector_slack_get_messages",
+  "connector_discord_list_guilds", "connector_discord_list_channels", "connector_discord_get_messages",
+  "connector_spotify_search", "connector_spotify_get_playback", "connector_spotify_list_playlists",
 ]);
 
 function governed(tool: ToolRegistration): GovernedTool {
@@ -118,6 +123,31 @@ const TIME_ZONE = opt(str({
 }));
 const DRIVE_NAME = str({ minLength: 1, maxLength: 256, description: "File name" });
 const DRIVE_CONTENT = str({ maxLength: 20_000, description: "Plain-text file content" });
+const FEISHU_CHAT_ID = str({ minLength: 3, maxLength: 80, description: "Feishu chat id (oc_...) returned by list_chats" });
+const FEISHU_MESSAGE_ID = str({ minLength: 3, maxLength: 80, description: "Feishu message id (om_...) returned by send/get" });
+const FEISHU_DOC_ID = str({ minLength: 1, maxLength: 128, description: "Document id returned by create_doc or taken from the document URL" });
+const FEISHU_EVENT_ID = str({ minLength: 1, maxLength: 128, description: "Calendar event id returned by list/create" });
+const FEISHU_TS = str({ minLength: 9, maxLength: 11, description: "Unix timestamp in seconds, for example 1735689600" });
+const CHAT_TEXT = str({ minLength: 1, maxLength: 20_000, description: "Plain-text message content" });
+const SLACK_CHANNEL = str({ minLength: 2, maxLength: 21, description: "Slack channel id (for example C0123456789) returned by list_channels" });
+const SLACK_TS = str({ minLength: 5, maxLength: 30, description: "Slack message timestamp returned by send/get (for example 1700000000.000001)" });
+const SNOWFLAKE = str({ minLength: 1, maxLength: 20, description: "Discord snowflake id returned by a previous list call" });
+const DISCORD_CONTENT = str({ minLength: 1, maxLength: 2_000, description: "Message content (Discord caps at 2000 characters)" });
+const SPOTIFY_QUERY = str({ minLength: 1, maxLength: 256, description: "Search keywords" });
+const SPOTIFY_TYPE = opt(str({ minLength: 5, maxLength: 60, description: "Result types, comma separated: track (default), artist, album, playlist" }));
+const SPOTIFY_ID = str({ minLength: 1, maxLength: 64, description: "Spotify id returned by a previous search or list" });
+const SPOTIFY_URIS = arr(str({ minLength: 14, maxLength: 64 }), {
+  minItems: 1,
+  maxItems: 100,
+  description: "spotify:track or spotify:episode uris to append (1-100)",
+});
+const PLAYBACK_ACTION = oneOf(["play", "pause", "next", "previous", "shuffle", "repeat", "volume", "seek"], {
+  description: "Playback action; shuffle needs shuffle, repeat needs repeat, volume needs volume_percent, seek needs position_ms",
+});
+const SHUFFLE = opt(bool({ description: "Shuffle state for action=shuffle" }));
+const REPEAT = opt(oneOf(["off", "context", "track"], { description: "Repeat mode for action=repeat" }));
+const VOLUME_PERCENT = opt(int({ minimum: 0, maximum: 100, description: "Volume percent for action=volume" }));
+const POSITION_MS = opt(int({ minimum: 0, maximum: 3_600_000, description: "Seek position in milliseconds for action=seek" }));
 
 type ToolApi = {
   readonly conversationId: number;
@@ -999,6 +1029,553 @@ export function createConnectorExtension(service: ConnectorService, ownerId: str
     },
   });
 
+  const feishuChats = defineTool({
+    name: "connector_feishu_list_chats",
+    description: "List Feishu chats (groups and conversations) visible to the connected account. Read-only.",
+    parameters: obj({ connection: CONNECTION, page_size: PER_PAGE }),
+    replay: "safe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.listFeishuChats(
+          { ...(args.connection === undefined ? {} : { connection: args.connection }), ...(args.page_size === undefined ? {} : { pageSize: args.page_size }) },
+          binding(ownerId, "connector_feishu_list_chats", api),
+        );
+        return success(result, { count: result.length });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const feishuMessages = defineTool({
+    name: "connector_feishu_get_messages",
+    description: "Read the latest messages of one Feishu chat, newest first. Read-only.",
+    parameters: obj({ connection: CONNECTION, chat_id: FEISHU_CHAT_ID, page_size: opt(int({ minimum: 1, maximum: 50, description: "Maximum messages (1-50, default 10)" })) }),
+    replay: "safe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.getFeishuMessages({
+          chatId: args.chat_id,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+          ...(args.page_size === undefined ? {} : { pageSize: args.page_size }),
+        }, binding(ownerId, "connector_feishu_get_messages", api));
+        return success(result, { count: result.length });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const feishuSend = defineTool({
+    name: "connector_feishu_send_message",
+    description: "Send a plain-text message to a Feishu chat. Writes to the connected account.",
+    parameters: obj({ connection: CONNECTION, chat_id: FEISHU_CHAT_ID, text: CHAT_TEXT }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.sendFeishuMessage({
+          chatId: args.chat_id,
+          text: args.text,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_feishu_send_message", api));
+        return success(result, { id: result.id });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const feishuUpdateMessage = defineTool({
+    name: "connector_feishu_update_message",
+    description: "Edit the text of a Feishu message the account sent. Writes to the connected account.",
+    parameters: obj({ connection: CONNECTION, message_id: FEISHU_MESSAGE_ID, text: CHAT_TEXT }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.updateFeishuMessage({
+          messageId: args.message_id,
+          text: args.text,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_feishu_update_message", api));
+        return success(result, { id: result.id });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const feishuReadDoc = defineTool({
+    name: "connector_feishu_read_doc",
+    description: "Read the plain-text content of a Feishu document (docx). Read-only; long documents are clipped.",
+    parameters: obj({ connection: CONNECTION, document_id: FEISHU_DOC_ID }),
+    replay: "safe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.readFeishuDoc({
+          documentId: args.document_id,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_feishu_read_doc", api));
+        return success(result, { id: result.documentId, truncated: result.truncated });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const feishuCreateDoc = defineTool({
+    name: "connector_feishu_create_doc",
+    description: "Create a Feishu document (docx) with a title. Writes to the connected account.",
+    parameters: obj({ connection: CONNECTION, title: TITLE }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.createFeishuDoc({
+          title: args.title,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_feishu_create_doc", api));
+        return success(result, { id: result.documentId });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const feishuUpdateDoc = defineTool({
+    name: "connector_feishu_update_doc",
+    description: "Append one paragraph of text to a Feishu document. Writes to the connected account.",
+    parameters: obj({ connection: CONNECTION, document_id: FEISHU_DOC_ID, text: CHAT_TEXT }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.updateFeishuDoc({
+          documentId: args.document_id,
+          text: args.text,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_feishu_update_doc", api));
+        return success(result, { id: result.documentId });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const feishuEvents = defineTool({
+    name: "connector_feishu_list_events",
+    description: "List events on the primary Feishu calendar. Read-only.",
+    parameters: obj({ connection: CONNECTION, page_size: PER_PAGE }),
+    replay: "safe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.listFeishuEvents(
+          { ...(args.connection === undefined ? {} : { connection: args.connection }), ...(args.page_size === undefined ? {} : { pageSize: args.page_size }) },
+          binding(ownerId, "connector_feishu_list_events", api),
+        );
+        return success(result, { count: result.length });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const feishuCreateEvent = defineTool({
+    name: "connector_feishu_create_event",
+    description: "Create an event on the primary Feishu calendar with unix-second start/end. Writes to the connected account.",
+    parameters: obj({
+      connection: CONNECTION,
+      summary: str({ minLength: 1, maxLength: 256, description: "Event title" }),
+      start_ts: FEISHU_TS,
+      end_ts: FEISHU_TS,
+      description: opt(str({ maxLength: 4_000, description: "Event description" })),
+    }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.createFeishuEvent({
+          summary: args.summary,
+          startTs: args.start_ts,
+          endTs: args.end_ts,
+          ...(args.description === undefined ? {} : { description: args.description }),
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_feishu_create_event", api));
+        return success(result, { id: result.id });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const feishuUpdateEvent = defineTool({
+    name: "connector_feishu_update_event",
+    description: "Update the title and/or description of a Feishu calendar event. Writes to the connected account.",
+    parameters: obj({
+      connection: CONNECTION,
+      event_id: FEISHU_EVENT_ID,
+      summary: opt(str({ minLength: 1, maxLength: 256, description: "New event title" })),
+      description: opt(str({ maxLength: 4_000, description: "New description" })),
+    }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.updateFeishuEvent({
+          eventId: args.event_id,
+          ...(args.summary === undefined ? {} : { summary: args.summary }),
+          ...(args.description === undefined ? {} : { description: args.description }),
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_feishu_update_event", api));
+        return success(result, { id: result.id });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const slackChannels = defineTool({
+    name: "connector_slack_list_channels",
+    description: "List Slack channels and conversations visible to the connected user token. Read-only.",
+    parameters: obj({ connection: CONNECTION, limit: opt(int({ minimum: 1, maximum: 200, description: "Maximum channels (1-200, default 50)" })) }),
+    replay: "safe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.listSlackChannels(
+          { ...(args.connection === undefined ? {} : { connection: args.connection }), ...(args.limit === undefined ? {} : { limit: args.limit }) },
+          binding(ownerId, "connector_slack_list_channels", api),
+        );
+        return success(result, { count: result.length });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const slackMessages = defineTool({
+    name: "connector_slack_get_messages",
+    description: "Read the history of one Slack channel, newest first. Read-only.",
+    parameters: obj({ connection: CONNECTION, channel: SLACK_CHANNEL, limit: opt(int({ minimum: 1, maximum: 100, description: "Maximum messages (1-100, default 10)" })) }),
+    replay: "safe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.getSlackMessages({
+          channel: args.channel,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+          ...(args.limit === undefined ? {} : { limit: args.limit }),
+        }, binding(ownerId, "connector_slack_get_messages", api));
+        return success(result, { count: result.length });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const slackSend = defineTool({
+    name: "connector_slack_send_message",
+    description: "Post a message to a Slack channel. Writes to the connected account.",
+    parameters: obj({ connection: CONNECTION, channel: SLACK_CHANNEL, text: CHAT_TEXT }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.sendSlackMessage({
+          channel: args.channel,
+          text: args.text,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_slack_send_message", api));
+        return success(result, { ts: result.ts });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const slackUpdate = defineTool({
+    name: "connector_slack_update_message",
+    description: "Edit a Slack message by its timestamp. Writes to the connected account.",
+    parameters: obj({ connection: CONNECTION, channel: SLACK_CHANNEL, ts: SLACK_TS, text: CHAT_TEXT }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.updateSlackMessage({
+          channel: args.channel,
+          ts: args.ts,
+          text: args.text,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_slack_update_message", api));
+        return success(result, { ts: result.ts });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const slackDelete = defineTool({
+    name: "connector_slack_delete_message",
+    description: "Delete a Slack message by its timestamp. Writes to the connected account.",
+    parameters: obj({ connection: CONNECTION, channel: SLACK_CHANNEL, ts: SLACK_TS }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.deleteSlackMessage({
+          channel: args.channel,
+          ts: args.ts,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_slack_delete_message", api));
+        return success(result, { deleted: true });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const discordGuilds = defineTool({
+    name: "connector_discord_list_guilds",
+    description: "List Discord guilds (servers) the connected account belongs to. Read-only.",
+    parameters: obj({ connection: CONNECTION }),
+    replay: "safe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.listDiscordGuilds(
+          { ...(args.connection === undefined ? {} : { connection: args.connection }) },
+          binding(ownerId, "connector_discord_list_guilds", api),
+        );
+        return success(result, { count: result.length });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const discordChannels = defineTool({
+    name: "connector_discord_list_channels",
+    description: "List channels of one Discord guild, or the account's DM channels when guild_id is omitted. Read-only.",
+    parameters: obj({ connection: CONNECTION, guild_id: opt(SNOWFLAKE) }),
+    replay: "safe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.listDiscordChannels({
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+          ...(args.guild_id === undefined ? {} : { guildId: args.guild_id }),
+        }, binding(ownerId, "connector_discord_list_channels", api));
+        return success(result, { count: result.length });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const discordMessages = defineTool({
+    name: "connector_discord_get_messages",
+    description: "Read the latest messages of one Discord channel, newest first. Read-only.",
+    parameters: obj({ connection: CONNECTION, channel_id: SNOWFLAKE, limit: opt(int({ minimum: 1, maximum: 50, description: "Maximum messages (1-50, default 10)" })) }),
+    replay: "safe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.getDiscordMessages({
+          channelId: args.channel_id,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+          ...(args.limit === undefined ? {} : { limit: args.limit }),
+        }, binding(ownerId, "connector_discord_get_messages", api));
+        return success(result, { count: result.length });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const discordSend = defineTool({
+    name: "connector_discord_send_message",
+    description: "Post a message to a Discord channel. Writes to the connected account.",
+    parameters: obj({ connection: CONNECTION, channel_id: SNOWFLAKE, content: DISCORD_CONTENT }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.sendDiscordMessage({
+          channelId: args.channel_id,
+          content: args.content,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_discord_send_message", api));
+        return success(result, { id: result.id });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const discordUpdate = defineTool({
+    name: "connector_discord_update_message",
+    description: "Edit a Discord message the account sent. Writes to the connected account.",
+    parameters: obj({ connection: CONNECTION, channel_id: SNOWFLAKE, message_id: SNOWFLAKE, content: DISCORD_CONTENT }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.updateDiscordMessage({
+          channelId: args.channel_id,
+          messageId: args.message_id,
+          content: args.content,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_discord_update_message", api));
+        return success(result, { id: result.id });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const discordDelete = defineTool({
+    name: "connector_discord_delete_message",
+    description: "Delete a Discord message. Writes to the connected account.",
+    parameters: obj({ connection: CONNECTION, channel_id: SNOWFLAKE, message_id: SNOWFLAKE }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.deleteDiscordMessage({
+          channelId: args.channel_id,
+          messageId: args.message_id,
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_discord_delete_message", api));
+        return success(result, { deleted: true });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const spotifySearch = defineTool({
+    name: "connector_spotify_search",
+    description: "Search Spotify tracks (default), artists, albums or playlists by keywords. Read-only.",
+    parameters: obj({ connection: CONNECTION, query: SPOTIFY_QUERY, type: SPOTIFY_TYPE, limit: opt(int({ minimum: 1, maximum: 50, description: "Maximum results (1-50, default 10)" })) }),
+    replay: "safe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.searchSpotify({
+          query: args.query,
+          ...(args.type === undefined ? {} : { type: args.type }),
+          ...(args.limit === undefined ? {} : { limit: args.limit }),
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_spotify_search", api));
+        return success(result, { count: result.length });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const spotifyPlayback = defineTool({
+    name: "connector_spotify_get_playback",
+    description: "Read the current Spotify playback state: device, track, shuffle/repeat and progress. Read-only.",
+    parameters: obj({ connection: CONNECTION }),
+    replay: "safe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.getSpotifyPlayback(
+          { ...(args.connection === undefined ? {} : { connection: args.connection }) },
+          binding(ownerId, "connector_spotify_get_playback", api),
+        );
+        return success(result, { playing: result.playing });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const spotifyControl = defineTool({
+    name: "connector_spotify_control_playback",
+    description: "Control Spotify playback: play, pause, next, previous, shuffle, repeat, volume or seek. Changes playback on the account's active device.",
+    parameters: obj({
+      connection: CONNECTION,
+      action: PLAYBACK_ACTION,
+      shuffle: SHUFFLE,
+      repeat: REPEAT,
+      volume_percent: VOLUME_PERCENT,
+      position_ms: POSITION_MS,
+    }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.controlSpotifyPlayback({
+          action: args.action,
+          ...(args.shuffle === undefined ? {} : { shuffle: args.shuffle }),
+          ...(args.repeat === undefined ? {} : { repeat: args.repeat }),
+          ...(args.volume_percent === undefined ? {} : { volumePercent: args.volume_percent }),
+          ...(args.position_ms === undefined ? {} : { positionMs: args.position_ms }),
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_spotify_control_playback", api));
+        return success(result, { applied: result.applied });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const spotifyPlaylists = defineTool({
+    name: "connector_spotify_list_playlists",
+    description: "List the connected account's Spotify playlists. Read-only.",
+    parameters: obj({ connection: CONNECTION, limit: PER_PAGE }),
+    replay: "safe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.listSpotifyPlaylists(
+          { ...(args.connection === undefined ? {} : { connection: args.connection }), ...(args.limit === undefined ? {} : { limit: args.limit }) },
+          binding(ownerId, "connector_spotify_list_playlists", api),
+        );
+        return success(result, { count: result.length });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const spotifyCreatePlaylist = defineTool({
+    name: "connector_spotify_create_playlist",
+    description: "Create a Spotify playlist on the connected account. Writes to the account's library.",
+    parameters: obj({
+      connection: CONNECTION,
+      name: str({ minLength: 1, maxLength: 256, description: "Playlist name" }),
+      description: opt(str({ maxLength: 4_000, description: "Playlist description" })),
+      is_public: opt(bool({ description: "Make the playlist public" })),
+    }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.createSpotifyPlaylist({
+          name: args.name,
+          ...(args.description === undefined ? {} : { description: args.description }),
+          ...(args.is_public === undefined ? {} : { isPublic: args.is_public }),
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_spotify_create_playlist", api));
+        return success(result, { id: result.id });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  const spotifyUpdatePlaylist = defineTool({
+    name: "connector_spotify_update_playlist",
+    description: "Edit a Spotify playlist's name/description/visibility and/or append tracks by uri. Writes to the account's library.",
+    parameters: obj({
+      connection: CONNECTION,
+      playlist_id: SPOTIFY_ID,
+      name: opt(str({ minLength: 1, maxLength: 256, description: "New playlist name" })),
+      description: opt(str({ maxLength: 4_000, description: "New description" })),
+      is_public: opt(bool({ description: "New visibility" })),
+      add_uris: opt(SPOTIFY_URIS),
+    }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      try {
+        const result = await service.updateSpotifyPlaylist({
+          playlistId: args.playlist_id,
+          ...(args.name === undefined ? {} : { name: args.name }),
+          ...(args.description === undefined ? {} : { description: args.description }),
+          ...(args.is_public === undefined ? {} : { isPublic: args.is_public }),
+          ...(args.add_uris === undefined ? {} : { addUris: args.add_uris }),
+          ...(args.connection === undefined ? {} : { connection: args.connection }),
+        }, binding(ownerId, "connector_spotify_update_playlist", api));
+        return success(result, { id: result.id, added: result.added });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
   return defineExtension({
     name: "connectors",
     tools: [list, repositories, issues, issue, search, message,
@@ -1010,7 +1587,14 @@ export function createConnectorExtension(service: ConnectorService, ownerId: str
       linearCreateIssue, linearUpdateIssue, linearComment,
       notionCreatePage, notionAppend,
       calendarCreateEvent, calendarUpdateEvent,
-      driveCreateFile, driveUpdateFile].map(governed),
+      driveCreateFile, driveUpdateFile,
+      feishuChats, feishuMessages, feishuSend, feishuUpdateMessage,
+      feishuReadDoc, feishuCreateDoc, feishuUpdateDoc,
+      feishuEvents, feishuCreateEvent, feishuUpdateEvent,
+      slackChannels, slackMessages, slackSend, slackUpdate, slackDelete,
+      discordGuilds, discordChannels, discordMessages, discordSend, discordUpdate, discordDelete,
+      spotifySearch, spotifyPlayback, spotifyControl, spotifyPlaylists,
+      spotifyCreatePlaylist, spotifyUpdatePlaylist].map(governed),
     // Refreshed before every model request by the harness, so a status change needs no restart.
     sections: [{
       key: "connectors",

@@ -32,6 +32,8 @@ tags:
   - name: messages
   - name: models
   - name: connectors
+  - name: mcp
+  - name: skills
   - name: events
 paths:
   /api/v1/health:
@@ -961,6 +963,472 @@ paths:
           content:
             text/html:
               schema: { type: string }
+  /api/v1/connectors/{provider}/oauth-config:
+    get:
+      tags: [connectors]
+      operationId: getConnectorOAuthConfig
+      summary: Read the masked OAuth app configuration for a provider
+      description: |
+        Returns whether a client id/secret is configured and where it comes
+        from (`stored` = encrypted file written by PUT, `env` = secret files or
+        environment, `none`). The client secret is never returned.
+        `callbackUrl` is the value to paste into the provider's OAuth app
+        settings; when `CONNECTOR_OAUTH_REDIRECT_BASE_URL` is unset it defaults
+        to the loopback listener of this server.
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/ConnectorProvider"
+      responses:
+        "200":
+          description: Masked OAuth app configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorOAuthConfigResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          description: Connectors are disabled on this server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      tags: [connectors]
+      operationId: putConnectorOAuthConfig
+      summary: Store an OAuth app client id/secret for a provider
+      description: |
+        Encrypts and persists the OAuth app credentials in the server data
+        directory (`0600`). Stored credentials take precedence over secret
+        files and environment variables for every future OAuth flow and token
+        refresh. `callbackBaseUrl`, when given, must be an `https` origin or a
+        loopback `http` origin.
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/ConnectorProvider"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConnectorOAuthConfigPut"
+      responses:
+        "200":
+          description: Stored; returns the masked configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorOAuthConfigResponse"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          description: Connectors are disabled on this server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/connectors/{provider}/oauth/complete:
+    post:
+      tags: [connectors]
+      operationId: completeConnectorOAuth
+      summary: Finish OAuth by pasting the browser callback URL
+      description: |
+        Fallback for self-hosted setups without a public callback domain. The
+        client pastes the full URL the browser was redirected to; the server
+        extracts `code` and `state` and runs the same token exchange as
+        `GET /api/v1/connectors/oauth/callback`. `{ code, state }` as separate
+        fields is also accepted.
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/ConnectorProvider"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConnectorOAuthCompleteRequest"
+      responses:
+        "200":
+          description: Authorization completed; returns the connection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorOAuthCompleteResponse"
+        "400":
+          description: The callback URL is missing code/state or the state is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          description: Provider token exchange failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Connectors are disabled on this server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/mcp/servers:
+    get:
+      tags: [mcp]
+      operationId: listMcpServers
+      summary: List MCP servers with live status and masked configuration
+      description: |
+        Live registry view plus config echo for file-managed entries. Header
+        values are masked as `"***"` and env returns key names only; secrets
+        are never returned. `managed: false` marks host-injected entries
+        (e.g. the connector proxy) that cannot be edited through this API.
+      responses:
+        "200":
+          description: MCP server summaries.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpServerListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      tags: [mcp]
+      operationId: createMcpServer
+      summary: Add an MCP server to mcp.json and hot-reload it
+      description: |
+        Validates the entry, writes `DATA_DIR/mcp.json` atomically (`0600`),
+        applies the live registry diff, broadcasts `mcp.changed`, then returns
+        the new summary and the full list. `${ENV_VAR}` references in url,
+        headers and env values are stored verbatim and resolved at spawn time.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/McpServerInput"
+      responses:
+        "201":
+          description: Created and hot-reloaded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpServerMutationResponse"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: A managed or host server with this name already exists.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Config persisted but the hot reload failed (`MCP_RELOAD_FAILED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: MCP management is disabled on this server (`MCP_DISABLED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/mcp/servers/{name}:
+    patch:
+      tags: [mcp]
+      operationId: updateMcpServer
+      summary: Partially update an mcp.json server and hot-reload it
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/McpServerInput"
+      responses:
+        "200":
+          description: Updated and hot-reloaded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpServerMutationResponse"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: The entry is host-managed (`MCP_SERVER_EXTERNAL`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: No managed server with this name.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Config persisted but the hot reload failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: MCP management is disabled on this server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [mcp]
+      operationId: deleteMcpServer
+      summary: Remove an mcp.json server, disconnect it and hot-reload
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"
+      responses:
+        "200":
+          description: Removed and hot-reloaded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpServerDeleteResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: The entry is host-managed (`MCP_SERVER_EXTERNAL`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: No managed server with this name.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Config persisted but the hot reload failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: MCP management is disabled on this server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/mcp/servers/import:
+    post:
+      tags: [mcp]
+      operationId: importMcpServers
+      summary: Import standard mcp JSON config and hot-reload
+      description: |
+        Accepts `{"rawJson": "..."}` where rawJson is a standard
+        `{"mcpServers": {...}}`, `{"servers": {...}}`, a `servers` array or a
+        bare name-to-entry map. `type` normalizes to `transport`, `sse` to
+        `http`, `oauth` to `auth`. Existing managed names are overwritten;
+        host-managed names are refused.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [rawJson]
+              properties:
+                rawJson: { type: string }
+      responses:
+        "200":
+          description: Imported entries merged and hot-reloaded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpServerImportResponse"
+        "400":
+          description: The JSON could not be parsed or no valid entries were found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "502":
+          description: Config persisted but the hot reload failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: MCP management is disabled on this server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/mcp/servers/test:
+    post:
+      tags: [mcp]
+      operationId: testMcpServer
+      summary: Dry-run connectivity probe for a candidate server config
+      description: |
+        Does not persist anything. `http` entries are probed with a short
+        request; `stdio` entries check that the command resolves to an
+        executable on the server PATH.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/McpServerInput"
+      responses:
+        "200":
+          description: Probe result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpServerTestResponse"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          description: MCP management is disabled on this server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/skills:
+    get:
+      tags: [skills]
+      operationId: listSkills
+      summary: List installed skills
+      responses:
+        "200":
+          description: Skill index state and summaries.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/skills/reload:
+    post:
+      tags: [skills]
+      operationId: reloadSkills
+      summary: Rescan the skills directory and hot-reload the index
+      description: |
+        Skills deployed by the agent mid-session become available to the next
+        turn without a restart. Broadcasts `skills.changed`.
+      responses:
+        "200":
+          description: Reloaded index.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          description: The skills index is disabled (`SKILLS_DISABLED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/skills/{name}:
+    get:
+      tags: [skills]
+      operationId: getSkill
+      summary: Read one skill's SKILL.md body and file list
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-z0-9][a-z0-9-]{0,63}$"
+      responses:
+        "200":
+          description: Skill detail.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillDetailResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          description: The skills index is disabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [skills]
+      operationId: deleteSkill
+      summary: Remove a skill directory and hot-reload the index
+      description: |
+        The name must match the skill name shape and its realpath must stay
+        inside the skills root; symlinks escaping the root are refused.
+        Broadcasts `skills.changed`.
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-z0-9][a-z0-9-]{0,63}$"
+      responses:
+        "200":
+          description: Deleted and index reloaded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SkillDeleteResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          description: The skills index is disabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /api/v1/events:
     get:
       tags: [events]
@@ -1734,7 +2202,7 @@ components:
               enum: [immediate, next_request]
     ConnectorProvider:
       type: string
-      enum: [github, gmail, outlook, linear, notion, google_calendar, google_drive, mcp_stdio]
+      enum: [github, gmail, outlook, linear, notion, google_calendar, google_drive, feishu, slack, discord, spotify, mcp_stdio]
     ConnectorStatus:
       type: string
       enum: [pending, connected, error, revoked]
@@ -1756,7 +2224,8 @@ components:
           type: array
           description: >-
             Model tool names this provider can expose. Read tools are governed as read; the
-            create/send/update tools are governed as write. No delete tool exists.
+            create/send/update tools are governed as write. The only delete
+            tools are the declared message deletes on slack and discord.
           items: { type: string }
     ConnectorConnection:
       type: object
@@ -1801,8 +2270,7 @@ components:
       required: [provider, slug]
       properties:
         provider:
-          type: string
-          enum: [github, gmail, mcp_stdio]
+          $ref: "#/components/schemas/ConnectorProvider"
         slug:
           type: string
           pattern: "^[a-z0-9][a-z0-9_-]{0,47}$"
@@ -1832,6 +2300,211 @@ components:
         url:
           type: string
           format: uri
+    ConnectorOAuthConfigResponse:
+      type: object
+      additionalProperties: false
+      required: [provider, configured, source, clientId, hasClientSecret, callbackUrl]
+      properties:
+        provider:
+          $ref: "#/components/schemas/ConnectorProvider"
+        configured: { type: boolean }
+        source:
+          type: string
+          enum: [stored, env, none]
+        clientId:
+          type: [string, "null"]
+        hasClientSecret: { type: boolean }
+        callbackUrl:
+          type: string
+          format: uri
+    ConnectorOAuthConfigPut:
+      type: object
+      additionalProperties: false
+      required: [clientId]
+      properties:
+        clientId: { type: string, minLength: 1 }
+        clientSecret:
+          type: string
+          description: Stored encrypted; never echoed back.
+        callbackBaseUrl:
+          type: string
+          description: https origin or loopback http origin; overrides the env redirect base.
+    ConnectorOAuthCompleteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        callbackUrl:
+          type: string
+          description: Full URL the browser landed on; code and state are extracted server-side.
+        code: { type: string }
+        state: { type: string }
+    ConnectorOAuthCompleteResponse:
+      type: object
+      additionalProperties: false
+      required: [connection]
+      properties:
+        connection:
+          $ref: "#/components/schemas/ConnectorConnection"
+    McpServerSummary:
+      type: object
+      additionalProperties: false
+      required: [name, transport, hasOAuth, authStatus, available, toolCount, managed]
+      properties:
+        name: { type: string }
+        transport:
+          type: string
+          enum: [stdio, http]
+        url: { type: string }
+        command: { type: string }
+        args:
+          type: array
+          items: { type: string }
+        headers:
+          type: object
+          additionalProperties: { type: string }
+          description: Header names with every value masked as "***".
+        envKeys:
+          type: array
+          items: { type: string }
+          description: Environment variable names only; values are never returned.
+        hasOAuth: { type: boolean }
+        authStatus:
+          type: string
+          enum: [none, authorized, auth_required]
+        available: { type: boolean }
+        toolCount: { type: integer }
+        managed:
+          type: boolean
+          description: false for host-injected entries (connector proxy); they refuse mutation.
+        redirectPort: { type: integer }
+        callbackUrl: { type: string }
+        lastErrorCode: { type: string }
+    McpServerListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/McpServerSummary"
+    McpServerInput:
+      type: object
+      additionalProperties: false
+      required: [name, transport]
+      properties:
+        name:
+          type: string
+          pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"
+        transport:
+          type: string
+          enum: [stdio, http]
+        url: { type: string }
+        command: { type: string }
+        args:
+          type: array
+          items: { type: string }
+        headers:
+          type: object
+          additionalProperties: { type: string }
+        env:
+          type: object
+          additionalProperties: { type: string }
+        oauth:
+          type: object
+          additionalProperties: false
+          properties:
+            authorizeUrl: { type: string }
+            tokenUrl: { type: string }
+            clientId: { type: string }
+            scopes:
+              type: array
+              items: { type: string }
+    McpServerMutationResponse:
+      type: object
+      additionalProperties: false
+      required: [server, items]
+      properties:
+        server:
+          $ref: "#/components/schemas/McpServerSummary"
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/McpServerSummary"
+    McpServerDeleteResponse:
+      type: object
+      additionalProperties: false
+      required: [deleted, name, items]
+      properties:
+        deleted: { type: boolean }
+        name: { type: string }
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/McpServerSummary"
+    McpServerImportResponse:
+      type: object
+      additionalProperties: false
+      required: [imported, items]
+      properties:
+        imported:
+          type: array
+          items: { type: string }
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/McpServerSummary"
+    McpServerTestResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, latencyMs]
+      properties:
+        ok: { type: boolean }
+        latencyMs: { type: integer }
+        toolCount: { type: integer }
+        message: { type: string }
+    SkillSummary:
+      type: object
+      additionalProperties: false
+      required: [name, description, files, updatedAt]
+      properties:
+        name: { type: string }
+        description: { type: string }
+        files:
+          type: array
+          items: { type: string }
+        updatedAt:
+          type: [string, "null"]
+    SkillListResponse:
+      type: object
+      additionalProperties: false
+      required: [enabled, dir, items]
+      properties:
+        enabled: { type: boolean }
+        dir: { type: string }
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillSummary"
+    SkillDetailResponse:
+      allOf:
+        - $ref: "#/components/schemas/SkillSummary"
+        - type: object
+          additionalProperties: false
+          required: [body]
+          properties:
+            body: { type: string }
+    SkillDeleteResponse:
+      type: object
+      additionalProperties: false
+      required: [deleted, name, items]
+      properties:
+        deleted: { type: boolean }
+        name: { type: string }
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillSummary"
     SseEvent:
       description: |
         Discriminated by the SSE `event:` name. `data` is JSON.
@@ -2048,6 +2721,34 @@ components:
                 slug: { type: string }
                 tool: { type: string }
                 requestId: { type: string }
+        - type: object
+          additionalProperties: false
+          required: [event, data]
+          properties:
+            event: { type: string, const: mcp.changed }
+            data:
+              type: object
+              additionalProperties: false
+              required: [changed]
+              description: |
+                Sent after an mcp.json write + hot reload; clients re-read
+                `GET /api/v1/mcp/servers`.
+              properties:
+                changed:
+                  type: array
+                  items: { type: string }
+        - type: object
+          additionalProperties: false
+          required: [event, data]
+          properties:
+            event: { type: string, const: skills.changed }
+            data:
+              type: object
+              description: |
+                Sent after a skills index reload or a skill removal; clients
+                re-read `GET /api/v1/skills`.
+              properties:
+                deleted: { type: string }
         - type: object
           additionalProperties: false
           required: [event, data]

@@ -16,6 +16,42 @@ export type McpServerSummary = {
   redirectPort?: number;
   callbackUrl?: string;
   lastErrorCode?: string;
+  /** true = 配置来自 mcp.json，可编辑/删除；false = 内置托管条目（如 connector 代理）。 */
+  managed?: boolean;
+  command?: string;
+  args?: string[];
+  /** header 值已脱敏为 "***"。 */
+  headers?: Record<string, string>;
+  envKeys?: string[];
+};
+
+/** 创建/更新 MCP 服务的输入；与后端 mcp.json 条目形状一致。 */
+export type McpServerInput = {
+  name: string;
+  transport: "stdio" | "http";
+  url?: string;
+  command?: string;
+  args?: string[];
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+  oauth?: { authorizeUrl?: string; tokenUrl?: string; clientId?: string; scopes?: string[] };
+};
+
+export type McpServerMutationResult = {
+  server: McpServerSummary;
+  items: McpServerSummary[];
+};
+
+export type McpImportResult = {
+  imported: string[];
+  items: McpServerSummary[];
+};
+
+export type McpTestResult = {
+  ok: boolean;
+  latencyMs: number;
+  toolCount?: number;
+  message?: string;
 };
 
 export type McpServersResponse = {
@@ -54,6 +90,11 @@ const MCP_ERROR_TEXT: Record<string, string> = {
   MCP_OAUTH_REDIRECT_INVALID: "回调链接无效，请完整复制浏览器地址栏中的回调 URL",
   MCP_OAUTH_CANCELLED: "授权已被取消或拒绝",
   MCP_OAUTH_FAILED: "MCP 授权令牌交换失败，请重试",
+  MCP_DISABLED: "服务端未启用 MCP 管理能力",
+  MCP_CONFIG_INVALID: "MCP 配置校验失败，请检查名称、协议与必填字段",
+  MCP_SERVER_EXISTS: "同名 MCP 服务已存在",
+  MCP_SERVER_EXTERNAL: "该服务由系统托管，不能通过此接口修改",
+  MCP_RELOAD_FAILED: "配置已保存，但热重载失败，请查看服务端日志",
 };
 
 export function mcpOAuthErrorText(
@@ -139,4 +180,48 @@ export async function completeMcpOAuth(
       body: JSON.stringify(payload),
     },
   );
+}
+
+export async function createMcpServer(
+  input: McpServerInput,
+): Promise<McpServerMutationResult> {
+  return mcpFetch<McpServerMutationResult>("/api/v1/mcp/servers", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateMcpServer(
+  name: string,
+  input: Partial<McpServerInput> & { name?: string },
+): Promise<McpServerMutationResult> {
+  return mcpFetch<McpServerMutationResult>(
+    `/api/v1/mcp/servers/${encodeURIComponent(name)}`,
+    { method: "PATCH", body: JSON.stringify(input) },
+  );
+}
+
+export async function deleteMcpServer(
+  name: string,
+): Promise<{ deleted: boolean; name: string; items: McpServerSummary[] }> {
+  return mcpFetch<{ deleted: boolean; name: string; items: McpServerSummary[] }>(
+    `/api/v1/mcp/servers/${encodeURIComponent(name)}`,
+    { method: "DELETE" },
+  );
+}
+
+/** 标准 `{"mcpServers": {...}}` / `{"servers": {...}}` / 顶层 map 的 JSON 粘贴导入。 */
+export async function importMcpServers(rawJson: string): Promise<McpImportResult> {
+  return mcpFetch<McpImportResult>("/api/v1/mcp/servers/import", {
+    method: "POST",
+    body: JSON.stringify({ rawJson }),
+  });
+}
+
+/** dry-run 连通性探测，不落盘。 */
+export async function testMcpServer(input: McpServerInput): Promise<McpTestResult> {
+  return mcpFetch<McpTestResult>("/api/v1/mcp/servers/test", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
 }

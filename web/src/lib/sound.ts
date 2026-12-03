@@ -3,9 +3,9 @@ import { useSoundStore } from "@/store/sound";
 /**
  * 本地合成提示音（Web Audio），不加载外网音频，也不使用任何现成音效文件。
  *
- * - attention：水滴感单音（凭证请求）
- * - success：两声上行短音（授权/提交完成）
- * - error：低音下行（连接或提交失败）
+ * - attention：高辨识度三连清脆铃音（审批/接管/提醒）
+ * - success：清脆上升双音叮咚（回复完成）
+ * - error：清晰双低音提示（失败/告警）
  *
  * 浏览器要求首次用户手势后才能出声；App 挂载时调用 initAudioUnlock()，
  * 在第一次 pointerdown / keydown / touchstart 时创建并 resume AudioContext。
@@ -86,7 +86,7 @@ function tone(
   amp.gain.setValueAtTime(0.0001, options.startAt);
   amp.gain.exponentialRampToValueAtTime(
     options.gain,
-    options.startAt + 0.012,
+    options.startAt + 0.008,
   );
   amp.gain.exponentialRampToValueAtTime(
     0.0001,
@@ -97,6 +97,25 @@ function tone(
   amp.connect(ctx.destination);
   oscillator.start(options.startAt);
   oscillator.stop(options.startAt + options.duration + 0.02);
+}
+
+/**
+ * 多谐波铃声：基音 + 柔和二次/三次泛音，快起音、清脆衰减包络。
+ * 泛音比例克制（0.42 / 0.2），保证辨识度同时不刺耳。
+ */
+function bell(
+  ctx: AudioContext,
+  options: {
+    frequency: number;
+    startAt: number;
+    duration: number;
+    gain: number;
+  },
+): void {
+  const { frequency, startAt, duration, gain } = options;
+  tone(ctx, { frequency, startAt, duration, gain });
+  tone(ctx, { frequency: frequency * 2, startAt, duration: duration * 0.82, gain: gain * 0.42 });
+  tone(ctx, { frequency: frequency * 3, startAt, duration: duration * 0.55, gain: gain * 0.2 });
 }
 
 export function playCue(cue: SoundCue): void {
@@ -114,50 +133,22 @@ export function playCue(cue: SoundCue): void {
 
   switch (cue) {
     case "attention": {
-      // 清脆双音提醒：用于敏感审批、定时提醒与凭据授权（高辨识度但不刺耳）。
-      tone(ctx, {
-        frequency: 987.77, // B5
-        startAt: now,
-        duration: 0.13,
-        gain: 0.14,
-      });
-      tone(ctx, {
-        frequency: 1318.51, // E6
-        startAt: now + 0.11,
-        duration: 0.22,
-        gain: 0.14,
-      });
+      // 高辨识度三连清脆铃音（0.55s）：用于敏感审批、定时提醒与凭据授权。
+      bell(ctx, { frequency: 987.77, startAt: now, duration: 0.16, gain: 0.3 }); // B5
+      bell(ctx, { frequency: 1174.66, startAt: now + 0.16, duration: 0.16, gain: 0.32 }); // D6
+      bell(ctx, { frequency: 1567.98, startAt: now + 0.32, duration: 0.23, gain: 0.36 }); // G6
       break;
     }
     case "success": {
-      // 柔和短促水滴音：用于回复完成、子任务结束与操作成功。
-      tone(ctx, {
-        frequency: 1180,
-        endFrequency: 780,
-        startAt: now,
-        duration: 0.14,
-        gain: 0.11,
-      });
-      tone(ctx, {
-        frequency: 1560,
-        endFrequency: 1320,
-        startAt: now + 0.025,
-        duration: 0.07,
-        gain: 0.04,
-        type: "triangle",
-      });
+      // 清脆上升双音叮咚（0.35s）：用于回复完成、子任务结束与操作成功。
+      bell(ctx, { frequency: 880, startAt: now, duration: 0.16, gain: 0.3 }); // A5
+      bell(ctx, { frequency: 1318.51, startAt: now + 0.13, duration: 0.22, gain: 0.34 }); // E6
       break;
     }
     case "error": {
-      // 温和低音提示：用于失败与告警。
-      tone(ctx, {
-        frequency: 220,
-        endFrequency: 165,
-        startAt: now,
-        duration: 0.26,
-        gain: 0.13,
-        type: "triangle",
-      });
+      // 清晰双低音提示（0.35s）：用于失败与告警。
+      bell(ctx, { frequency: 220, startAt: now, duration: 0.15, gain: 0.32 }); // A3
+      bell(ctx, { frequency: 164.81, startAt: now + 0.17, duration: 0.18, gain: 0.34 }); // E3
       break;
     }
   }

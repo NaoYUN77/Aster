@@ -4,6 +4,7 @@ import type { EventHub } from "../http/events.js";
 import { BrokerClient } from "./broker-client.js";
 import { migrateLocalCredentials, type MigrationResult } from "./migrate.js";
 import { ConnectorOAuth } from "./oauth.js";
+import { ConnectorOAuthApps, type OAuthAppWriter } from "./oauth-apps.js";
 import { CfSecretProvider, FileSecretProvider, type SecretProvider } from "./secrets.js";
 import { ConnectorService } from "./service.js";
 import { ConnectorStore } from "./store.js";
@@ -39,10 +40,11 @@ export function openConnectors(options: OpenConnectorsOptions): OpenConnectorsRe
   const store = new ConnectorStore(join(options.dataDir, "connectors.sqlite"), {
     ...(options.now === undefined ? {} : { now: options.now }),
   });
-  const { secrets, vault } = backends(options.config, store, options);
+  const { secrets, apps, vault } = backends(options.config, store, options);
   const oauth = new ConnectorOAuth({
     secrets,
     config: options.config,
+    apps,
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     ...(options.now === undefined ? {} : { now: options.now }),
   });
@@ -53,6 +55,7 @@ export function openConnectors(options: OpenConnectorsOptions): OpenConnectorsRe
     config: options.config,
     ownerId: options.ownerId,
     dataDir: options.dataDir,
+    apps,
     ...(options.hub === undefined ? {} : { hub: options.hub }),
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     ...(options.now === undefined ? {} : { now: options.now }),
@@ -72,17 +75,20 @@ function backends(
   config: ConnectorsConfig,
   store: ConnectorStore,
   options: OpenConnectorsOptions,
-): { readonly secrets: SecretProvider; readonly vault: TokenVault } {
+): { readonly secrets: SecretProvider; readonly apps: OAuthAppWriter; readonly vault: TokenVault } {
+  const appsPath = join(options.dataDir, "connector-oauth-apps.json");
   if (config.secretBackend === "file") {
     const secrets = new FileSecretProvider(config.secretDir);
+    const apps = new ConnectorOAuthApps({ path: appsPath, secrets });
     const vault = new LocalTokenVault({
       store,
       secrets,
       config,
+      apps,
       ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
       ...(options.now === undefined ? {} : { now: options.now }),
     });
-    return { secrets, vault };
+    return { secrets, apps, vault };
   }
   const broker = config.broker;
   if (broker === undefined) {
@@ -98,8 +104,12 @@ function backends(
   });
   const clock = options.now;
   const nowMs = clock === undefined ? undefined : () => clock().getTime();
+  const secrets = new CfSecretProvider({ client, ...(nowMs === undefined ? {} : { now: nowMs }) });
   return {
-    secrets: new CfSecretProvider({ client, ...(nowMs === undefined ? {} : { now: nowMs }) }),
+    secrets,
+    // The app file stays local even in broker mode: it is encrypted under the broker-held master
+    // key, so the self-hosted OAuth-app override works identically on both backends.
+    apps: new ConnectorOAuthApps({ path: appsPath, secrets }),
     vault: new BrokerTokenVault({ client, ...(nowMs === undefined ? {} : { now: nowMs }) }),
   };
 }

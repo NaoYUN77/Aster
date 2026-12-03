@@ -13,6 +13,7 @@ import { CodingTools, createCodingTools, type ImageProcessor } from "@earendil-w
 import { resolveProviderConfigPath, type MemoryConfig, type readConfig } from "./config.js";
 import { ConfigurationError, errorCode, StateError } from "./errors.js";
 import { connectMcp, type McpHost } from "./mcp.js";
+import { McpManager } from "./mcp-manager.js";
 import { McpOAuthService } from "./mcp-oauth-service.js";
 import { createSkillsExtension, type SkillIndex, type SkillSummary } from "./skills.js";
 import { readMcpConfig, type McpFileConfig, type McpServerConfig } from "./mcp-config.js";
@@ -51,7 +52,7 @@ import { createReminderExtension, type ReminderStore } from "./reminders.js";
 import { NO_REPORT, type RoutineDelivery, type RoutineRunRequest } from "./routines/protocol.js";
 import { createToolRegistry, personalTools, type ToolAuthority } from "./tools.js";
 import { bindDurableApprovals, createDurableApprovalGateExtension, type ApprovalService } from "./approvals/index.js";
-import type { EventHub } from "./http/events.js";
+import type { EventHub, SseEventName } from "./http/events.js";
 import { attachLiveStreamBridge, type LiveStreamBridge } from "./http/live-stream.js";
 import { createSubagentExtension, SubagentManager } from "./subagents/index.js";
 import type {
@@ -737,6 +738,40 @@ export async function openAgent(
       replaceSubagentExtension(reconnected.summaryExtension);
       return { toolCount: reconnected.toolCount };
     },
+  });
+  /**
+   * Runtime MCP CRUD. `applyConfig` returns extension deltas; installing them keeps the registry
+   * and the sub-agent tool surface identical to a fresh boot, while removed server extensions are
+   * uninstalled from both.
+   */
+  const mcpManager = new McpManager({
+    configPath: config.mcpConfigPath,
+    explicit: config.mcpConfigExplicit,
+    host: mcp,
+    oauth: mcpOAuth,
+    extraServers: options.mcpServers ?? [],
+    applyExtensions: (result) => {
+      for (const { extension } of result.installed) {
+        registry.install(extension);
+        replaceSubagentExtension(extension);
+      }
+      for (const extName of result.removedExtensions) {
+        registry.uninstall({ name: extName } as Extension);
+        const idx = subagentExtensions.findIndex((existing) => existing.name === extName);
+        if (idx >= 0) subagentExtensions.splice(idx, 1);
+      }
+      if (result.summaryExtension !== undefined) {
+        registry.install(result.summaryExtension);
+        replaceSubagentExtension(result.summaryExtension);
+      }
+      if (result.toolSearchExtension !== undefined) {
+        registry.install(result.toolSearchExtension);
+        replaceSubagentExtension(result.toolSearchExtension);
+      }
+    },
+    ...(options.hub === undefined
+      ? {}
+      : { broadcast: (event: SseEventName, data: unknown) => options.hub!.broadcast(event, data) }),
   });
   // Ensure `tool_search` is installed whenever any deferred tool exists (e.g. built-in connectors
   // even when no MCP servers are connected), without duplicating MCP's own `tool-search` extension.
@@ -1448,6 +1483,8 @@ export async function openAgent(
       ...(subagents === undefined ? {} : { subagents }),
       /** Two-phase MCP OAuth manager & live server status/reconnect service. */
       mcpOAuth,
+      /** Runtime MCP server CRUD: writes mcp.json and hot-reloads the host behind one lock. */
+      mcpManager,
       /** Latest real-time streaming/tool snapshot from `pi.live` (when an EventHub is attached). */
       liveSnapshot: () => liveBridge?.current() ?? null,
       /** Read-only durable transcript access for the web adapter. */

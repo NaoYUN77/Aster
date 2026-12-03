@@ -24,6 +24,10 @@ const PROVIDER_NAMES: Record<ConnectorId, string> = {
   notion: "Notion",
   google_calendar: "Google Calendar",
   google_drive: "Google Drive",
+  feishu: "飞书",
+  slack: "Slack",
+  discord: "Discord",
+  spotify: "Spotify",
 };
 
 const provider = (
@@ -98,6 +102,10 @@ describe("mapConnectorList", () => {
       "notion",
       "google_calendar",
       "google_drive",
+      "feishu",
+      "slack",
+      "discord",
+      "spotify",
     ]);
     expect(mapped[0]).toMatchObject({
       status: "connected",
@@ -173,7 +181,7 @@ describe("mapConnectorList", () => {
       ],
     });
 
-    expect(mapped.slice(4)).toMatchObject([
+    expect(mapped.slice(4, 7)).toMatchObject([
       {
         id: "notion",
         name: "Notion",
@@ -230,8 +238,8 @@ describe("mapConnectorList", () => {
       ],
     });
 
-    // 只展示七个可管理的 provider；mcp_stdio 不展示。
-    expect(mapped).toHaveLength(7);
+    // 只展示十一个可管理的 provider；mcp_stdio 不展示。
+    expect(mapped).toHaveLength(11);
     expect(mapped.every((item) => item.status === "disconnected")).toBe(true);
   });
 });

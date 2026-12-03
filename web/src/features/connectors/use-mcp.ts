@@ -4,11 +4,20 @@ import { toApiError } from "@/api/errors";
 import {
   MCP_SERVERS_QUERY_ROOT,
   completeMcpOAuth,
+  createMcpServer,
+  deleteMcpServer,
+  importMcpServers,
   listMcpServers,
   mcpOAuthErrorText,
   startMcpOAuth,
+  testMcpServer,
+  updateMcpServer,
+  type McpImportResult,
+  type McpServerInput,
+  type McpServerMutationResult,
   type McpSignInCompleteResult,
   type McpSignInStartResult,
+  type McpTestResult,
 } from "@/api/mcp";
 import { openAuthUrl } from "@/lib/open-auth-url";
 import { playCue } from "@/lib/sound";
@@ -96,5 +105,78 @@ export function useCompleteMcpOAuth() {
       const apiError = toApiError(error);
       toast.error(mcpOAuthErrorText(apiError.code, apiError.message));
     },
+  });
+}
+
+function toastMcpError(error: unknown): void {
+  const apiError = toApiError(error);
+  playCue("error");
+  toast.error(mcpOAuthErrorText(apiError.code, apiError.message));
+}
+
+export function useSaveMcpServer() {
+  const queryClient = useQueryClient();
+  const baseUrl = useConnectionStore((state) => state.baseUrl);
+
+  return useMutation({
+    mutationFn: ({
+      originalName,
+      input,
+      isEdit,
+    }: {
+      originalName: string | null;
+      input: McpServerInput;
+      isEdit: boolean;
+    }): Promise<McpServerMutationResult> =>
+      isEdit && originalName !== null
+        ? updateMcpServer(originalName, input)
+        : createMcpServer(input),
+    onSuccess: (result) => {
+      playCue("success");
+      toast.success(`${result.server.name} 已保存并热重载`);
+      void queryClient.invalidateQueries({ queryKey: mcpServersQueryKey(baseUrl) });
+    },
+    onError: toastMcpError,
+  });
+}
+
+export function useDeleteMcpServer() {
+  const queryClient = useQueryClient();
+  const baseUrl = useConnectionStore((state) => state.baseUrl);
+
+  return useMutation({
+    mutationFn: (name: string) => deleteMcpServer(name),
+    onSuccess: (result) => {
+      playCue("success");
+      toast.success(`${result.name} 已移除并断开`);
+      void queryClient.invalidateQueries({ queryKey: mcpServersQueryKey(baseUrl) });
+    },
+    onError: toastMcpError,
+  });
+}
+
+export function useImportMcpServers() {
+  const queryClient = useQueryClient();
+  const baseUrl = useConnectionStore((state) => state.baseUrl);
+
+  return useMutation({
+    mutationFn: (rawJson: string): Promise<McpImportResult> =>
+      importMcpServers(rawJson),
+    onSuccess: (result) => {
+      playCue("success");
+      toast.success(`已导入 ${result.imported.length} 个 MCP 服务`, {
+        description: result.imported.join("、"),
+      });
+      void queryClient.invalidateQueries({ queryKey: mcpServersQueryKey(baseUrl) });
+    },
+    onError: toastMcpError,
+  });
+}
+
+/** dry-run 探测；不 toast（结果直接渲染在弹窗内）。 */
+export function useTestMcpServer() {
+  return useMutation({
+    mutationFn: (input: McpServerInput): Promise<McpTestResult> =>
+      testMcpServer(input),
   });
 }
