@@ -52,6 +52,7 @@ import {
   REVISION_BLOCK_CLOSE,
   REVISION_BLOCK_OPEN,
   renderBaseline,
+  softContextCapOf,
   WorkingStateSchema,
   type ContextPlan,
   type CycleBoundary,
@@ -387,9 +388,13 @@ export function blockUsage(input: {
 function limits(input: PlanInput): ContextPlan["budget"] {
   return {
     inputTokens: input.inputTokens,
-    // The SDK's own thresholds, derived once here rather than configured a second time.
+    // The SDK's own thresholds, derived once here rather than configured a second time; the
+    // background line carries the same soft cap `compactionThresholds` applies.
     blockingLimit: Math.max(1, input.contextWindow - input.reserveTokens),
-    backgroundLimit: Math.max(0, input.contextWindow - input.reserveTokens - input.budget.backgroundTargetTokens),
+    backgroundLimit: Math.max(0, Math.min(
+      input.contextWindow - input.reserveTokens - input.budget.backgroundTargetTokens,
+      softContextCapOf(input.budget),
+    )),
   };
 }
 

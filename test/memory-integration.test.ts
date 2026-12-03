@@ -119,9 +119,11 @@ test("07-F: memory configuration defaults, overrides and invalid values", () => 
     MEMORY_EVALUATE_AFTER_USER_TURNS: "5",
     MEMORY_TIMEZONE: "Asia/Shanghai",
     MEMORY_RESERVE_TOKENS: "8192",
+    MEMORY_SOFT_CONTEXT_CAP_TOKENS: "32768",
   });
   assert.equal(custom.enabled, true);
   assert.equal(custom.budget.evaluateAfterUserTurns, 5);
+  assert.equal(custom.budget.softContextCapTokens, 32_768);
   assert.equal(custom.timezone, "Asia/Shanghai");
   assert.equal(custom.reserveTokens, 8192);
 
@@ -130,6 +132,8 @@ test("07-F: memory configuration defaults, overrides and invalid values", () => 
     { MEMORY_EVALUATE_AFTER_USER_TURNS: "1001" },
     { MEMORY_SNAPSHOT_TOKENS: "abc" },
     { MEMORY_RESERVE_TOKENS: "0" },
+    { MEMORY_SOFT_CONTEXT_CAP_TOKENS: "100" },
+    { MEMORY_SOFT_CONTEXT_CAP_TOKENS: "abc" },
     { MEMORY_TIMEZONE: "Mars/Olympus" },
   ];
   for (const env of invalid) {

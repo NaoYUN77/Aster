@@ -105,6 +105,7 @@ import {
   MEMORY_SCHEMA_VERSION,
   MemoryBudgetSchema,
   MemoryError,
+  softContextCapOf,
   WORKING_ANCHOR_KIND,
   WorkingDoc,
   type CycleSnapshot,
@@ -366,11 +367,13 @@ export async function readCompactionTurnCount(
 // ---------------------------------------------------------------------------
 
 /**
- * The native compaction settings derived from the one budget schema (§10): the background target
- * and the verbatim tail come from the budget, the reserve is the caller's answer room. When a
- * `contextWindow` is given, the window relations are validated — the background threshold must
- * stay below the blocking threshold and the verbatim tail must fit under it — and an impossible
- * combination is an explicit `MemoryError`, never a silently clamped policy.
+ * The native compaction settings derived from the one budget schema (§10): the verbatim tail and
+ * the reserve come from the budget and the caller, and `backgroundTokens` — the SDK's distance
+ * below blocking — lands the native background trigger exactly on `compactionThresholds`'s
+ * (possibly soft-capped) background line, so the SDK and `evaluateCompaction` agree on one line.
+ * When a `contextWindow` is given, the window relations are validated — the background threshold
+ * must stay below the blocking threshold and the verbatim tail must fit under it — and an
+ * impossible combination is an explicit `MemoryError`, never a silently clamped policy.
  */
 export function nativeCompactionPolicy(
   budget: MemoryBudget,
@@ -381,6 +384,9 @@ export function nativeCompactionPolicy(
   if (!Number.isInteger(reserveTokens) || reserveTokens <= 0) {
     throw new MemoryError("invalid-input", "reserveTokens must be a positive integer", { detail: { reserveTokens } });
   }
+  // Without a known window there is no blocking line to measure from; the raw target is the only
+  // distance available. With one, the distance is derived so the trigger sits on the capped line.
+  let backgroundTokens = budget.backgroundTargetTokens;
   if (contextWindow !== undefined) {
     if (!Number.isInteger(contextWindow) || contextWindow <= reserveTokens) {
       throw new MemoryError("budget-exceeded", "The context window leaves no room beyond the reserve", {
@@ -398,23 +404,29 @@ export function nativeCompactionPolicy(
         detail: { recentVerbatimTokens: budget.recentVerbatimTokens, blocking },
       });
     }
+    backgroundTokens = blocking - background;
   }
   return {
     enabled: true,
     reserveTokens,
     keepRecentTokens: budget.recentVerbatimTokens,
-    backgroundTokens: budget.backgroundTargetTokens,
+    backgroundTokens,
   };
 }
 
-/** The SDK's thresholds from one window (§14.4): blocking `C - R`, background one target lower. */
+/**
+ * The SDK's thresholds from one window (§14.4): blocking `C - R`, background one target lower —
+ * but never above the budget's soft context cap. For a 1M-window model the raw distance would put
+ * the background line near the blocking line (~918Ki) and leave the active context unbounded; the
+ * cap pulls it down to the configured ceiling while small windows keep the raw distance.
+ */
 export function compactionThresholds(
   contextWindow: number,
   reserveTokens: number,
   budget: MemoryBudget,
 ): { readonly blocking: number; readonly background: number } {
   const blocking = contextWindow - reserveTokens;
-  return { blocking, background: blocking - budget.backgroundTargetTokens };
+  return { blocking, background: Math.min(blocking - budget.backgroundTargetTokens, softContextCapOf(budget)) };
 }
 
 export type CompactionEvaluation =
