@@ -19,14 +19,14 @@ export function mcpServersQueryKey(baseUrl: string) {
   return [MCP_SERVERS_QUERY_ROOT, baseUrl] as const;
 }
 
-export function useMcpServers() {
+export function useMcpServers(enabled = true) {
   const status = useAuthStore((state) => state.status);
   const baseUrl = useConnectionStore((state) => state.baseUrl);
 
   return useQuery({
     queryKey: mcpServersQueryKey(baseUrl),
     queryFn: listMcpServers,
-    enabled: status === "authenticated" && baseUrl !== "",
+    enabled: enabled && status === "authenticated" && baseUrl !== "",
     staleTime: 15_000,
     retry: 1,
   });

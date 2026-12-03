@@ -19,6 +19,7 @@ import { SoundToggle } from "@/components/SoundToggle";
 import { Badge } from "@/components/ui/badge";
 import { useConnectors } from "@/features/connectors/use-connectors";
 import { useMcpServers } from "@/features/connectors/use-mcp";
+import { useMediaQuery } from "@/lib/use-media-query";
 import { USE_MOCK } from "@/lib/env";
 import { platformLabel } from "@/lib/platform";
 import { cn } from "@/lib/utils";
@@ -60,8 +61,13 @@ export function AppShell({ children }: { children: ReactNode }) {
   const sseState = useChatStore((state) => state.sseState);
   const resolvedTheme = useThemeStore((state) => state.resolved);
   const toggleTheme = useThemeStore((state) => state.toggle);
-  const connectorsQuery = useConnectors();
-  const mcpQuery = useMcpServers();
+  // 连接器绿点只出现在桌面图标轨；移动端底栏不展示，因此 <768px 且不在
+  // /connectors 页时完全不发起这两个列表请求（ConnectorsPage 会自行拉取）。
+  const isDesktop = useMediaQuery("(min-width: 768px)");
+  const connectorBadgesEnabled =
+    isDesktop || location.pathname.startsWith("/connectors");
+  const connectorsQuery = useConnectors(connectorBadgesEnabled);
+  const mcpQuery = useMcpServers(connectorBadgesEnabled);
 
   const connectedCount =
     connectorsQuery.data?.connectors.filter((c) => c.status === "connected")

@@ -87,6 +87,8 @@ let streamMaxWidth = 1280;
 let lastLiveFrameAt = 0;
 let fallbackTimer: number | null = null;
 const frameTimestamps: number[] = [];
+// fps 状态发布节流：内部仍逐帧统计，但写入 store（会触发 React 订阅）最多 1Hz。
+let lastFpsEmitAt = 0;
 
 function recordFrameFps(now: number): number {
   frameTimestamps.push(now);
@@ -95,6 +97,13 @@ function recordFrameFps(now: number): number {
     frameTimestamps.shift();
   }
   return frameTimestamps.length;
+}
+
+/** 距上次 fps 写入 store 是否已满 1 秒（满则刷新 lastFpsEmitAt 并放行）。 */
+function shouldEmitFps(now: number): boolean {
+  if (now - lastFpsEmitAt < 1000) return false;
+  lastFpsEmitAt = now;
+  return true;
 }
 
 function clearScreenshotFallback(): void {
@@ -154,6 +163,7 @@ function stopStream(): void {
   streamAbort = null;
   streamBaseUrl = null;
   lastLiveFrameAt = 0;
+  lastFpsEmitAt = 0;
   frameTimestamps.length = 0;
   useBrowserStore.setState({ streamState: "closed", transport: null, fps: 0 });
 }
@@ -284,7 +294,8 @@ export const useBrowserStore = create<BrowserLiveState>((set, get) => ({
       set({ frameBlob: null, frameDataUrl: null, frameMeta: null, fps: 0 });
       return;
     }
-    const fps = recordFrameFps(Date.now());
+    const now = Date.now();
+    const fps = recordFrameFps(now);
     set((prev) => ({
       frameBlob: null,
       frameDataUrl: `data:${frame.mimeType};base64,${frame.data}`,
@@ -294,18 +305,20 @@ export const useBrowserStore = create<BrowserLiveState>((set, get) => ({
         height: frame.height,
         timestamp: frame.timestamp,
       },
-      fps,
+      // fps 最多 1Hz 写一次，避免每帧都广播给订阅方。
+      ...(shouldEmitFps(now) ? { fps } : {}),
     }));
   },
 
   setBinaryFrame: (blob, meta) => {
-    const fps = recordFrameFps(Date.now());
+    const now = Date.now();
+    const fps = recordFrameFps(now);
     set((prev) => ({
       frameBlob: blob,
       frameDataUrl: null,
       frameVersion: prev.frameVersion + 1,
       frameMeta: meta,
-      fps,
+      ...(shouldEmitFps(now) ? { fps } : {}),
     }));
   },
 

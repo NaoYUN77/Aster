@@ -162,13 +162,25 @@ export async function subscribeEvents(options: SubscribeOptions): Promise<void> 
     };
     armWatchdog();
 
+    // 只规范化新解码的 chunk：历史上 `buffer = buffer.replace(/\r\n/g,"\n")`
+    // 每次都对整段缓冲重做分配，是 O(N²) 复制。tailCR 处理 \r\n 被切到
+    // 两个 chunk 边界的情形（末尾的 \r 先扣下，等下一片拼回再统一替换）。
+    let tailCR = false;
     try {
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
         armWatchdog();
-        buffer += decoder.decode(value, { stream: true });
-        buffer = buffer.replace(/\r\n/g, "\n");
+        let chunk = decoder.decode(value, { stream: true });
+        if (tailCR) {
+          chunk = `\r${chunk}`;
+          tailCR = false;
+        }
+        if (chunk.endsWith("\r")) {
+          tailCR = true;
+          chunk = chunk.slice(0, -1);
+        }
+        buffer += chunk.replace(/\r\n/g, "\n");
 
         let boundary = buffer.indexOf("\n\n");
         while (boundary !== -1) {

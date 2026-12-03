@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Bell, CalendarClock, Clock3, Radar, RotateCcw, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -57,7 +58,9 @@ function toToolCallEntries(messages: DisplayMessage[]): ToolCallEntry[] {
   return entries;
 }
 
-export function MessageItem({
+// memo 化后流式 token 只触发新增的 LiveStreamSlot 重渲，历史消息行不再重复
+// 走 Markdown 解析。message / trailingTools / onRetry 均由上层 memo 保持引用稳定。
+export const MessageItem = memo(function MessageItem({
   message,
   onRetry,
   trailingTools,
@@ -198,7 +201,7 @@ export function MessageItem({
       </div>
     </div>
   );
-}
+});
 
 export function TypingIndicator({ modelLabel }: { modelLabel?: string }) {
   return (

@@ -1,16 +1,16 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, RefreshCw, WifiOff } from "lucide-react";
 import { PikoLogo } from "@/components/PikoLogo";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
-import type { LiveStreamSnapshot } from "@/api/events";
 import type { SseState } from "@/api/sse";
 import { MainApprovalInline } from "@/features/approvals/ApprovalActionCard";
 import { BrowserDockedStrip } from "@/features/browser/BrowserDockedStrip";
 import { BrowserHandoffCard } from "@/features/browser/BrowserHandoffCard";
 import { SecretInjectionCapsule } from "@/features/secrets/SecretInjectionCapsule";
 import { useBrowserStore } from "@/store/browser";
+import { useChatStore } from "@/store/chat";
 import { useCredentialStore } from "@/store/credential";
 import { formatDayLabel } from "@/lib/time";
 import { LiveStreamCard } from "./LiveStreamCard";
@@ -29,8 +29,6 @@ type MessageListProps = {
   onLoadEarlier: () => void;
   activeStatus: "queued" | "running" | null;
   activeModelLabel?: string;
-  liveStream?: LiveStreamSnapshot | null;
-  liveStreamStartedAt?: number | null;
   sseState: SseState;
   onRetryMessage: (message: DisplayMessage) => void;
   inspectorOpen?: boolean;
@@ -131,6 +129,41 @@ function EmptyState() {
   );
 }
 
+/**
+ * 流式回复的独立叶子组件：在内部直接订阅 liveStream / liveStreamStartedAt，
+ * 流式 token 到达时只有本节点重渲，上方历史消息列表保持零重渲。
+ */
+function LiveStreamSlot({
+  activeStatus,
+  activeModelLabel,
+  onLiveProgress,
+}: {
+  activeStatus: "queued" | "running" | null;
+  activeModelLabel?: string;
+  onLiveProgress: () => void;
+}) {
+  const liveStream = useChatStore((state) => state.liveStream);
+  const liveStreamStartedAt = useChatStore((state) => state.liveStreamStartedAt);
+
+  useEffect(() => {
+    onLiveProgress();
+  }, [liveStream, onLiveProgress]);
+
+  if (liveStream !== null) {
+    return (
+      <LiveStreamCard
+        live={liveStream}
+        startedAt={liveStreamStartedAt}
+        activeModelLabel={activeModelLabel}
+      />
+    );
+  }
+  if (activeStatus === "running") {
+    return <TypingIndicator modelLabel={activeModelLabel} />;
+  }
+  return null;
+}
+
 export function MessageList({
   messages,
   isLoading,
@@ -142,8 +175,6 @@ export function MessageList({
   onLoadEarlier,
   activeStatus,
   activeModelLabel,
-  liveStream = null,
-  liveStreamStartedAt = null,
   onRetryMessage,
   inspectorOpen = false,
   hasTopBanner = false,
@@ -151,6 +182,7 @@ export function MessageList({
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   const prependAnchor = useRef<{ height: number; top: number } | null>(null);
+  const scrollRaf = useRef<number | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
 
   // 所有 Hooks 必须位于任何条件 return 之前，避免加载态切换触发 React Error #310。
@@ -161,6 +193,9 @@ export function MessageList({
   });
   const hasHandoff = useBrowserStore((state) => state.pendingHandoff !== null);
   const hasSecretInjection = useCredentialStore((state) => state.pendingInjection !== null);
+  // 布尔订阅：store 保证 liveStream 为空内容时即为 null，这里只在「有/无流」
+  // 切换时重渲，流式 token 高频更新不会命中本组件。
+  const liveStreamActive = useChatStore((state) => state.liveStream !== null);
 
   const entries = useMemo(() => groupMessagesWithTrailingTools(messages), [messages]);
 
@@ -191,6 +226,25 @@ export function MessageList({
     }
   };
 
+  // 流式增长时的贴底滚动：rAF 节流，每帧至多一次，且始终尊重用户上滑离开底部。
+  const requestScrollToBottom = useCallback(() => {
+    if (scrollRaf.current !== null) return;
+    scrollRaf.current = window.requestAnimationFrame(() => {
+      scrollRaf.current = null;
+      const element = scrollRef.current;
+      if (element && stickToBottom.current) {
+        element.scrollTop = element.scrollHeight;
+      }
+    });
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (scrollRaf.current !== null) window.cancelAnimationFrame(scrollRaf.current);
+    },
+    [],
+  );
+
   useEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
@@ -205,14 +259,7 @@ export function MessageList({
     if (stickToBottom.current) {
       element.scrollTop = element.scrollHeight;
     }
-  }, [
-    messages.length,
-    activeStatus,
-    liveStream?.text.length,
-    liveStream?.thinking.length,
-    liveStream?.tools.length,
-    liveStream?.compacting,
-  ]);
+  }, [messages.length, activeStatus, liveStreamActive]);
 
   useEffect(() => {
     const element = scrollRef.current;
@@ -244,15 +291,7 @@ export function MessageList({
     );
   }
 
-  const hasLiveStream =
-    liveStream !== null &&
-    (liveStream.running ||
-      liveStream.compacting ||
-      liveStream.text.trim() !== "" ||
-      liveStream.thinking.trim() !== "" ||
-      liveStream.tools.length > 0);
-
-  if (messages.length === 0 && !hasLiveStream && !browserActive && !hasHandoff && !hasSecretInjection) {
+  if (messages.length === 0 && !liveStreamActive && !browserActive && !hasHandoff && !hasSecretInjection) {
     return <EmptyState />;
   }
 
@@ -317,17 +356,14 @@ export function MessageList({
             );
           })}
 
-          {hasLiveStream && liveStream ? (
-            <LiveStreamCard
-              live={liveStream}
-              startedAt={liveStreamStartedAt}
-              activeModelLabel={activeModelLabel}
-            />
-          ) : activeStatus === "running" ? (
-            <TypingIndicator modelLabel={activeModelLabel} />
-          ) : null}
+          <LiveStreamSlot
+            activeStatus={activeStatus}
+            activeModelLabel={activeModelLabel}
+            onLiveProgress={requestScrollToBottom}
+          />
           <MainApprovalInline />
-          <BrowserHandoffCard />
+          {/* 浏览器相关卡片仅在有活跃会话/接管时才渲染（保持对话页干净、少挂订阅）。 */}
+          {hasHandoff && <BrowserHandoffCard />}
           <SecretInjectionCapsule />
           <div className="h-1" />
         </div>

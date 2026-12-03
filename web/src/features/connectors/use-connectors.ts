@@ -17,12 +17,12 @@ import { useConnectionStore } from "@/store/connection";
 import { connectorName } from "./catalog";
 import { discardFailedConnector } from "./connector-refresh";
 
-export function useConnectors() {
+export function useConnectors(enabled = true) {
   const baseUrl = useConnectionStore((state) => state.baseUrl);
   return useQuery({
     queryKey: connectorsQueryKey(baseUrl),
     queryFn: listConnectors,
-    enabled: baseUrl !== "",
+    enabled: enabled && baseUrl !== "",
     staleTime: 5_000,
     // 跨端状态：回到前台时重新拉一次，服务端仍是唯一事实来源。
     refetchOnWindowFocus: true,

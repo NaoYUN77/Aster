@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DisplayMessage } from "./use-display-messages";
 import { ErrorBoundary } from "@/app/ErrorBoundary";
 import { useBrowserStore } from "@/store/browser";
+import { useChatStore } from "@/store/chat";
 import { useCredentialStore } from "@/store/credential";
 
 const hookCalls: string[] = [];
@@ -121,6 +122,7 @@ describe("MessageList Hooks 一致性回归（防 React Error #310 黑屏）", (
       stripExpanded: false,
     });
     useCredentialStore.setState({ pending: null, pendingInjection: null, settled: {} });
+    useChatStore.setState({ liveStream: null, liveStreamStartedAt: null });
   });
 
   it("isLoading=true 切换到 isLoading=false（空列表/错误态/有消息）时顶层 Hooks 顺序完全稳定", () => {
@@ -166,6 +168,47 @@ describe("MessageList Hooks 一致性回归（防 React Error #310 黑屏）", (
     expect(html.indexOf('data-browser-dock-pinned="true"')).toBeLessThan(
       html.indexOf("overflow-y-auto"),
     );
+  });
+
+  it("LiveStreamSlot 内部订阅 store：无 liveStream props 也渲染流式卡片", () => {
+    // P0-4 回归：MessageList 顶层不再接收 liveStream prop，流式状态由叶子组件
+    // LiveStreamSlot 自行订阅 useChatStore，历史消息区流式期间零重渲。
+    useChatStore.setState({
+      liveStream: {
+        running: true,
+        text: "流式回复正在生成…",
+        thinking: "",
+        model: "DeepSeek R1",
+        tools: [],
+        compacting: false,
+      },
+      liveStreamStartedAt: Date.now() - 1200,
+    });
+
+    const { html } = renderWithHooks({ isLoading: false, messages: [SAMPLE_MSG] });
+    expect(html).toContain('data-live-stream="true"');
+    expect(html).toContain("流式回复正在生成…");
+    expect(html).toContain("DeepSeek R1");
+  });
+
+  it("liveStream 存在但非 running 时不再渲染 TypingIndicator", () => {
+    useChatStore.setState({
+      liveStream: {
+        running: false,
+        text: "已同步的流内容",
+        thinking: "",
+        tools: [],
+        compacting: false,
+      },
+      liveStreamStartedAt: Date.now() - 500,
+    });
+    const { html } = renderWithHooks({
+      isLoading: false,
+      messages: [SAMPLE_MSG],
+      activeStatus: "running",
+    });
+    expect(html).toContain("已同步的流内容");
+    expect(html).not.toContain("Piko 正在思考");
   });
 });
 

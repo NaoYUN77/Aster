@@ -13,6 +13,7 @@ export function usageQueryKey(
 export function useUsageQuery(
   range: UsageRange = "1d",
   filters: { model?: string; source?: UsageSource } = {},
+  enabled = true,
 ) {
   const status = useAuthStore((s) => s.status);
   const baseUrl = useConnectionStore((s) => s.baseUrl);
@@ -20,7 +21,7 @@ export function useUsageQuery(
   return useQuery({
     queryKey: usageQueryKey(range, filters),
     queryFn: () => getUsageSummary(range, filters),
-    enabled: status === "authenticated" && baseUrl !== "",
+    enabled: enabled && status === "authenticated" && baseUrl !== "",
     staleTime: 15_000,
     refetchOnWindowFocus: true,
   });

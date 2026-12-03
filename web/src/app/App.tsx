@@ -1,16 +1,11 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { Navigate, Outlet, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { setUnauthorizedHandler } from "@/api/client";
-import { BrowserWindowModal } from "@/features/browser/BrowserWindowModal";
 import { ChatPage } from "@/features/chat/ChatPage";
 import { useChatEvents } from "@/features/chat/use-chat-events";
-import { ConnectorsPage } from "@/features/connectors/ConnectorsPage";
 import { FloatingApprovalCapsule } from "@/features/approvals/FloatingApprovalCapsule";
-import { CredentialRequestDialog } from "@/features/connectors/CredentialRequestDialog";
 import { useConnectorResumeRefresh } from "@/features/connectors/use-connector-resume";
-import { SettingsPage } from "@/features/settings/SettingsPage";
-import { UsagePage } from "@/features/usage/UsagePage";
 import { initNotificationListeners } from "@/lib/notifications";
 import { startAndroidKeepAlive, stopAndroidKeepAlive } from "@/lib/android-keepalive";
 import { isCapacitor, platform } from "@/lib/platform";
@@ -19,11 +14,64 @@ import { useAuthStore } from "@/store/auth";
 import { isBrowserActive, useBrowserStore } from "@/store/browser";
 import { useChatStore } from "@/store/chat";
 import { useConnectionStore } from "@/store/connection";
+import { useCredentialStore } from "@/store/credential";
 import { useNotificationStore } from "@/store/notifications";
 import { useSoundStore } from "@/store/sound";
 import { AppShell } from "./AppShell";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { Splash } from "./Splash";
+
+// 非首屏路由按需加载：连接/用量/设置页与其依赖（Radix 表单、图表等）
+// 不进首包，首次进入对应路由时才下载。
+const ConnectorsPage = lazy(() =>
+  import("@/features/connectors/ConnectorsPage").then((m) => ({ default: m.ConnectorsPage })),
+);
+const UsagePage = lazy(() =>
+  import("@/features/usage/UsagePage").then((m) => ({ default: m.UsagePage })),
+);
+const SettingsPage = lazy(() =>
+  import("@/features/settings/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
+
+// 按需浮层：仅当确实需要展示时才下载对应 chunk。
+const LazyBrowserWindowModal = lazy(() =>
+  import("@/features/browser/BrowserWindowModal").then((m) => ({
+    default: m.BrowserWindowModal,
+  })),
+);
+const LazyCredentialRequestDialog = lazy(() =>
+  import("@/features/connectors/CredentialRequestDialog").then((m) => ({
+    default: m.CredentialRequestDialog,
+  })),
+);
+
+/** 只有用户点开大窗时才加载并渲染浏览器模态框。 */
+function DeferredBrowserWindowModal() {
+  const windowOpen = useBrowserStore((state) => state.windowOpen);
+  if (!windowOpen) return null;
+  return (
+    <Suspense fallback={null}>
+      <LazyBrowserWindowModal />
+    </Suspense>
+  );
+}
+
+/** 有待处理的凭据/盲注请求时才加载弹窗 chunk。 */
+function DeferredCredentialRequestDialog({
+  suppressInjection,
+}: {
+  suppressInjection: boolean;
+}) {
+  const pending = useCredentialStore((state) => state.pending);
+  const pendingInjection = useCredentialStore((state) => state.pendingInjection);
+  const needed = pending !== null || (pendingInjection !== null && !suppressInjection);
+  if (!needed) return null;
+  return (
+    <Suspense fallback={null}>
+      <LazyCredentialRequestDialog suppressInjection={suppressInjection} />
+    </Suspense>
+  );
+}
 
 let lastUnauthorizedAt = 0;
 
@@ -152,11 +200,13 @@ function AuthenticatedShell() {
   return (
     <AppShell>
       <ErrorBoundary>
-        <Outlet />
+        <Suspense fallback={null}>
+          <Outlet />
+        </Suspense>
       </ErrorBoundary>
-      <BrowserWindowModal />
+      <DeferredBrowserWindowModal />
       <FloatingApprovalCapsule />
-      <CredentialRequestDialog suppressInjection={location.pathname === "/"} />
+      <DeferredCredentialRequestDialog suppressInjection={location.pathname === "/"} />
     </AppShell>
   );
 }

@@ -65,10 +65,12 @@ export function BrowserViewport({
 }: BrowserViewportProps) {
   const status = useBrowserStore((state) => state.status);
   const statusLoaded = useBrowserStore((state) => state.statusLoaded);
-  const frameBlob = useBrowserStore((state) => state.frameBlob);
-  const frameDataUrl = useBrowserStore((state) => state.frameDataUrl);
-  const frameVersion = useBrowserStore((state) => state.frameVersion);
-  const frameMeta = useBrowserStore((state) => state.frameMeta);
+  // 高频字段（frameBlob/frameDataUrl/frameVersion）不走 React 订阅：
+  // 30fps 帧会让整棵组件树跟着重渲，改为下方 useEffect 里 store.subscribe
+  // + rAF 直接绘制。frameMeta 只订阅宽/高标量——只有远端视口尺寸变化才重渲。
+  const frameMetaW = useBrowserStore((state) => state.frameMeta?.width);
+  const frameMetaH = useBrowserStore((state) => state.frameMeta?.height);
+  const hasDataUrlFrame = useBrowserStore((state) => state.frameDataUrl !== null);
   const cursor = useBrowserStore((state) => state.cursor);
   const fps = useBrowserStore((state) => state.fps);
   const streamState = useBrowserStore((state) => state.streamState);
@@ -76,8 +78,13 @@ export function BrowserViewport({
 
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const dataUrlRef = useRef<string | null>(useBrowserStore.getState().frameDataUrl);
   const decodingRef = useRef(false);
   const pendingBlobRef = useRef<Blob | null>(null);
+  const drawRafRef = useRef<number | null>(null);
+  const queuedBlobRef = useRef<Blob | null>(null);
   const lastMoveAt = useRef(0);
   const interactiveRef = useRef(false);
   const [navBusy, setNavBusy] = useState(false);
@@ -117,6 +124,7 @@ export function BrowserViewport({
 
   // WebSocket 二进制 JPEG Blob → createImageBitmap → <canvas> 零堆积 30fps 渲染管线；
   // 若旧版 WebView 不支持或解码失败，自动无缝回退到 Blob ObjectURL + <img> 层。
+  // 全程走 store.subscribe + rAF：帧到达不触发任何 React 重渲，ctx 只取一次并缓存。
   useEffect(() => {
     const revokeFallback = () => {
       if (blobUrlRef.current !== null) {
@@ -125,12 +133,6 @@ export function BrowserViewport({
       }
       setBlobFallbackUrl(null);
     };
-
-    if (!frameBlob) {
-      setCanvasReady(false);
-      revokeFallback();
-      return;
-    }
 
     const useImgFallback = (blob: Blob) => {
       setCanvasReady(false);
@@ -141,23 +143,26 @@ export function BrowserViewport({
       setBlobFallbackUrl(nextUrl);
     };
 
-    const canvas = canvasRef.current;
-    if (!canvas || typeof createImageBitmap !== "function") {
-      useImgFallback(frameBlob);
-      return;
-    }
-
     const renderBlob = async (blob: Blob) => {
       decodingRef.current = true;
       try {
         const bitmap = await createImageBitmap(blob);
         try {
+          const canvas = canvasRef.current;
+          if (!canvas) {
+            useImgFallback(blob);
+            return;
+          }
           if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
             canvas.width = bitmap.width;
             canvas.height = bitmap.height;
           }
-          const ctx = canvas.getContext("2d");
+          // desynchronized + alpha:false：交给 GPU 合成、跳过一个离屏 alpha 层。
+          const ctx =
+            ctxRef.current ??
+            canvas.getContext("2d", { alpha: false, desynchronized: true });
           if (ctx) {
+            ctxRef.current = ctx;
             ctx.drawImage(bitmap, 0, 0);
             setCanvasReady(true);
             if (blobUrlRef.current !== null) revokeFallback();
@@ -179,13 +184,68 @@ export function BrowserViewport({
       }
     };
 
-    if (decodingRef.current) {
-      // 丢弃旧帧，始终只保留最新一帧以压低端到端延迟。
-      pendingBlobRef.current = frameBlob;
-    } else {
-      void renderBlob(frameBlob);
-    }
-  }, [frameBlob, frameVersion]);
+    const enqueueDraw = (blob: Blob) => {
+      if (typeof createImageBitmap !== "function" || !canvasRef.current) {
+        useImgFallback(blob);
+        return;
+      }
+      if (decodingRef.current) {
+        // 丢弃旧帧，始终只保留最新一帧以压低端到端延迟。
+        pendingBlobRef.current = blob;
+      } else {
+        void renderBlob(blob);
+      }
+    };
+
+    // rAF 合批：一帧内到达的多个 Blob 只画最新一张。
+    const onBlob = (blob: Blob | null) => {
+      if (blob === null) {
+        queuedBlobRef.current = null;
+        setCanvasReady(false);
+        revokeFallback();
+        return;
+      }
+      queuedBlobRef.current = blob;
+      if (drawRafRef.current === null) {
+        drawRafRef.current = window.requestAnimationFrame(() => {
+          drawRafRef.current = null;
+          const next = queuedBlobRef.current;
+          queuedBlobRef.current = null;
+          if (next !== null) enqueueDraw(next);
+        });
+      }
+    };
+
+    // SSE / Mock 回退帧：同样绕过 React 直改 <img>.src，仅存在性翻转才进 React 状态。
+    const onDataUrl = (url: string | null) => {
+      dataUrlRef.current = url;
+      const img = imgRef.current;
+      if (img !== null && url !== null) img.src = url;
+    };
+
+    onBlob(useBrowserStore.getState().frameBlob);
+    onDataUrl(useBrowserStore.getState().frameDataUrl);
+
+    const unsubscribe = useBrowserStore.subscribe((state, prev) => {
+      if (
+        state.frameBlob !== prev.frameBlob ||
+        state.frameVersion !== prev.frameVersion
+      ) {
+        onBlob(state.frameBlob);
+      }
+      if (state.frameDataUrl !== prev.frameDataUrl) {
+        onDataUrl(state.frameDataUrl);
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      if (drawRafRef.current !== null) {
+        window.cancelAnimationFrame(drawRafRef.current);
+        drawRafRef.current = null;
+      }
+    };
+  }, []);
 
   /** 把容器内 client 坐标换算成远端视口坐标（object-contain 居中换算）。 */
   const toViewportPoint = useCallback(
@@ -300,10 +360,15 @@ export function BrowserViewport({
   };
 
   const mode = status?.mode ?? "idle";
-  const displayImage = frameDataUrl ?? blobFallbackUrl ?? fallbackImageUrl;
-  const hasVisual = canvasReady || Boolean(displayImage);
-  const frameW = frameMeta?.width ?? status?.viewport.width ?? 1280;
-  const frameH = frameMeta?.height ?? status?.viewport.height ?? 800;
+  // <img> 的 src 仅作首帧/兜底；SSE 帧序列由 store.subscribe 直接改写 img.src。
+  const displayImage = dataUrlRef.current ?? blobFallbackUrl ?? fallbackImageUrl;
+  const hasVisual =
+    canvasReady ||
+    hasDataUrlFrame ||
+    Boolean(blobFallbackUrl) ||
+    Boolean(fallbackImageUrl);
+  const frameW = frameMetaW ?? status?.viewport.width ?? 1280;
+  const frameH = frameMetaH ?? status?.viewport.height ?? 800;
   const drawnBox = computeContainBox(stageSize.width, stageSize.height, frameW, frameH);
 
   // AI 光标仅在非人工接管、非空闲且收到 visible 遥测时展示；严禁文字胶囊，仅精致指针与极轻点击涟漪。
@@ -313,11 +378,13 @@ export function BrowserViewport({
     mode !== "human_takeover" &&
     mode !== "idle";
 
+  // GPU 合成 transform 驱动光标位移，避免每帧遥测触发 layout/paint。
   const cursorStyle =
     cursor !== null && stageSize.width > 0 && stageSize.height > 0
       ? {
-          left: `${drawnBox.left + cursor.x * drawnBox.width}px`,
-          top: `${drawnBox.top + cursor.y * drawnBox.height}px`,
+          left: 0,
+          top: 0,
+          transform: `translate3d(${drawnBox.left + cursor.x * drawnBox.width}px, ${drawnBox.top + cursor.y * drawnBox.height}px, 0)`,
         }
       : {
           left: `${(cursor?.x ?? 0.5) * 100}%`,
@@ -368,9 +435,13 @@ export function BrowserViewport({
         )}
       />
 
-      {/* SSE / Mock / 初始快照回退 <img> 层 */}
+      {/* SSE / Mock / 初始快照回退 <img> 层（src 由 subscribe 直改，绕过 React） */}
       {!canvasReady && displayImage ? (
         <img
+          ref={(el) => {
+            imgRef.current = el;
+            if (el && dataUrlRef.current) el.src = dataUrlRef.current;
+          }}
           src={displayImage}
           alt="远端浏览器实时画面"
           draggable={false}
@@ -433,7 +504,7 @@ export function BrowserViewport({
           data-ai-cursor="true"
           aria-hidden="true"
           style={cursorStyle}
-          className="pointer-events-none absolute z-20 -translate-x-[2px] -translate-y-[2px] transition-[left,top] duration-75 ease-out will-change-[left,top]"
+          className="pointer-events-none absolute z-20 -translate-x-[2px] -translate-y-[2px] transition-transform duration-75 ease-out will-change-transform"
         >
           {cursor.clicking && (
             <span

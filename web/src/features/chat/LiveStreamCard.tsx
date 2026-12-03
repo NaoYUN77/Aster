@@ -168,6 +168,35 @@ export function LiveToolGroupCapsule({
 }
 
 /**
+ * 思考耗时的独立计时叶子组件：200ms 的内部计时器只让本节点重渲，
+ * 不会带着整张 LiveStreamCard（含流式 Markdown）每秒重渲 5 次。
+ */
+function ThinkingTimer({
+  startedAt,
+  active,
+  frozenElapsedMs,
+}: {
+  startedAt: number;
+  active: boolean;
+  frozenElapsedMs: number | null;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 200);
+    return () => window.clearInterval(timer);
+  }, [active]);
+
+  const elapsedMs = frozenElapsedMs ?? Math.max(100, now - startedAt);
+  return (
+    <span className="ml-1 font-mono text-[11px] tabular-nums text-text-secondary">
+      · {formatSeconds(elapsedMs)}
+    </span>
+  );
+}
+
+/**
  * 方案 A（极简折叠流）：
  * - 思考过程默认折叠成卡片顶部单行摘要条，点击可随时展开完整推理流；
  * - 正式回复 Markdown 实时流出，末尾配细呼吸光标；
@@ -183,7 +212,6 @@ export function LiveStreamCard({
   activeModelLabel?: string;
 }) {
   const [thinkingExpanded, setThinkingExpanded] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
   const [thinkingElapsedMs, setThinkingElapsedMs] = useState<number | null>(null);
 
   const hasText = live.text.trim() !== "";
@@ -191,19 +219,11 @@ export function LiveStreamCard({
   const isActivelyThinking = live.running && !hasText && !live.compacting;
 
   useEffect(() => {
-    if (!isActivelyThinking || startedAt === null) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 200);
-    return () => window.clearInterval(timer);
-  }, [isActivelyThinking, startedAt]);
-
-  useEffect(() => {
     if (hasText && hasThinking && startedAt !== null && thinkingElapsedMs === null) {
       setThinkingElapsedMs(Math.max(100, Date.now() - startedAt));
     }
   }, [hasText, hasThinking, startedAt, thinkingElapsedMs]);
 
-  const elapsedMs =
-    thinkingElapsedMs ?? (startedAt !== null ? Math.max(100, now - startedAt) : null);
   const thinkingPreview = summarizeThinkingPreview(live.thinking);
   const showThinkingStrip = hasThinking || isActivelyThinking;
   const modelLabel = live.model || activeModelLabel;
@@ -250,10 +270,12 @@ export function LiveStreamCard({
                 )}
                 <span className="shrink-0 font-medium text-foreground">
                   {isActivelyThinking ? "思考中" : "已思考"}
-                  {elapsedMs !== null && (
-                    <span className="ml-1 font-mono text-[11px] tabular-nums text-text-secondary">
-                      · {formatSeconds(elapsedMs)}
-                    </span>
+                  {startedAt !== null && (
+                    <ThinkingTimer
+                      startedAt={startedAt}
+                      active={isActivelyThinking}
+                      frozenElapsedMs={thinkingElapsedMs}
+                    />
                   )}
                 </span>
                 {!thinkingExpanded && thinkingPreview && (

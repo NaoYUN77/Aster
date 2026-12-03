@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { userFacingMessage } from "@/api/errors";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -62,6 +62,9 @@ export function ChatPage() {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
+    // 移动端 inspector 宽度不参与计算；软键盘弹出/收起触发的 resize 若写回
+    // viewportWidth 会让整页（含全部历史 Markdown）跟着重渲，这里直接跳过。
+    if (!isInspectorPinned) return;
     const syncViewport = () => setViewportWidth(window.innerWidth);
     syncViewport();
     window.addEventListener("resize", syncViewport);
@@ -70,21 +73,23 @@ export function ChatPage() {
       window.removeEventListener("resize", syncViewport);
       window.visualViewport?.removeEventListener("resize", syncViewport);
     };
-  }, []);
+  }, [isInspectorPinned]);
 
   const history = useHistoryQuery();
   const models = useModelsQuery();
   const automations = useAutomationsQuery();
-  const usage = useUsageQuery("1d");
+  // 上下文用量只喂给 inspector「上下文」Tab：桌面常驻侧栏常开常取；
+  // 移动端仅在抽屉已打开且切到该 Tab 时才发起请求，省一次启动请求。
+  const usageEnabled =
+    isInspectorPinned || (mobileInspectorOpen && inspectorSection === "context");
+  const usage = useUsageQuery("1d", {}, usageEnabled);
   const summary = summarizeAutomations(automations.data);
   const subagentsOverview = useSubagentsOverview();
 
-  const historyMessages = flattenHistory(history.data);
+  const historyMessages = useMemo(() => flattenHistory(history.data), [history.data]);
   const messages = useDisplayMessages(historyMessages);
 
   const activeStatus = useChatStore((state) => state.activeStatus);
-  const liveStream = useChatStore((state) => state.liveStream);
-  const liveStreamStartedAt = useChatStore((state) => state.liveStreamStartedAt);
   const sseState = useChatStore((state) => state.sseState);
   const queue = useChatStore((state) => state.queue);
   const promoting = useChatStore((state) => state.promoting);
@@ -97,6 +102,10 @@ export function ChatPage() {
   const stop = useStopRequest();
   const retry = useRetryMessage();
   const { promote, cancel } = useQueueActions();
+  const handleRetryMessage = useCallback(
+    (message: Parameters<typeof retry>[0]) => void retry(message),
+    [retry],
+  );
 
   // 当新出现活跃子代理或子代理待审批时，自动切到「子代理」Tab 方便第一时间查看
   const prevSubActive = useRef(0);
@@ -159,10 +168,8 @@ export function ChatPage() {
             onLoadEarlier={() => void history.fetchNextPage()}
             activeStatus={activeStatus}
             activeModelLabel={activeModelLabel}
-            liveStream={liveStream}
-            liveStreamStartedAt={liveStreamStartedAt}
             sseState={sseState}
-            onRetryMessage={(message) => void retry(message)}
+            onRetryMessage={handleRetryMessage}
             inspectorOpen={isInspectorPinned || mobileInspectorOpen}
             hasTopBanner={false}
           />
