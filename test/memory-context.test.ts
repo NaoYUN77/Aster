@@ -439,17 +439,22 @@ test("03-D: the write about to be generated is measured against the share, not o
   assert.equal(plan({ budget: tight, working: small, workingInContext: false }).action.kind, "project");
 });
 
-test("03-D: a changed block A or memory version ends the cycle instead of rewriting the prefix", () => {
+test("03-D: a moved instructions digest ends the cycle; a moved memory version does not", () => {
   const committed = snapshot();
-  const changedFacts: SnapshotFacts = { ...FACTS, memoryDigest: "changed" };
+  const changedMemory: SnapshotFacts = { ...FACTS, memoryDigest: "changed" };
+  const changedPrompt: SnapshotFacts = { ...FACTS, instructionsDigest: "changed" };
   assert.equal(sameFacts(committed.facts, FACTS), true);
-  assert.equal(sameFacts(committed.facts, changedFacts), false);
+  assert.equal(sameFacts(committed.facts, changedMemory), false);
 
-  // The same working revision, the same size: only the facts moved.
-  const planAfter = plan({ snapshot: committed, working: state({ revision: 3 }), facts: changedFacts });
+  // Core memory reaches the model through a trailing projection, never through B, so a moved
+  // memoryDigest is lineage metadata — the ordinary in-cycle path is taken unchanged.
+  assert.equal(plan({ snapshot: committed, working: state({ revision: 3 }), facts: changedMemory }).action.kind, "none");
+
+  // The same working revision, the same size: only block A moved.
+  const planAfter = plan({ snapshot: committed, working: state({ revision: 3 }), facts: changedPrompt });
   assert.deepEqual(planAfter.action, { kind: "compact", reason: "facts" });
   // Nothing to re-summarize: the change cannot be adopted, so it is an explicit failure.
-  assert.equal(errorCode(plan({ snapshot: committed, working: state({ revision: 3 }), facts: changedFacts, compactableTokens: 0 })), "budget-exceeded");
+  assert.equal(errorCode(plan({ snapshot: committed, working: state({ revision: 3 }), facts: changedPrompt, compactableTokens: 0 })), "budget-exceeded");
   // Unchanged facts still take the ordinary path.
   assert.equal(plan({ snapshot: committed, working: state({ revision: 3 }) }).action.kind, "none");
 });

@@ -7,6 +7,7 @@
 // Everything runs on temporary directories with faux providers; no network, no real models.
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -222,6 +223,8 @@ async function openRaw(name: string, options: {
   readonly instructions?: string;
   readonly budget?: Partial<typeof MEMORY_BUDGET_DEFAULTS>;
   readonly dataDir?: string;
+  readonly coreMemory?: () => Promise<{ readonly text: string; readonly hash: string } | undefined>;
+  readonly toolNames?: () => readonly string[];
 } = {}): Promise<RawFixture> {
   const directory = options.dataDir ?? await mkdtemp(join(tmpdir(), name));
   const database = join(directory, "agent.sqlite");
@@ -240,13 +243,15 @@ async function openRaw(name: string, options: {
     reserveTokens: 16_384,
     timezone: "UTC",
     log: (event) => logs.push(event),
+    ...(options.coreMemory === undefined ? {} : { coreMemory: options.coreMemory }),
+    ...(options.toolNames === undefined ? {} : { toolNames: options.toolNames }),
   });
   const registry = createToolRegistry();
   for (const extension of integration.extensions()) registry.install(extension);
   const harness = await Harness.open(await openNodeSqliteStorage(database), {
     models,
     registry,
-    settings: { toolExecution: "sequential", compaction: integration.compactionSettings() },
+    settings: { toolExecution: "parallel", compaction: integration.compactionSettings() },
   }, context);
   const root = await harness.root(context);
   await root.configure({
@@ -455,6 +460,58 @@ test("07-B/11: an instructions change ends the cycle explicitly and the next cal
       createHash("sha256").update("RULES V2").digest("hex").slice(0, 32));
     assert.equal(snapshot?.facts.instructionsDigest, expected, "the new B is built from the new facts");
     await disposeRaw(reopened);
+  } finally {
+    await disposeRaw(fixture);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Core memory tail: MEMORY.md is projected at the context tail per request, superseded in place,
+// and never ends the cycle — block A stays byte-stable across index rewrites.
+// ---------------------------------------------------------------------------
+
+test("07-B/12: core memory rides the context tail and supersedes in place", { timeout: 60_000 }, async () => {
+  const memory = { text: "## MEMORY.md\n\nDeploy v1.\n" };
+  const coreMemory = async () => ({
+    text: memory.text,
+    hash: createHash("sha256").update(memory.text).digest("hex"),
+  });
+  const fixture = await openRaw("mem07-core-", { coreMemory, toolNames: () => ["read", "write"] });
+  try {
+    fixture.faux.setResponses([fauxAssistantMessage("ok-1")]);
+    await driveRequest(fixture, "core-1", "hello");
+    const first = await allEntries(fixture.harness, fixture.root);
+    const projections = first.filter((entry) => entry.kind === "personal.memory.projection");
+    assert.equal(projections.length, 1, "the rendered index lands once at the tail");
+    assert.match(JSON.stringify(projections[0]!.model), /Deploy v1\./);
+    // The snapshot records the render's hash as lineage — it is not a prefix input.
+    const cycle = first.find((entry) => entry.kind === "personal.cycle");
+    assert.equal(
+      snapshotOfProjection(cycle!.data)?.facts.memoryDigest,
+      (await coreMemory()).hash,
+    );
+
+    memory.text = "## MEMORY.md\n\nDeploy v2.\n";
+    fixture.faux.setResponses([fauxAssistantMessage("ok-2")]);
+    await driveRequest(fixture, "core-2", "again");
+    const second = await allEntries(fixture.harness, fixture.root);
+    const updated = second.filter((entry) => entry.kind === "personal.memory.projection");
+    assert.equal(updated.length, 2, "a moved hash writes one new tail entry");
+    assert.deepEqual(updated[1]!.edits, [{ target: updated[0]!.id, action: "omit" }]);
+    const view = await fixture.root.context(context);
+    const visible = JSON.stringify(view.messages);
+    assert.match(visible, /Deploy v2\./, "the model reads the rewritten index");
+    assert.doesNotMatch(visible, /Deploy v1\./, "the superseded render left the context");
+
+    // An unchanged render writes nothing, and a moved memoryDigest never ended the cycle.
+    fixture.faux.setResponses([fauxAssistantMessage("ok-3")]);
+    await driveRequest(fixture, "core-3", "more");
+    const third = await allEntries(fixture.harness, fixture.root);
+    assert.equal(third.filter((entry) => entry.kind === "personal.memory.projection").length, 2);
+    assert.equal(third.filter((entry) => entry.kind === "pi.reset").length, 0,
+      "the memory version is lineage, not a cycle fact");
+    assert.ok(fixture.logs.some((event) => event.event === "memory.prefix"),
+      "request preparation logs the prefix fingerprint");
   } finally {
     await disposeRaw(fixture);
   }

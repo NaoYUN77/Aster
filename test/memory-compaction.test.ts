@@ -818,7 +818,7 @@ test("06-F: evaluateCompaction is token-first and rounds only evaluate", () => {
   const reserve = 16_000;
   const { blocking, background } = compactionThresholds(window, reserve, budget);
   assert.equal(blocking, 184_000);
-  assert.equal(background, 184_000 - 48 * 1024);
+  assert.equal(background, 184_000 - 64 * 1024);
   const base = { contextWindow: window, reserveTokens: reserve, budget, completedUserTurns: 0, compactableTokens: 0 };
   // One large tool turn triggers on tokens alone — no waiting for the round count.
   assert.deepEqual(evaluateCompaction({ ...base, inputTokens: blocking }), { kind: "token", level: "blocking" });
@@ -842,16 +842,16 @@ test("06-F: nativeCompactionPolicy derives settings and validates the window", (
     enabled: true,
     reserveTokens: 16_000,
     keepRecentTokens: 16 * 1024,
-    backgroundTokens: 48 * 1024,
+    backgroundTokens: 64 * 1024,
   });
   // Without a window there is nothing to validate against; with one, the relations are checked.
   assert.deepEqual(nativeCompactionPolicy(MEMORY_BUDGET_DEFAULTS, 400), {
-    enabled: true, reserveTokens: 400, keepRecentTokens: 16 * 1024, backgroundTokens: 48 * 1024,
+    enabled: true, reserveTokens: 400, keepRecentTokens: 16 * 1024, backgroundTokens: 64 * 1024,
   });
   assert.throws(
     () => nativeCompactionPolicy(MEMORY_BUDGET_DEFAULTS, 4_000, 10_000),
     (error: unknown) => error instanceof MemoryError && error.code === "budget-exceeded",
-    "a 48Ki background target cannot fit a 6Ki blocking threshold",
+    "a 64Ki background target cannot fit a 6Ki blocking threshold",
   );
   assert.throws(
     () => nativeCompactionPolicy(MEMORY_BUDGET_DEFAULTS, 0),

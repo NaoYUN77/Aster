@@ -269,22 +269,33 @@ test("memory-fs: buildInstructions is byte-identical without memoryFiles", () =>
   assert.ok(instructions.endsWith("Do not claim an action succeeded unless the tool result confirms it."));
 });
 
-test("memory-fs: buildInstructions appends the directory and fenced data at a fixed position", () => {
+test("memory-fs: buildInstructions appends a fixed directory pointer without memory content", () => {
   const input = {
     workingDirectory: "/srv/aster/workspace",
     reminders: false,
     browser: false,
-    memoryFiles: { directory: "/srv/aster/data/memory-fs", text: "## MEMORY.md\n\nhello\n" },
+    memoryFiles: { directory: "/srv/aster/data/memory-fs" },
   } as const;
   const instructions = buildInstructions(input);
   const base = instructions.indexOf("Do not claim an action succeeded unless the tool result confirms it.");
   const statement = instructions.indexOf("Durable memory is the directory at /srv/aster/data/memory-fs");
-  const open = instructions.indexOf("<memory-files>");
-  const body = instructions.indexOf("## MEMORY.md");
-  assert.ok(base >= 0 && statement > base && open > statement && body > open);
+  assert.ok(base >= 0 && statement > base);
+  assert.match(instructions, /reproduces the current index at the tail of your context inside <memory-files>/);
   assert.equal(instructions.includes("git"), false, "the owner prompt never mentions git");
-  assert.ok(instructions.endsWith("</memory-files>"));
-  assert.equal(instructions.split("</memory-files>").length - 1, 1);
+});
+
+test("memory-fs: the prompt names the memory fence but never opens it", () => {
+  // The pointer mentions <memory-files> to describe the tail projection, yet the prompt itself
+  // carries no fenced body — the rendered index is appended at the context tail instead, so a
+  // MEMORY.md rewrite cannot move block A.
+  const instructions = buildInstructions({
+    workingDirectory: "/srv/aster/workspace",
+    reminders: false,
+    browser: false,
+    memoryFiles: { directory: "/srv/aster/data/memory-fs" },
+  });
+  assert.match(instructions, /<memory-files>/);
+  assert.equal(instructions.includes("</memory-files>"), false, "no fenced body lives in the prompt");
 });
 
 test("memory-fs: config defaults, switch, and validation", () => {

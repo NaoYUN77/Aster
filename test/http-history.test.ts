@@ -158,6 +158,52 @@ test("host messages are durable, key-idempotent and survive a restart", async ()
   }
 });
 
+test("history maps request ids incrementally: each call resumes the index, not a rescan", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "aster-history-incremental-"));
+  const faux = fauxProvider({ provider: "openai" });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  let app: Awaited<ReturnType<typeof openAgent>> | undefined;
+  const signal = new AbortController().signal;
+  try {
+    faux.setResponses([
+      fauxAssistantMessage("a1"),
+      fauxAssistantMessage("a2"),
+      fauxAssistantMessage("a3"),
+    ]);
+    app = await openAgent(config(directory), models);
+    const ask = (id: string) => app!.reply({
+      requestId: `web:inc:${id}`,
+      conversationId: "owner",
+      senderId: "1",
+      text: `q${id}`,
+    }, signal);
+
+    // Read history between every request: each call must return the full correct mapping even
+    // though the request index resumes at the newest submission id rather than rescanning.
+    const requestIdsByCall: (string | null)[][] = [];
+    assert.equal(await ask("1"), "a1");
+    requestIdsByCall.push((await app.history({ limit: 20 })).messages.map((m) => m.requestId));
+    assert.equal(await ask("2"), "a2");
+    requestIdsByCall.push((await app.history({ limit: 20 })).messages.map((m) => m.requestId));
+    assert.equal(await ask("3"), "a3");
+    requestIdsByCall.push((await app.history({ limit: 20 })).messages.map((m) => m.requestId));
+
+    assert.deepEqual(requestIdsByCall[0], ["web:inc:1", "web:inc:1"]);
+    assert.deepEqual(requestIdsByCall[1], ["web:inc:1", "web:inc:1", "web:inc:2", "web:inc:2"]);
+    assert.deepEqual(requestIdsByCall[2], [
+      "web:inc:1", "web:inc:1", "web:inc:2", "web:inc:2", "web:inc:3", "web:inc:3",
+    ]);
+
+    // A final read with nothing new to index returns the same page.
+    const again = await app.history({ limit: 20 });
+    assert.deepEqual(again.messages.map((m) => m.requestId), requestIdsByCall[2]);
+  } finally {
+    await app?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("$model stays host-side: no model call and no durable user row", async () => {
   const directory = await mkdtemp(join(tmpdir(), "aster-history-model-"));
   const faux = fauxProvider({

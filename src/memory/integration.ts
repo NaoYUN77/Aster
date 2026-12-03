@@ -57,6 +57,7 @@ import {
   type Session,
 } from "@earendil-works/pi-durable";
 import {
+  CORE_MEMORY_PROJECTION_KIND,
   CYCLE_SNAPSHOT_KIND,
   MemoryError,
   type CycleSnapshot,
@@ -64,9 +65,10 @@ import {
   type SnapshotFacts,
 } from "./contracts.js";
 import {
+  coreMemoryWrite,
   measureRequest,
   planRequest,
-  sameFacts,
+  renderSnapshot,
   snapshotOfProjection,
 } from "./context.js";
 import { readWorking } from "./working.js";
@@ -74,13 +76,16 @@ import { createWorkingExtension } from "./working-tools.js";
 import { createDreamingRunner, type DreamingConfig, type DreamingInput, type DreamingRunner, type DreamingTurn } from "./dreaming.js";
 import type { MemoryFs } from "./fs/store.js";
 import {
+  comparePrefix,
   createCompactionExtension,
   evaluateCompaction,
   nativeCompactionPolicy,
   publishedSnapshot,
   readCompactionTurnCount,
   recordCompletedUserRequest,
+  requestPrefixFingerprint,
   type CompactionUsageObservation,
+  type PrefixFingerprint,
   type SummaryModelSource,
 } from "./compaction.js";
 import { buildActivityDigest, type ActivitySource } from "./activity.js";
@@ -109,6 +114,17 @@ export type MemoryIntegrationOptions = {
    * into the next run. Late-bound because the composition root is built before the Harness opens.
    */
   readonly storage?: () => Storage;
+  /**
+   * Live renderer of durable core memory (MEMORY.md), resolved per request. The rendered body is
+   * projected at the context tail — never into block A — and its `hash` becomes the cycle's
+   * `memoryDigest`, so an index edit refreshes one trailing entry instead of moving the prefix.
+   */
+  readonly coreMemory?: () => Promise<{ readonly text: string; readonly hash: string } | undefined>;
+  /**
+   * Tool names offered on the adapted request, in offer order. They feed the per-request prefix
+   * fingerprint log, so a tool-catalog change is observable as a `tools` block move.
+   */
+  readonly toolNames?: () => readonly string[];
   /** Identifiers-and-codes-only observation; defaults to a one-line stderr log. */
   readonly log?: (event: MemoryLogEvent) => void;
   /** Optional observer invoked after every compaction summary LLM attempt (ADR-0007). */
@@ -134,6 +150,8 @@ export type MemoryLogEvent = {
   readonly action?: string;
   readonly code?: string | null;
   readonly turns?: number;
+  /** A short content digest (prefix fingerprint, memory hash) when an event reports identity. */
+  readonly digest?: string;
   readonly durationMs?: number;
 };
 
@@ -164,6 +182,8 @@ export class MemoryIntegration {
   #rootConversationId: ConversationId | undefined;
   #dreaming: DreamingRunner | undefined;
   #closed = false;
+  /** Last fingerprint logged per conversation, so a moved prefix reports which block moved. */
+  readonly #prefixFingerprints = new Map<ConversationId, PrefixFingerprint>();
 
   constructor(options: MemoryIntegrationOptions) {
     this.#options = options;
@@ -297,6 +317,10 @@ export class MemoryIntegration {
       return { kind };
     }
 
+    // Core memory rides the context tail, never the prefix: the owner conversation's MEMORY.md
+    // is (re)projected for every new request and supersedes its earlier render in place.
+    const core = conversation.id === this.#rootConversationId ? await this.#options.coreMemory?.() : undefined;
+
     // A projection committed for this request whose input was never submitted is reused as
     // written (§6): recomputing it could publish different bytes for the same fact.
     const projectionId = projectionRequestId(request.requestId);
@@ -305,16 +329,25 @@ export class MemoryIntegration {
       context,
     );
     if (priorProjection !== undefined && priorProjection.status !== "unanswered") {
+      if (core !== undefined) {
+        const view = await root.context(context);
+        await this.#projectCoreMemory(root, core, view.entries, request.requestId, context);
+      }
       this.#log({ event: "memory.prepare", conversationId: root.id, requestId: request.requestId, action: "reuse-projection", durationMs: Date.now() - started });
       return { kind: "new", action: "reuse-projection" };
     }
 
-    const facts = await this.currentFacts();
+    // The root conversation reuses the render already resolved above, so the recorded digest and
+    // the projected bytes cannot disagree about which MEMORY.md this request carried.
+    const facts = core === undefined
+      ? await this.currentFacts()
+      : { instructionsDigest: digestText(this.#options.instructions), memoryDigest: core.hash };
     let view = await root.context(context);
     let cycle = scanCycle(view.entries);
     const working = await readWorking(session, root.id, context);
     let compactable = compactableTokens(view, this.#options.budget.recentVerbatimTokens);
-    if (cycle.snapshot !== undefined && compactable <= 0 && !sameFacts(cycle.snapshot.facts, facts)) {
+    if (cycle.snapshot !== undefined && compactable <= 0
+      && cycle.snapshot.facts.instructionsDigest !== facts.instructionsDigest) {
       // The inputs B was built from changed and there is nothing to summarize (§14.2 step 6
       // would refuse the request outright). The design's own rule for a change that cannot be
       // carried by a tail revision is to end the cycle explicitly (§6): reset, then let the
@@ -356,12 +389,56 @@ export class MemoryIntegration {
       // switch is confirmed from durable facts at a later boundary, never from this call.
       await root.compact(undefined, context);
     }
+    // The memory write lands after any plan write so it sits at the true tail, right before the
+    // input the adapter submits next. `view.entries` still names every earlier projection of the
+    // kind — plan writes never add one — so the stale view is enough to supersede them.
+    if (core !== undefined) await this.#projectCoreMemory(root, core, view.entries, request.requestId, context);
+    this.#prefixFingerprint(root.id, cycle.snapshot, request.requestId);
     this.#log({
       event: "memory.prepare", conversationId: root.id, requestId: request.requestId,
       action: plan.action.kind, turns: await readCompactionTurnCount(session, root.id, context),
       durationMs: Date.now() - started,
     });
     return { kind: "new", action: plan.action.kind };
+  }
+
+  /**
+   * Log the adapted request's prefix fingerprint (instructions + snapshot + offered tools) and
+   * which block moved since the previous request on the same conversation. The digest is a local
+   * byte identity for comparing KV-cache prefix stability in production logs (06-G).
+   */
+  #prefixFingerprint(conversationId: ConversationId, snapshot: CycleSnapshot | undefined, requestId: string): void {
+    const fingerprint = requestPrefixFingerprint({
+      instructionsText: this.#options.instructions,
+      snapshotText: snapshot === undefined ? "" : renderSnapshot(snapshot),
+      toolNames: this.#options.toolNames?.() ?? [],
+    });
+    const previous = this.#prefixFingerprints.get(conversationId);
+    this.#prefixFingerprints.set(conversationId, fingerprint);
+    const moved = previous === undefined ? [] : comparePrefix(previous, fingerprint).changedBlocks;
+    this.#log({
+      event: "memory.prefix", conversationId, requestId,
+      action: moved.length === 0 ? "stable" : `moved:${moved.join("+")}`,
+      digest: fingerprint.digest.slice(0, 12),
+    });
+  }
+
+  /**
+   * Keep exactly one live `<memory-files>` render at the context tail: appended only when the
+   * rendered hash moved, superseding every earlier projection of the kind through edits. An empty
+   * index is not projected until a first live projection exists to retract.
+   */
+  async #projectCoreMemory(
+    root: Conversation,
+    core: { readonly text: string; readonly hash: string },
+    viewEntries: readonly EntryRecord[],
+    requestId: string,
+    context: Context,
+  ): Promise<void> {
+    const projected = await projectCoreMemory(root, core, requestId, context, viewEntries);
+    if (projected) {
+      this.#log({ event: "memory.core", conversationId: root.id, requestId, action: "projected", digest: core.hash.slice(0, 12) });
+    }
   }
 
   /**
@@ -451,16 +528,15 @@ export class MemoryIntegration {
   }
 
   /**
-   * Facts B is built from. The instructions are one: B is rendered to sit behind this exact
-   * block A, so an upgraded prompt ends the cycle (§14.2). There is no external memory file:
-   * workspace/MEMORY.md was retired (ADR-0004); long-term facts live in the working state this
-   * integration manages, whose changes flow through the cycle machinery itself — so there is no
-   * memory version B depends on, and `memoryDigest` is honestly
-   * `null`. A host that ever loads external memory content into B must supply its digest
-   * here and accept cycle invalidation.
+   * Facts B is built from. The instructions digest is the one invalidating fact: B is rendered to
+   * sit behind this exact block A, so an upgraded prompt ends the cycle (§14.2). `memoryDigest`
+   * records the currently rendered MEMORY.md when the host supplies `coreMemory` — a version the
+   * trailing projection keeps live for the model, so it is lineage metadata for the snapshot,
+   * never a prefix input.
    */
   async currentFacts(): Promise<SnapshotFacts> {
-    return { instructionsDigest: digestText(this.#options.instructions), memoryDigest: null };
+    const core = await this.#options.coreMemory?.();
+    return { instructionsDigest: digestText(this.#options.instructions), memoryDigest: core?.hash ?? null };
   }
 
   /**
@@ -590,6 +666,39 @@ export function projectionRequestId(requestId: string): string {
   return `memory:projection:${requestId}`;
 }
 
+/** The submission key of one request's core-memory tail write; stable across its retries. */
+export function coreMemoryRequestId(requestId: string): string {
+  return `memory:core:${requestId}`;
+}
+
+/**
+ * Keep exactly one live `<memory-files>` render at a conversation's context tail. Appends a
+ * `CORE_MEMORY_PROJECTION_KIND` write only when the rendered hash moved (or a prior projection
+ * must be retracted), superseding every earlier projection through entry edits, and resolves
+ * `true` when a write was placed. Callers that already hold a context view pass its entries; the
+ * view stays valid for this scan even when plan writes landed after it — they never add this kind.
+ */
+export async function projectCoreMemory(
+  conversation: Conversation,
+  core: { readonly text: string; readonly hash: string },
+  requestId: string,
+  context: Context,
+  viewEntries?: readonly EntryRecord[],
+): Promise<boolean> {
+  const entries = viewEntries ?? (await conversation.context(context)).entries;
+  const priors = entries.filter((entry) => entry.kind === CORE_MEMORY_PROJECTION_KIND);
+  const latestHash = (priors.at(-1)?.data as { readonly hash?: unknown } | undefined)?.hash;
+  if (latestHash === core.hash) return false;
+  if (priors.length === 0 && core.text.trim() === "") return false;
+  const { draft } = coreMemoryWrite(core, priors.map((entry) => entry.id));
+  const submission = await conversation.submit(
+    { type: "write", entry: draft, requestId: coreMemoryRequestId(requestId) },
+    context,
+  );
+  await submission.status(context);
+  return true;
+}
+
 function digestText(text: string): string {
   return createHash("sha256").update(text).digest("hex").slice(0, 32);
 }
@@ -659,7 +768,7 @@ function compactableTokens(
   let compactable = 0;
   for (let index = view.entries.length - 1; index >= 0; index -= 1) {
     const entry = view.entries[index]!;
-    if (entry.kind === "pi.compaction" || entry.kind === CYCLE_SNAPSHOT_KIND || entry.kind === REVISION_PROJECTION_KIND || entry.kind === "pi.reset") continue;
+    if (entry.kind === "pi.compaction" || entry.kind === CYCLE_SNAPSHOT_KIND || entry.kind === REVISION_PROJECTION_KIND || entry.kind === CORE_MEMORY_PROJECTION_KIND || entry.kind === "pi.reset") continue;
     const tokens = estimateTextTokens(messageText(view.contributions[index] ?? []));
     if (tail < recentVerbatimTokens) tail += tokens;
     else compactable += tokens;
@@ -689,6 +798,8 @@ function transcriptExcerpt(
   const lines: string[] = [];
   let turns = 0;
   for (let index = entries.length - 1; index >= 0 && turns <= DREAMING_TRANSCRIPT_TURNS; index -= 1) {
+    // A core-memory projection is host-rendered data, not a turn the owner took.
+    if (entries[index]?.kind === CORE_MEMORY_PROJECTION_KIND) continue;
     for (const message of contributions[index] ?? []) {
       if (message.role === "user") {
         turns += 1;

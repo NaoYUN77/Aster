@@ -48,6 +48,11 @@ export const WORKING_ANCHOR_KIND = "personal.working.anchor";
 export const WORKING_COMPLETED_KIND = "personal.working.completed";
 export const WORKING_RECEIPT_KIND = "personal.working.receipt";
 export const CYCLE_SNAPSHOT_KIND = "personal.cycle";
+/**
+ * The trailing core-memory write: MEMORY.md's rendered body carried as a passive entry at the
+ * context tail, so block A never embeds memory text and stays byte-stable across edits.
+ */
+export const CORE_MEMORY_PROJECTION_KIND = "personal.memory.projection";
 export const CYCLE_BLOCK_OPEN = "<cycle-snapshot>";
 export const CYCLE_BLOCK_CLOSE = "</cycle-snapshot>";
 /** A revision the active context lacks; carried in C so the model reads the current state. */
@@ -624,7 +629,9 @@ export type MemoryBudget = Static<typeof MemoryBudgetSchema>;
 
 /** Initial experimental values (Ki = 1024), measured rather than hard limits. */
 export const MEMORY_BUDGET_DEFAULTS: MemoryBudget = {
-  backgroundTargetTokens: 48 * 1024,
+  // The distance between the blocking threshold and the background trigger. Widened so the
+  // background pass starts early enough to finish before a long generation hits the block.
+  backgroundTargetTokens: 64 * 1024,
   recentVerbatimTokens: 16 * 1024,
   snapshotTokens: 6 * 1024,
   narrativeTokens: 3 * 1024,
