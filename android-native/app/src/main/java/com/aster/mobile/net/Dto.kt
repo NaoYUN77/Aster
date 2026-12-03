@@ -341,3 +341,481 @@ class ApiException(
     val httpStatus: Int = 0,
     val requestStatus: String? = null,
 ) : Exception(message)
+
+/* ============================ usage (spec 04) ============================ */
+
+@Serializable
+data class ContextOccupancySnapshot(
+    val usedTokens: Long = 0,
+    val contextWindow: Long? = null,
+    val ratio: Double? = null,
+    val provider: String? = null,
+    val modelId: String? = null,
+    val updatedAt: Long? = null,
+    val inputTokens: Long = 0,
+    val outputTokens: Long = 0,
+    val cacheReadTokens: Long = 0,
+    val cacheWriteTokens: Long = 0,
+    val reasoningTokens: Long = 0,
+)
+
+@Serializable
+data class UsageTotals(
+    val calls: Long = 0,
+    val inputTokens: Long = 0,
+    val outputTokens: Long = 0,
+    val cacheReadTokens: Long = 0,
+    val cacheWriteTokens: Long = 0,
+    val reasoningTokens: Long = 0,
+    val totalTokens: Long = 0,
+    val cacheHitRate: Double? = null,
+    val costUsd: Double? = null,
+)
+
+@Serializable
+data class UsageTrendPoint(
+    val key: String = "",
+    val label: String = "",
+    val calls: Long = 0,
+    val inputTokens: Long = 0,
+    val outputTokens: Long = 0,
+    val cacheReadTokens: Long = 0,
+    val cacheWriteTokens: Long = 0,
+    val totalTokens: Long = 0,
+    val costUsd: Double? = null,
+)
+
+@Serializable
+data class UsageBySourceItem(
+    val source: String = "",
+    val calls: Long = 0,
+    val inputTokens: Long = 0,
+    val outputTokens: Long = 0,
+    val cacheReadTokens: Long = 0,
+    val cacheWriteTokens: Long = 0,
+    val totalTokens: Long = 0,
+    val share: Double = 0.0,
+    val costUsd: Double? = null,
+)
+
+@Serializable
+data class UsageByModelItem(
+    val provider: String = "",
+    val modelId: String = "",
+    val calls: Long = 0,
+    val inputTokens: Long = 0,
+    val outputTokens: Long = 0,
+    val cacheReadTokens: Long = 0,
+    val cacheHitRate: Double? = null,
+    val totalTokens: Long = 0,
+    val share: Double = 0.0,
+    val costUsd: Double? = null,
+)
+
+@Serializable
+data class UsageCallItem(
+    val id: Long = 0,
+    val timestamp: Long = 0,
+    val source: String = "",
+    val subagentId: String? = null,
+    val provider: String = "",
+    val modelId: String = "",
+    val inputTokens: Long = 0,
+    val outputTokens: Long = 0,
+    val cacheReadTokens: Long = 0,
+    val cacheWriteTokens: Long = 0,
+    val reasoningTokens: Long = 0,
+    val totalTokens: Long = 0,
+    val costUsd: Double? = null,
+    val durationMs: Long? = null,
+    val contextWindow: Long? = null,
+)
+
+@Serializable
+data class UsageBudgetState(
+    val dailyTokenBudget: Long? = null,
+    val todayTokens: Long = 0,
+    val lastAlertDate: String? = null,
+)
+
+@Serializable
+data class UsageAvailableModel(val provider: String = "", val modelId: String = "")
+
+@Serializable
+data class UsageSummaryResponse(
+    val range: String = "1d",
+    val timezone: String = "",
+    val contextOccupancy: ContextOccupancySnapshot = ContextOccupancySnapshot(),
+    val totals: UsageTotals = UsageTotals(),
+    val trend: List<UsageTrendPoint> = emptyList(),
+    val bySource: List<UsageBySourceItem> = emptyList(),
+    val byModel: List<UsageByModelItem> = emptyList(),
+    val availableModels: List<UsageAvailableModel> = emptyList(),
+    val recentCalls: List<UsageCallItem> = emptyList(),
+    val budget: UsageBudgetState = UsageBudgetState(),
+)
+
+@Serializable
+data class UsageBudgetResponse(val budget: UsageBudgetState = UsageBudgetState())
+
+/* ============================ connectors ============================ */
+
+@Serializable
+data class ConnectorDefinition(
+    val provider: String = "",
+    val displayName: String = "",
+    val transport: String = "oauth",
+    val defaultScopes: List<String> = emptyList(),
+    val tools: List<String> = emptyList(),
+)
+
+@Serializable
+data class ConnectorConnection(
+    val id: String = "",
+    val provider: String = "",
+    val slug: String = "",
+    val status: String = "",
+    val accountLabel: String? = null,
+    val scopes: List<String> = emptyList(),
+    val createdAt: String? = null,
+    val updatedAt: String? = null,
+    val lastErrorCode: String? = null,
+)
+
+@Serializable
+data class ConnectorListResponse(
+    val providers: List<ConnectorDefinition> = emptyList(),
+    val connections: List<ConnectorConnection> = emptyList(),
+)
+
+@Serializable
+data class CreateConnectorRequest(val provider: String, val slug: String)
+
+@Serializable
+data class CreateConnectorResponse(
+    val connection: ConnectorConnection? = null,
+    val created: Boolean = false,
+)
+
+@Serializable
+data class OAuthStartResponse(val url: String = "")
+
+/* ============================ mcp ============================ */
+
+@Serializable
+data class McpServerSummary(
+    val name: String = "",
+    val transport: String = "http",
+    val url: String? = null,
+    val hasOAuth: Boolean = false,
+    val authStatus: String = "none",
+    val available: Boolean = false,
+    val toolCount: Int = 0,
+    val redirectPort: Int? = null,
+    val callbackUrl: String? = null,
+    val lastErrorCode: String? = null,
+)
+
+@Serializable
+data class McpServersResponse(val items: List<McpServerSummary> = emptyList())
+
+@Serializable
+data class McpOAuthStartRequest(val mode: String = "web", val redirectUrl: String? = null)
+
+@Serializable
+data class McpSignInStartResult(
+    val kind: String = "",
+    val serverName: String = "",
+    val reconnected: Boolean = false,
+    val toolCount: Int = 0,
+    val reconnectErrorCode: String? = null,
+    val authorizationUrl: String = "",
+    val redirectUrl: String = "",
+    val state: String = "",
+    val scope: String? = null,
+)
+
+@Serializable
+data class McpSignInCompleteRequest(val state: String, val redirectUrl: String)
+
+@Serializable
+data class McpSignInCompleteResult(
+    val serverName: String = "",
+    val reconnected: Boolean = false,
+    val toolCount: Int = 0,
+    val reconnectErrorCode: String? = null,
+)
+
+/* ============================ secrets vault ============================ */
+
+@Serializable
+data class SavedSecretsResponse(val secrets: List<SavedSecretMetadata> = emptyList())
+
+@Serializable
+data class RevokeSecretResponse(val ok: Boolean = false, val id: String = "")
+
+/* ============================ providers & model routing ============================ */
+
+@Serializable
+data class ModelCost(
+    val input: Double = 0.0,
+    val output: Double = 0.0,
+    val cacheRead: Double = 0.0,
+    val cacheWrite: Double = 0.0,
+)
+
+@Serializable
+data class ConfiguredModel(
+    val id: String = "",
+    val name: String? = null,
+    val api: String = "openai-completions",
+    val contextWindow: Long = 0,
+    val maxTokens: Long = 0,
+    val reasoning: Boolean? = null,
+    val input: List<String> = emptyList(),
+    val origin: String? = null,
+)
+
+@Serializable
+data class ProviderPreset(
+    val presetId: String = "",
+    val label: String = "",
+    val category: String = "official",
+    val defaultApi: String = "openai-completions",
+    val supportedApis: List<String> = emptyList(),
+    val defaultBaseUrl: String = "",
+    val defaultAuthType: String = "api_key",
+    val supportsCatalogFetch: Boolean = false,
+    val defaultCatalogPath: String? = null,
+    val defaultModels: List<ConfiguredModel> = emptyList(),
+)
+
+@Serializable
+data class ProviderAuthView(
+    val type: String = "none",
+    val mode: String? = null,
+    val hasCredential: Boolean = false,
+    val hint: String? = null,
+    val envVar: String? = null,
+)
+
+@Serializable
+data class ProviderCatalog(val path: String = "", val timeoutMs: Int? = null)
+
+@Serializable
+data class ProviderRecordView(
+    val id: String = "",
+    val presetId: String? = null,
+    val label: String = "",
+    val source: String = "dynamic",
+    val enabled: Boolean = true,
+    val baseUrl: String = "",
+    val apiBaseUrls: Map<String, String> = emptyMap(),
+    val defaultApi: String = "openai-completions",
+    val auth: ProviderAuthView = ProviderAuthView(),
+    val catalog: ProviderCatalog? = null,
+    val models: List<ConfiguredModel> = emptyList(),
+    val updatedAt: String = "",
+)
+
+@Serializable
+data class ProviderPresetsResponse(val presets: List<ProviderPreset> = emptyList())
+
+@Serializable
+data class ProvidersListResponse(val items: List<ProviderRecordView> = emptyList())
+
+@Serializable
+data class ProviderResponse(val provider: ProviderRecordView = ProviderRecordView())
+
+@Serializable
+data class ProviderTestResult(
+    val ok: Boolean = false,
+    val latencyMs: Long = 0,
+    val discoveredModels: Int? = null,
+    val sampleModels: List<String> = emptyList(),
+    val models: List<ConfiguredModel> = emptyList(),
+    val errorCode: String? = null,
+    val message: String? = null,
+)
+
+@Serializable
+data class ProviderRefreshResponse(
+    val provider: ProviderRecordView = ProviderRecordView(),
+    val added: Int = 0,
+    val skipped: Int = 0,
+)
+
+@Serializable
+data class ProviderModelRef(val provider: String = "", val modelId: String = "")
+
+@Serializable
+data class ChatRouting(
+    val primary: ProviderModelRef = ProviderModelRef(),
+    val fallbacks: List<ProviderModelRef> = emptyList(),
+)
+
+@Serializable
+data class ModelRoutingConfig(
+    val chat: ChatRouting = ChatRouting(),
+    val subagent: ProviderModelRef? = null,
+    val dreaming: ProviderModelRef? = null,
+    val compaction: ProviderModelRef? = null,
+)
+
+@Serializable
+data class ModelRoutingResponse(
+    val routing: ModelRoutingConfig = ModelRoutingConfig(),
+    val resolved: Map<String, ProviderModelRef> = emptyMap(),
+    val effective: String? = null,
+)
+
+/* ============================ automations (workbench) ============================ */
+
+@Serializable
+data class RoutineScheduleSpec(
+    val kind: String = "",
+    val at: String? = null,
+    val days: List<Int> = emptyList(),
+    val minutes: Int? = null,
+    val from: String? = null,
+    val to: String? = null,
+)
+
+@Serializable
+data class RoutineScheduleView(
+    val routineId: Long = 0,
+    val kind: String = "",
+    val spec: RoutineScheduleSpec = RoutineScheduleSpec(),
+    val nextDueAt: String? = null,
+    val lastRunAt: String? = null,
+)
+
+@Serializable
+data class RoutineRunItem(
+    val id: Long = 0,
+    val routineId: Long = 0,
+    val runKey: String = "",
+    val trigger: String = "",
+    val status: String = "",
+    val scheduledFor: String? = null,
+    val notBefore: String? = null,
+    val startedAt: String? = null,
+    val finishedAt: String? = null,
+    val reply: String? = null,
+    val errorCode: String? = null,
+    val attempts: Int = 0,
+    val leaseUntil: String? = null,
+    val createdAt: String = "",
+)
+
+@Serializable
+data class RoutineItem(
+    val id: Long = 0,
+    val chatId: String = "",
+    val title: String = "",
+    val timezone: String = "",
+    val mode: String = "notify",
+    val brief: String? = null,
+    val text: String? = null,
+    val delivery: String = "always",
+    val status: String = "active",
+    val conversationId: Long? = null,
+    val consecutiveFailures: Int = 0,
+    val lastError: String? = null,
+    val createdAt: String = "",
+    val updatedAt: String = "",
+    val schedule: RoutineScheduleView? = null,
+    val recentRuns: List<RoutineRunItem> = emptyList(),
+)
+
+@Serializable
+data class WatcherSourceItem(
+    val id: Long = 0,
+    val watcherId: Long = 0,
+    val kind: String = "",
+    val location: String = "",
+    val mode: String = "poll",
+    val status: String = "",
+    val intervalSec: Int = 0,
+    val nextCheckAt: String? = null,
+    val reconcileAt: String? = null,
+    val failures: Int = 0,
+    val lastError: String? = null,
+    val lastCheckAt: String? = null,
+)
+
+@Serializable
+data class WatcherItem(
+    val id: Long = 0,
+    val chatId: String = "",
+    val threadTs: String? = null,
+    val kind: String = "",
+    val target: String = "",
+    val label: String = "",
+    val status: String = "",
+    val maxEventsPerHour: Int = 0,
+    val deliveryMode: String = "triage",
+    val triagePrompt: String? = null,
+    val createdAt: String = "",
+    val stoppedAt: String? = null,
+    val source: WatcherSourceItem? = null,
+)
+
+@Serializable
+data class WatchDigestItem(
+    val id: Long = 0,
+    val watcherId: Long = 0,
+    val eventId: Long = 0,
+    val text: String = "",
+    val status: String = "",
+    val createdAt: String = "",
+)
+
+@Serializable
+data class WatchDigest(val items: List<WatchDigestItem> = emptyList())
+
+@Serializable
+data class ReminderItem(
+    val id: Long = 0,
+    val chatId: String = "",
+    val ownerId: String = "",
+    val content: String = "",
+    val dueAt: String = "",
+    val timezone: String = "",
+    val createdAt: String = "",
+    val status: String = "pending",
+    val attempts: Int = 0,
+    val messageId: String? = null,
+    val sentAt: String? = null,
+    val failureCode: String? = null,
+)
+
+@Serializable
+data class RoutinesSection(
+    val enabled: Boolean = false,
+    val paused: Boolean = false,
+    val items: List<RoutineItem> = emptyList(),
+)
+
+@Serializable
+data class WatchersSection(
+    val enabled: Boolean = false,
+    val quietHours: String? = null,
+    val digestTime: String = "",
+    val timezone: String = "",
+    val items: List<WatcherItem> = emptyList(),
+    val digest: WatchDigest = WatchDigest(),
+)
+
+@Serializable
+data class RemindersSection(
+    val enabled: Boolean = false,
+    val items: List<ReminderItem> = emptyList(),
+)
+
+@Serializable
+data class AutomationsResponse(
+    val routines: RoutinesSection = RoutinesSection(),
+    val watchers: WatchersSection = WatchersSection(),
+    val reminders: RemindersSection = RemindersSection(),
+)

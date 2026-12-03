@@ -36,6 +36,19 @@ import androidx.compose.ui.unit.sp
 import com.aster.mobile.ui.markdown.MarkdownBlocks
 import com.aster.mobile.ui.theme.Piko
 
+/**
+ * Pure-JVM: index just past a bare `http(s)://` URL that starts at [start].
+ * Runs to whitespace, then strips trailing prose punctuation so
+ * `(见 https://a.b/c).` keeps the bracket outside the link.
+ */
+internal fun bareUrlEnd(text: String, start: Int): Int {
+    var end = start
+    while (end < text.length && !text[end].isWhitespace()) end++
+    // ASCII + common CJK closers — Chinese prose ends URLs with 。）》」 etc.
+    while (end > start && text[end - 1] in ".,;:!?)]}>\"'）。，；：！？、）》」』】") end--
+    return end
+}
+
 /** Inline markdown → AnnotatedString: **bold**, *italic* / _italic_, `code`, [text](url). */
 fun inlineMarkdown(
     text: String,
@@ -86,6 +99,18 @@ fun inlineMarkdown(
                         append(label)
                     }
                     i = urlEnd + 1
+                } else { append(text[i]); i += 1 }
+            }
+            text.startsWith("http://", i) || text.startsWith("https://", i) -> {
+                val end = bareUrlEnd(text, i)
+                if (end > i + "http://".length) {
+                    val url = text.substring(i, end)
+                    pushStringAnnotation(linkTag, url)
+                    withStyle(
+                        SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)
+                    ) { append(url) }
+                    pop()
+                    i = end
                 } else { append(text[i]); i += 1 }
             }
             (text[i] == '*' || text[i] == '_') -> {

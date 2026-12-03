@@ -67,6 +67,35 @@ object PairLink {
         return Parsed.Direct(normalized)
     }
 
+    /**
+     * Live green preview line under the pair field, mirroring the web
+     * ServerAddressForm: `已识别配对链接 · 网络 <net> · <target>`.
+     * Returns null when the input doesn't contain a recognizable pair link.
+     */
+    fun previewLine(raw: String): String? {
+        val token = extractToken(raw) ?: return null
+        val uri = try {
+            URI(token)
+        } catch (e: Exception) {
+            return null
+        }
+        val params = queryParams(uri.rawQuery)
+        val net = params["net"]?.takeIf { it.isNotBlank() } ?: return null
+        val target = params["target"]?.takeIf { it.isNotBlank() }
+            ?: params["peer"]?.takeIf { it.isNotBlank() }
+            ?: return null
+        return "已识别配对链接 · 网络 $net · $target"
+    }
+
+    /** Pull the first `aster://pair…` token out of a paste (may include banner text). */
+    private fun extractToken(input: String): String? {
+        val start = input.lowercase().indexOf("aster://pair")
+        if (start < 0) return null
+        val rest = input.substring(start)
+        val match = Regex("""^[^\s|('">\]]+""").find(rest) ?: return null
+        return match.value.trimEnd('.', ',', ';', ')')
+    }
+
     private fun queryParams(rawQuery: String?): Map<String, String> {
         if (rawQuery.isNullOrBlank()) return emptyMap()
         val out = LinkedHashMap<String, String>()
