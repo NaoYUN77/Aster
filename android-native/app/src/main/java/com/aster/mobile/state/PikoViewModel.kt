@@ -1,0 +1,663 @@
+package com.aster.mobile.state
+
+import android.app.Application
+import android.content.SharedPreferences
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.aster.mobile.AsterEasyTier
+import com.aster.mobile.AsterKeepAliveService
+import com.aster.mobile.AsterSyncWorker
+import com.aster.mobile.net.ApiException
+import com.aster.mobile.net.ApprovalRequestView
+import com.aster.mobile.net.BrowserHandoffView
+import com.aster.mobile.net.BrowserStatusSnapshot
+import com.aster.mobile.net.BrowserStreamClient
+import com.aster.mobile.net.CredentialRequestView
+import com.aster.mobile.net.LiveStreamSnapshot
+import com.aster.mobile.net.MessageModel
+import com.aster.mobile.net.ModelEntry
+import com.aster.mobile.net.ModelsResponse
+import com.aster.mobile.net.PairLink
+import com.aster.mobile.net.PikoApiClient
+import com.aster.mobile.net.PikoSseClient
+import com.aster.mobile.net.QueuedRequest
+import com.aster.mobile.net.SecretInjectionRequestView
+import com.aster.mobile.net.ServerEvent
+import com.aster.mobile.net.UiMessage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+/**
+ * Single state owner for the whole app — the Kotlin equivalent of the web client's
+ * zustand stores (chat / connection / queue / approvals / secrets / browser / model).
+ */
+class PikoViewModel(app: Application) : AndroidViewModel(app) {
+
+    enum class ConnectionState { UNPAIRED, CONNECTING, CONNECTED, ERROR }
+
+    data class UiState(
+        val connection: ConnectionState = ConnectionState.UNPAIRED,
+        val baseUrl: String = "",
+        val tunnelPort: Int = 0,
+        val error: String? = null,
+        val messages: List<ChatItem> = emptyList(),
+        val serverMessages: List<UiMessage> = emptyList(),
+        val hasMore: Boolean = false,
+        val nextCursor: String? = null,
+        val live: LiveStreamSnapshot? = null,
+        val activeRequestId: String? = null,
+        val activeStatus: String? = null,
+        val queue: List<QueuedRequest> = emptyList(),
+        val promoting: Set<String> = emptySet(),
+        val approvals: List<ApprovalRequestView> = emptyList(),
+        val pendingSecrets: List<SecretInjectionRequestView> = emptyList(),
+        val credentialRequest: CredentialRequestView? = null,
+        val browser: BrowserStatusSnapshot? = null,
+        val handoff: BrowserHandoffView? = null,
+        val models: ModelsResponse? = null,
+        val sseState: PikoSseClient.State = PikoSseClient.State.IDLE,
+        val keepAliveEnabled: Boolean = false,
+        val notificationsGranted: Boolean = true,
+        val toast: String? = null,
+    )
+
+    private val _ui = MutableStateFlow(UiState())
+    val ui: StateFlow<UiState> = _ui.asStateFlow()
+
+    private val app: Application = app
+    private val cache = MessageCache(app)
+    private val outgoing = LinkedHashMap<String, OutgoingMessage>()
+    private val remoteSteers = LinkedHashMap<String, OutgoingMessage>()
+
+    private var api: PikoApiClient? = null
+    private var sse: PikoSseClient? = null
+    private var sseCollectJob: Job? = null
+    private var historyJob: Job? = null
+
+    val browserStream by lazy { BrowserStreamClient(api!!, viewModelScope) }
+
+    private val keepAlivePrefs: SharedPreferences
+        get() = app.getSharedPreferences("aster_keepalive", 0)
+
+    companion object {
+        // Shared with AsterKeepAliveService (its PREFS_NAME/PREF_* are package-private Java).
+        private const val KEY_BASE_URL = "baseUrl"
+        private const val KEY_LAST_EVENT_ID = "lastEventId"
+    }
+
+    init {
+        // SWR: paint the last snapshot immediately, before any network touches glass.
+        val cached = cache.load()
+        if (cached.isNotEmpty()) {
+            update { s ->
+                s.copy(
+                    serverMessages = cached,
+                    messages = Conversation.mergeHistory(cached, outgoing.values.toList(), remoteSteers.values.toList()),
+                )
+            }
+        }
+        autoConnect()
+    }
+
+    private inline fun update(crossinline f: (UiState) -> UiState) {
+        _ui.value = f(_ui.value)
+    }
+
+    /* ============================ connection ============================ */
+
+    /** Stored pair info present → reconnect without any user involvement. */
+    private fun autoConnect() {
+        val pairLink = AsterEasyTier.pairLinkFromPreferences(app)
+        val direct = keepAlivePrefs.getString("directBaseUrl", "") ?: ""
+        when {
+            !pairLink.isNullOrBlank() -> connect(PairLink.Parsed.EasyTier(pairLink, null))
+            !direct.isBlank() -> connect(PairLink.Parsed.Direct(direct))
+        }
+    }
+
+    fun pair(raw: String) {
+        val parsed = try {
+            PairLink.parse(raw)
+        } catch (e: PairLink.ParseException) {
+            update { it.copy(error = e.message) }
+            return
+        }
+        when (parsed) {
+            is PairLink.Parsed.Direct ->
+                keepAlivePrefs.edit().putString("directBaseUrl", parsed.baseUrl).apply()
+            is PairLink.Parsed.EasyTier -> Unit // persisted by AsterEasyTier.connect
+        }
+        connect(parsed)
+    }
+
+    fun connect(parsed: PairLink.Parsed) {
+        update { it.copy(connection = ConnectionState.CONNECTING, error = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val base = when (parsed) {
+                    is PairLink.Parsed.Direct -> parsed.baseUrl
+                    is PairLink.Parsed.EasyTier ->
+                        AsterEasyTier.connect(app, parsed.pairLink)
+                }
+                onTunnelReady(base)
+            } catch (e: Exception) {
+                update {
+                    it.copy(
+                        connection = ConnectionState.ERROR,
+                        error = e.message ?: "连接失败",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Health probe after the tunnel reports bound — the HTTP server inside the mesh
+     * needs a beat to come up, so probe at 600ms then step +300ms until ok (~6s max).
+     */
+    private suspend fun onTunnelReady(base: String) {
+        val client = PikoApiClient(base)
+        var delayMs = 600L
+        var lastError: Exception? = null
+        repeat(10) {
+            try {
+                client.health()
+                onConnected(client, base)
+                return
+            } catch (e: Exception) {
+                lastError = e
+                delay(delayMs)
+                delayMs += 300L
+            }
+        }
+        update {
+            it.copy(
+                connection = ConnectionState.ERROR,
+                error = lastError?.message ?: "服务器健康检查未通过",
+            )
+        }
+    }
+
+    private suspend fun onConnected(client: PikoApiClient, base: String) {
+        api = client
+        keepAlivePrefs.edit().putString(KEY_BASE_URL, base).apply()
+        update {
+            it.copy(
+                connection = ConnectionState.CONNECTED,
+                baseUrl = base,
+                tunnelPort = base.substringAfterLast(':').toIntOrNull() ?: 0,
+                keepAliveEnabled = AsterKeepAliveService.isEnabledInPreferences(app),
+            )
+        }
+        startSse()
+        refreshAll()
+    }
+
+    private fun refreshAll() {
+        viewModelScope.launch {
+            refreshHistory()
+            refreshQueue()
+            refreshModels()
+            refreshApprovals()
+            refreshPendingSecrets()
+            refreshBrowserStatus()
+        }
+    }
+
+    /* ============================ SSE ============================ */
+
+    private fun startSse() {
+        sse?.stop()
+        val cursorStore = object : PikoSseClient.CursorStore {
+            override fun load(): Long = AsterKeepAliveService.lastEventIdFromPreferences(app)
+            override fun save(id: Long) {
+                keepAlivePrefs.edit().putLong(KEY_LAST_EVENT_ID, id).apply()
+            }
+        }
+        val client = PikoSseClient(
+            baseUrlProvider = { _ui.value.baseUrl },
+            cursorStore = cursorStore,
+            onEvent = { ev, _ -> handleEvent(ev) },
+        )
+        sse = client
+        client.start(viewModelScope)
+        sseCollectJob?.cancel()
+        sseCollectJob = viewModelScope.launch {
+            client.state.collect { st -> update { it.copy(sseState = st) } }
+        }
+    }
+
+    private fun handleEvent(ev: ServerEvent) {
+        when (ev) {
+            is ServerEvent.Snapshot -> {
+                update { s ->
+                    s.copy(
+                        activeRequestId = ev.activeRequest?.requestId,
+                        activeStatus = ev.activeRequest?.status,
+                        queue = ev.queue ?: s.queue,
+                        approvals = ev.pendingApprovals ?: s.approvals,
+                        live = ev.live ?: s.live,
+                        browser = ev.browser ?: s.browser,
+                        pendingSecrets = ev.pendingSecretInjections ?: s.pendingSecrets,
+                    )
+                }
+                ev.browser?.pendingHandoff?.let { h -> update { it.copy(handoff = h) } }
+            }
+            is ServerEvent.QueueChanged -> {
+                val reconciled = Conversation.reconcileWithQueue(outgoing.values.toList(), ev.items)
+                outgoing.clear()
+                reconciled.forEach { outgoing[it.clientMessageId] = it }
+                update { it.copy(queue = ev.items, promoting = emptySet()) }
+                emitMessages()
+            }
+            is ServerEvent.RequestQueued -> update { s ->
+                if (s.queue.any { it.requestId == ev.requestId }) s
+                else s.copy(queue = s.queue + QueuedRequest(ev.requestId, ev.clientMessageId, "", 0))
+            }
+            is ServerEvent.RequestRunning -> {
+                update { s ->
+                    s.copy(
+                        activeRequestId = ev.requestId,
+                        activeStatus = "running",
+                        queue = s.queue.filterNot { it.requestId == ev.requestId },
+                    )
+                }
+                markOutgoingRunning(ev.requestId)
+            }
+            is ServerEvent.RequestDone -> {
+                update { it.copy(activeRequestId = null, activeStatus = null, live = null) }
+                mergeDoneMessage(ev.message)
+                refreshHistory()
+            }
+            is ServerEvent.RequestFailed -> {
+                update { it.copy(activeRequestId = null, activeStatus = null, live = null) }
+                refreshHistory()
+            }
+            is ServerEvent.RequestAborted -> {
+                update { s ->
+                    s.copy(
+                        activeRequestId = if (s.activeRequestId == ev.requestId) null else s.activeRequestId,
+                        activeStatus = if (s.activeRequestId == ev.requestId) null else s.activeStatus,
+                        live = if (s.activeRequestId == ev.requestId) null else s.live,
+                        queue = s.queue.filterNot { it.requestId == ev.requestId },
+                    )
+                }
+                removeOutgoingByRequestId(ev.requestId)
+                refreshHistory()
+            }
+            is ServerEvent.RequestSteered -> {
+                // Own optimistic steer? Fill requestId only. Remote steer → temp user row.
+                val own = outgoing.values.find { it.clientMessageId == ev.clientMessageId }
+                if (own != null) {
+                    outgoing[own.clientMessageId] = Conversation.markSteerEcho(own, ev.steerId)
+                } else if (!remoteSteers.containsKey(ev.steerId)) {
+                    remoteSteers[ev.steerId] =
+                        Conversation.remoteSteerRow(ev.steerId, ev.clientMessageId, ev.text, ev.createdAt)
+                }
+                emitMessages()
+            }
+            is ServerEvent.SteerDone -> {
+                mergeDoneMessage(ev.message)
+                refreshHistory()
+            }
+            is ServerEvent.LiveStream -> update { it.copy(live = ev.live) }
+            is ServerEvent.ModelChanged -> update { s ->
+                s.copy(models = s.models?.copy(current = ev.current))
+            }
+            is ServerEvent.HostMessage -> {
+                mergeDoneMessage(ev.message)
+                refreshHistory()
+            }
+            is ServerEvent.ApprovalRequested -> update { s ->
+                s.copy(approvals = (s.approvals.filterNot { it.id == ev.approval.id } + ev.approval))
+            }
+            is ServerEvent.ApprovalResolved -> update { s ->
+                s.copy(approvals = s.approvals.filterNot { it.id == ev.approval.id })
+            }
+            is ServerEvent.SecretInjectionRequested -> update { s ->
+                s.copy(pendingSecrets = (s.pendingSecrets.filterNot { it.id == ev.request.id } + ev.request))
+            }
+            is ServerEvent.SecretInjectionResolved -> update { s ->
+                s.copy(pendingSecrets = s.pendingSecrets.filterNot { it.id == ev.requestId })
+            }
+            is ServerEvent.BrowserStatus -> {
+                update { it.copy(browser = ev.status, handoff = ev.status.pendingHandoff ?: it.handoff) }
+            }
+            is ServerEvent.BrowserHandoffRequested -> update { it.copy(handoff = ev.handoff) }
+            is ServerEvent.BrowserHandoffResolved -> update {
+                it.copy(handoff = if (it.handoff?.id == ev.handoffId) null else it.handoff)
+            }
+            is ServerEvent.CredentialRequest -> update { it.copy(credentialRequest = ev.request) }
+            is ServerEvent.ConnectorChanged -> Unit
+            is ServerEvent.McpChanged -> Unit
+            is ServerEvent.ProvidersChanged -> refreshModels()
+            is ServerEvent.SubagentUpdated -> Unit
+            is ServerEvent.Ignored -> Unit
+        }
+    }
+
+    private fun mergeDoneMessage(m: UiMessage) {
+        update { s ->
+            val existing = s.serverMessages
+            if (existing.any { it.id == m.id }) s else s.copy(serverMessages = existing + m)
+        }
+        emitMessages()
+    }
+
+    private fun markOutgoingRunning(requestId: String) {
+        val o = outgoing.values.find { it.requestId == requestId } ?: return
+        outgoing[o.clientMessageId] = o.copy(status = OutgoingStatus.RUNNING)
+        emitMessages()
+    }
+
+    private fun removeOutgoingByRequestId(requestId: String) {
+        val o = outgoing.values.find { it.requestId == requestId } ?: return
+        outgoing.remove(o.clientMessageId)
+        emitMessages()
+    }
+
+    private fun emitMessages() {
+        val server = _ui.value.serverMessages
+        update {
+            it.copy(
+                messages = Conversation.mergeHistory(
+                    server,
+                    outgoing.values.toList(),
+                    remoteSteers.values.toList(),
+                )
+            )
+        }
+    }
+
+    /* ============================ data ============================ */
+
+    fun refreshHistory(before: String? = null) {
+        val client = api ?: return
+        historyJob?.cancel()
+        historyJob = viewModelScope.launch {
+            try {
+                val page = client.listMessages(before = before, limit = 40)
+                update { s ->
+                    val merged = if (before == null) page.messages
+                    else page.messages + s.serverMessages
+                    val dedup = merged.distinctBy { it.id }
+                    s.copy(
+                        serverMessages = dedup,
+                        hasMore = page.hasMore,
+                        nextCursor = page.nextCursor,
+                    )
+                }
+                if (before == null) cache.save(page.messages)
+                emitMessages()
+            } catch (e: Exception) {
+                // Cache/SWR keeps the screen alive; stay silent.
+            }
+        }
+    }
+
+    fun loadOlder() {
+        val cursor = _ui.value.nextCursor ?: return
+        refreshHistory(before = cursor)
+    }
+
+    fun refreshQueue() = launchSafe {
+        val items = api!!.getQueue().items
+        update { it.copy(queue = items) }
+    }
+
+    fun refreshModels() = launchSafe {
+        val models = api!!.listModels()
+        update { it.copy(models = models) }
+    }
+
+    fun refreshApprovals() = launchSafe {
+        val pending = api!!.listApprovals().items.filter { it.status == "pending" }
+        update { s -> s.copy(approvals = pending) }
+    }
+
+    fun refreshPendingSecrets() = launchSafe {
+        val pending = api!!.listPendingSecretInjections().pending
+        update { it.copy(pendingSecrets = pending) }
+    }
+
+    fun refreshBrowserStatus() = launchSafe {
+        val status = api!!.browserStatus()
+        update { it.copy(browser = status) }
+    }
+
+    private fun launchSafe(block: suspend () -> Unit) {
+        viewModelScope.launch {
+            try { block() } catch (ignored: Exception) {}
+        }
+    }
+
+    /* ============================ sending ============================ */
+
+    /**
+     * Send text. `preferSteer` = the user explicitly chose 立即插入/插话 while a request
+     * is running; otherwise a running request means steer too (matching web composer),
+     * queued means plain enqueue.
+     */
+    fun send(text: String) {
+        val t = text.trim()
+        if (t.isEmpty()) return
+        val client = api ?: return
+        val cmid = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val s = _ui.value
+
+        if (Conversation.shouldSteer(s.activeRequestId, s.activeStatus)) {
+            val o = OutgoingMessage(cmid, t, now, status = OutgoingStatus.SENDING, steer = true)
+            outgoing[cmid] = o
+            emitMessages()
+            viewModelScope.launch {
+                try {
+                    val resp = client.steer(s.activeRequestId!!, cmid, t)
+                    outgoing[cmid] = Conversation.markSteerAccepted(o, resp.steerId)
+                } catch (e: ApiException) {
+                    if (Conversation.steerFallbackCodes(e.code)) {
+                        fallbackSend(client, o)
+                        return@launch
+                    }
+                    outgoing[cmid] = o.copy(status = OutgoingStatus.FAILED, error = e.code)
+                } catch (e: Exception) {
+                    outgoing[cmid] = o.copy(status = OutgoingStatus.FAILED, error = "NETWORK_ERROR")
+                }
+                emitMessages()
+            }
+            return
+        }
+
+        val o = OutgoingMessage(cmid, t, now, status = OutgoingStatus.SENDING)
+        outgoing[cmid] = o
+        emitMessages()
+        viewModelScope.launch { fallbackSend(client, o) }
+    }
+
+    private suspend fun fallbackSend(client: PikoApiClient, o: OutgoingMessage) {
+        try {
+            val resp = client.sendMessage(o.clientMessageId, o.text)
+            outgoing[o.clientMessageId] = Conversation.markSubmitted(o, resp.requestId)
+        } catch (e: Exception) {
+            val code = (e as? ApiException)?.code ?: "NETWORK_ERROR"
+            outgoing[o.clientMessageId] = o.copy(status = OutgoingStatus.FAILED, error = code)
+        }
+        emitMessages()
+    }
+
+    fun retry(item: ChatItem) {
+        if (item.clientMessageId != null) outgoing.remove(item.clientMessageId)
+        send(item.text)
+    }
+
+    fun abortActive() {
+        val id = _ui.value.activeRequestId ?: return
+        abort(id)
+    }
+
+    fun abort(requestId: String) = launchSafe { api!!.abort(requestId) }
+
+    fun promote(requestId: String) {
+        val client = api ?: return
+        update { it.copy(promoting = it.promoting + requestId) }
+        viewModelScope.launch {
+            try {
+                val resp = client.promote(requestId)
+                update { s ->
+                    s.copy(
+                        queue = s.queue.filterNot { it.requestId == requestId },
+                        promoting = s.promoting - requestId,
+                        toast = if (resp.mode == "steered") "已插入本轮" else "已开始执行",
+                    )
+                }
+                val o = outgoing.values.find { it.requestId == requestId }
+                if (o != null) {
+                    outgoing[o.clientMessageId] = if (resp.mode == "steered") {
+                        o.copy(status = OutgoingStatus.DONE, steer = true, requestId = resp.steerId)
+                    } else {
+                        o.copy(status = OutgoingStatus.RUNNING, requestId = resp.requestId)
+                    }
+                    emitMessages()
+                }
+            } catch (e: ApiException) {
+                update { s -> s.copy(promoting = s.promoting - requestId) }
+                if (e.code == "QUEUE_ITEM_NOT_QUEUED") {
+                    refreshQueue(); refreshHistory()
+                    toast(
+                        when (e.requestStatus) {
+                            "running" -> "该消息已开始执行"
+                            "done", "failed" -> "该消息已结束"
+                            "aborted" -> "该消息已取消"
+                            else -> "队列已更新"
+                        }
+                    )
+                } else toast(e.message)
+            } catch (e: Exception) {
+                update { s -> s.copy(promoting = s.promoting - requestId) }
+                toast("操作失败")
+            }
+        }
+    }
+
+    fun toast(message: String?) {
+        update { it.copy(toast = message) }
+        if (message != null) {
+            viewModelScope.launch {
+                delay(2_400)
+                update { s -> if (s.toast == message) s.copy(toast = null) else s }
+            }
+        }
+    }
+
+    /* ============================ approvals / secrets ============================ */
+
+    fun resolveApproval(id: String, decision: String) = launchSafe {
+        api!!.resolveApproval(id, decision)
+        update { s -> s.copy(approvals = s.approvals.filterNot { it.id == id }) }
+    }
+
+    fun submitSecret(requestId: String, values: Map<String, String>, persist: Boolean) = launchSafe {
+        api!!.submitSecretInjection(requestId, values, persist)
+        update { s -> s.copy(pendingSecrets = s.pendingSecrets.filterNot { it.id == requestId }) }
+    }
+
+    fun cancelSecret(requestId: String) = launchSafe {
+        api!!.cancelSecretInjection(requestId)
+        update { s -> s.copy(pendingSecrets = s.pendingSecrets.filterNot { it.id == requestId }) }
+    }
+
+    fun dismissCredentialRequest() = update { it.copy(credentialRequest = null) }
+
+    /* ============================ browser ============================ */
+
+    fun browserTakeover(active: Boolean) = launchSafe {
+        val status = api!!.browserTakeover(active)
+        update { it.copy(browser = status) }
+    }
+
+    fun browserNavigate(action: String) = launchSafe {
+        val status = api!!.browserNavigate(action)
+        update { it.copy(browser = status) }
+    }
+
+    fun browserClose() = launchSafe {
+        val status = api!!.browserClose()
+        update { it.copy(browser = status) }
+        browserStream.stop()
+    }
+
+    fun browserClick(x: Int, y: Int) = launchSafe { api!!.browserInputClick(x, y) }
+    fun browserWheel(x: Int, y: Int, dx: Int, dy: Int) = launchSafe { api!!.browserInputWheel(x, y, dx, dy) }
+    fun browserMove(x: Int, y: Int) = launchSafe { api!!.browserInputMove(x, y) }
+    fun browserType(text: String) = launchSafe { api!!.browserInputType(text) }
+    fun browserKey(key: String, code: String? = null) = launchSafe { api!!.browserInputKey(key, code) }
+
+    fun resolveHandoff(handoffId: String, body: String) = launchSafe {
+        api!!.browserHandoffResolve(handoffId, body)
+        update { it.copy(handoff = null) }
+    }
+
+    /* ============================ models ============================ */
+
+    fun selectModel(model: ModelEntry) = launchSafe {
+        val resp = api!!.selectModel(model.id, model.provider.takeIf { it.isNotBlank() })
+        update { it.copy(models = resp.copy(scope = it.models?.scope)) }
+        if (resp.effective == "next_request") toast("当前回复继续使用原模型，下一次回复生效")
+    }
+
+    fun selectPrimaryModel() = launchSafe {
+        val resp = api!!.selectPrimaryModel()
+        update { it.copy(models = resp.copy(scope = it.models?.scope)) }
+    }
+
+    /* ============================ keep-alive ============================ */
+
+    fun setKeepAliveEnabled(enabled: Boolean) {
+        AsterKeepAliveService.setEnabledPreference(app, enabled)
+        update { it.copy(keepAliveEnabled = enabled) }
+        val ctx = app
+        if (enabled) {
+            AsterSyncWorker.schedule(ctx)
+            try {
+                val intent = android.content.Intent(ctx, AsterKeepAliveService::class.java)
+                    .setAction(AsterKeepAliveService.ACTION_START)
+                androidx.core.content.ContextCompat.startForegroundService(ctx, intent)
+            } catch (ignored: Exception) {}
+        } else {
+            val intent = android.content.Intent(ctx, AsterKeepAliveService::class.java)
+                .setAction(AsterKeepAliveService.ACTION_STOP)
+            ctx.startService(intent)
+        }
+    }
+
+    fun setNotificationsGranted(granted: Boolean) {
+        update { it.copy(notificationsGranted = granted) }
+    }
+
+    fun clearError() = update { it.copy(error = null) }
+
+    fun disconnect() {
+        sse?.stop()
+        AsterEasyTier.disconnect()
+        keepAlivePrefs.edit().remove("directBaseUrl").apply()
+        update {
+            UiState(
+                connection = ConnectionState.UNPAIRED,
+                notificationsGranted = it.notificationsGranted,
+            )
+        }
+    }
+
+    override fun onCleared() {
+        sse?.stop()
+        browserStream.stop()
+        super.onCleared()
+    }
+}

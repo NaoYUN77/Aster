@@ -1,0 +1,13 @@
+# Build outputs & local state — never commit binaries.
+*.so
+*.apk
+*.idsig
+.gradle/
+build/
+**/build/
+local.properties
+.cxx/
+.kotlin/
+.idea/
+*.iml
+app/src/main/jniLibs/
