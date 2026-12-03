@@ -111,7 +111,9 @@ fun PairScreen(
             Spacer(Modifier.height(10.dp))
             OutlinedButton(
                 onClick = {
-                    val clip = clipboard.getText()?.text?.trim().orEmpty()
+                    // Clipboard can be empty, non-text, or throw on some ROMs.
+                    val clip = runCatching { clipboard.getText()?.text?.trim() }
+                        .getOrNull().orEmpty()
                     if (clip.isNotEmpty()) input = clip
                 },
                 modifier = Modifier.fillMaxWidth().height(44.dp),

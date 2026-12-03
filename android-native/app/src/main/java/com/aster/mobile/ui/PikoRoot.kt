@@ -38,6 +38,28 @@ private val tabIcons = listOf(
     Icons.Outlined.Settings,
 )
 
+/**
+ * Route decision — pair form vs. main scaffold. Pure and unit-tested: a missing
+ * CONNECTING branch here once dropped the UI into ChatScreen while `api` was
+ * still null (the api!! NPE crash).
+ *
+ * - CONNECTING without an established session (no baseUrl, no cached messages)
+ *   stays on [PairScreen] so the spinner and phase text remain visible.
+ * - CONNECTING with a previous session (SWR cache or a live baseUrl from an
+ *   earlier connect in this process) opens chat instantly; the top capsule
+ *   shows 连接中 while reconnect lands.
+ */
+internal fun shouldShowPairScreen(
+    connection: PikoViewModel.ConnectionState,
+    baseUrl: String,
+    hasCachedMessages: Boolean,
+): Boolean = when (connection) {
+    PikoViewModel.ConnectionState.UNPAIRED,
+    PikoViewModel.ConnectionState.ERROR -> true
+    PikoViewModel.ConnectionState.CONNECTING -> baseUrl.isBlank() && !hasCachedMessages
+    PikoViewModel.ConnectionState.CONNECTED -> false
+}
+
 @Composable
 fun PikoRoot(vm: PikoViewModel) {
     val ui by vm.ui.collectAsState()
@@ -48,10 +70,7 @@ fun PikoRoot(vm: PikoViewModel) {
         ui.toast?.let { snackbar.showSnackbar(it) }
     }
 
-    val unpaired = ui.connection == PikoViewModel.ConnectionState.UNPAIRED ||
-        ui.connection == PikoViewModel.ConnectionState.ERROR
-
-    if (unpaired) {
+    if (shouldShowPairScreen(ui.connection, ui.baseUrl, ui.serverMessages.isNotEmpty())) {
         val savedTarget = remember { vm.savedPairTarget() }
         PairScreen(
             ui = ui,

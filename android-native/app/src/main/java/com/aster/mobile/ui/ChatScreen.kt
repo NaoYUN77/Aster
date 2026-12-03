@@ -146,8 +146,9 @@ fun ChatScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
         )
     }
 
-    if (showBrowserSheet && browserActive && ui.browser != null) {
-        BrowserFullScreenSheet(vm, ui.browser!!, onClose = { showBrowserSheet = false })
+    val browserSnapshot = ui.browser
+    if (showBrowserSheet && browserActive && browserSnapshot != null) {
+        BrowserFullScreenSheet(vm, browserSnapshot, onClose = { showBrowserSheet = false })
     }
     if (showModelSheet) {
         ModelSheet(ui, onSelect = { vm.selectModel(it) }, onPrimary = { vm.selectPrimaryModel() }, onClose = { showModelSheet = false })

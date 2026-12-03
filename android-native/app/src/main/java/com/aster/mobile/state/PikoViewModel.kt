@@ -86,7 +86,12 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
     private var sseCollectJob: Job? = null
     private var historyJob: Job? = null
 
-    val browserStream by lazy { BrowserStreamClient(api!!, viewModelScope) }
+    /**
+     * Lazy-by-provider: resolves `api` at each use, so it is safe to touch while
+     * CONNECTING (api still null) and always follows the newest connection after
+     * a re-pair instead of pinning the first PikoApiClient forever.
+     */
+    val browserStream = BrowserStreamClient(apiProvider = { api }, scope = viewModelScope)
 
     private val keepAlivePrefs: SharedPreferences
         get() = app.getSharedPreferences("aster_keepalive", 0)
@@ -99,7 +104,8 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         // SWR: paint the last snapshot immediately, before any network touches glass.
-        val cached = cache.load()
+        // Corrupt SharedPreferences / payloads must never crash the launch.
+        val cached = runCatching { cache.load() }.getOrDefault(emptyList())
         if (cached.isNotEmpty()) {
             update { s ->
                 s.copy(
@@ -108,7 +114,7 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
         }
-        autoConnect()
+        runCatching { autoConnect() }
     }
 
     private inline fun update(crossinline f: (UiState) -> UiState) {
@@ -167,12 +173,15 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
                         AsterEasyTier.connect(app, parsed.pairLink)
                 }
                 onTunnelReady(base)
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
+                // JNI errors (UnsatisfiedLinkError etc.) and serialization/network
+                // Throwables degrade to the error card — never a crash.
+                if (t is kotlinx.coroutines.CancellationException) throw t
                 update {
                     it.copy(
                         connection = ConnectionState.ERROR,
                         connectPhase = ConnectPhase.NONE,
-                        error = e.message ?: "连接失败",
+                        error = t.message ?: "连接失败",
                     )
                 }
             }
@@ -430,34 +439,36 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         refreshHistory(before = cursor)
     }
 
-    fun refreshQueue() = launchSafe {
-        val items = api!!.getQueue().items
+    fun refreshQueue() = withApi { client ->
+        val items = client.getQueue().items
         update { it.copy(queue = items) }
     }
 
-    fun refreshModels() = launchSafe {
-        val models = api!!.listModels()
+    fun refreshModels() = withApi { client ->
+        val models = client.listModels()
         update { it.copy(models = models) }
     }
 
-    fun refreshApprovals() = launchSafe {
-        val pending = api!!.listApprovals().items.filter { it.status == "pending" }
+    fun refreshApprovals() = withApi { client ->
+        val pending = client.listApprovals().items.filter { it.status == "pending" }
         update { s -> s.copy(approvals = pending) }
     }
 
-    fun refreshPendingSecrets() = launchSafe {
-        val pending = api!!.listPendingSecretInjections().pending
+    fun refreshPendingSecrets() = withApi { client ->
+        val pending = client.listPendingSecretInjections().pending
         update { it.copy(pendingSecrets = pending) }
     }
 
-    fun refreshBrowserStatus() = launchSafe {
-        val status = api!!.browserStatus()
+    fun refreshBrowserStatus() = withApi { client ->
+        val status = client.browserStatus()
         update { it.copy(browser = status) }
     }
 
-    private fun launchSafe(block: suspend () -> Unit) {
+    /** Launch a suspend op against the current api client; silently skips while unpaired. */
+    private inline fun withApi(crossinline block: suspend (PikoApiClient) -> Unit) {
+        val client = api ?: return
         viewModelScope.launch {
-            try { block() } catch (ignored: Exception) {}
+            try { block(client) } catch (ignored: Exception) {}
         }
     }
 
@@ -476,13 +487,14 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         val now = System.currentTimeMillis()
         val s = _ui.value
 
-        if (Conversation.shouldSteer(s.activeRequestId, s.activeStatus)) {
+        val activeRequestId = s.activeRequestId
+        if (Conversation.shouldSteer(s.activeRequestId, s.activeStatus) && activeRequestId != null) {
             val o = OutgoingMessage(cmid, t, now, status = OutgoingStatus.SENDING, steer = true)
             outgoing[cmid] = o
             emitMessages()
             viewModelScope.launch {
                 try {
-                    val resp = client.steer(s.activeRequestId!!, cmid, t)
+                    val resp = client.steer(activeRequestId, cmid, t)
                     outgoing[cmid] = Conversation.markSteerAccepted(o, resp.steerId)
                 } catch (e: ApiException) {
                     if (Conversation.steerFallbackCodes(e.code)) {
@@ -525,7 +537,7 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         abort(id)
     }
 
-    fun abort(requestId: String) = launchSafe { api!!.abort(requestId) }
+    fun abort(requestId: String) = withApi { it.abort(requestId) }
 
     fun promote(requestId: String) {
         val client = api ?: return
@@ -581,18 +593,18 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
 
     /* ============================ approvals / secrets ============================ */
 
-    fun resolveApproval(id: String, decision: String) = launchSafe {
-        api!!.resolveApproval(id, decision)
+    fun resolveApproval(id: String, decision: String) = withApi { client ->
+        client.resolveApproval(id, decision)
         update { s -> s.copy(approvals = s.approvals.filterNot { it.id == id }) }
     }
 
-    fun submitSecret(requestId: String, values: Map<String, String>, persist: Boolean) = launchSafe {
-        api!!.submitSecretInjection(requestId, values, persist)
+    fun submitSecret(requestId: String, values: Map<String, String>, persist: Boolean) = withApi { client ->
+        client.submitSecretInjection(requestId, values, persist)
         update { s -> s.copy(pendingSecrets = s.pendingSecrets.filterNot { it.id == requestId }) }
     }
 
-    fun cancelSecret(requestId: String) = launchSafe {
-        api!!.cancelSecretInjection(requestId)
+    fun cancelSecret(requestId: String) = withApi { client ->
+        client.cancelSecretInjection(requestId)
         update { s -> s.copy(pendingSecrets = s.pendingSecrets.filterNot { it.id == requestId }) }
     }
 
@@ -600,43 +612,43 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
 
     /* ============================ browser ============================ */
 
-    fun browserTakeover(active: Boolean) = launchSafe {
-        val status = api!!.browserTakeover(active)
+    fun browserTakeover(active: Boolean) = withApi { client ->
+        val status = client.browserTakeover(active)
         update { it.copy(browser = status) }
     }
 
-    fun browserNavigate(action: String) = launchSafe {
-        val status = api!!.browserNavigate(action)
+    fun browserNavigate(action: String) = withApi { client ->
+        val status = client.browserNavigate(action)
         update { it.copy(browser = status) }
     }
 
-    fun browserClose() = launchSafe {
-        val status = api!!.browserClose()
+    fun browserClose() = withApi { client ->
+        val status = client.browserClose()
         update { it.copy(browser = status) }
         browserStream.stop()
     }
 
-    fun browserClick(x: Int, y: Int) = launchSafe { api!!.browserInputClick(x, y) }
-    fun browserWheel(x: Int, y: Int, dx: Int, dy: Int) = launchSafe { api!!.browserInputWheel(x, y, dx, dy) }
-    fun browserMove(x: Int, y: Int) = launchSafe { api!!.browserInputMove(x, y) }
-    fun browserType(text: String) = launchSafe { api!!.browserInputType(text) }
-    fun browserKey(key: String, code: String? = null) = launchSafe { api!!.browserInputKey(key, code) }
+    fun browserClick(x: Int, y: Int) = withApi { it.browserInputClick(x, y) }
+    fun browserWheel(x: Int, y: Int, dx: Int, dy: Int) = withApi { it.browserInputWheel(x, y, dx, dy) }
+    fun browserMove(x: Int, y: Int) = withApi { it.browserInputMove(x, y) }
+    fun browserType(text: String) = withApi { it.browserInputType(text) }
+    fun browserKey(key: String, code: String? = null) = withApi { it.browserInputKey(key, code) }
 
-    fun resolveHandoff(handoffId: String, body: String) = launchSafe {
-        api!!.browserHandoffResolve(handoffId, body)
+    fun resolveHandoff(handoffId: String, body: String) = withApi { client ->
+        client.browserHandoffResolve(handoffId, body)
         update { it.copy(handoff = null) }
     }
 
     /* ============================ models ============================ */
 
-    fun selectModel(model: ModelEntry) = launchSafe {
-        val resp = api!!.selectModel(model.id, model.provider.takeIf { it.isNotBlank() })
+    fun selectModel(model: ModelEntry) = withApi { client ->
+        val resp = client.selectModel(model.id, model.provider.takeIf { it.isNotBlank() })
         update { it.copy(models = resp.copy(scope = it.models?.scope)) }
         if (resp.effective == "next_request") toast("当前回复继续使用原模型，下一次回复生效")
     }
 
-    fun selectPrimaryModel() = launchSafe {
-        val resp = api!!.selectPrimaryModel()
+    fun selectPrimaryModel() = withApi { client ->
+        val resp = client.selectPrimaryModel()
         update { it.copy(models = resp.copy(scope = it.models?.scope)) }
     }
 
@@ -668,6 +680,13 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
 
     fun disconnect() {
         sse?.stop()
+        sse = null
+        sseCollectJob?.cancel()
+        sseCollectJob = null
+        historyJob?.cancel()
+        historyJob = null
+        api = null
+        browserStream.stop()
         AsterEasyTier.disconnect()
         keepAlivePrefs.edit().remove("directBaseUrl").apply()
         update {
