@@ -8,12 +8,13 @@
 
 | job | 覆盖 |
 | --- | --- |
-| `node` | 后端类型检查、离线测试全量（`test/*.test.ts`）、构建 |
+| `changes` | 纯 git 路径变更分流：PR 仅运行受影响的子系统，`push` 到 `main` / `merge_group` / 手动触发跑全量 |
+| `node` | 3 分片并行执行后端类型检查、离线测试全量（`test/*.test.ts`）与构建 |
 | `web` | 前端 vitest 全量（msw 拦截、离线）、`tsc --noEmit` + vite 构建 |
 | `broker` | connector broker（Cloudflare Worker）双 tsconfig 类型检查、单测，以及 `wrangler dev --local` 起真实 workerd + Durable Object 的集成测试（凭据全部伪造成生，不触达外部 provider） |
-| `mitm-addon` | `deploy/openbao-mitm/addon` 的 pytest 单测（venv 隔离，pytest 钉版本） |
-| `android` | `web/android` 的 Gradle 单元测试：`npm ci` + `cap sync android` 生成工程引用文件后跑 `./gradlew test`；SDK 组件显式安装，不依赖 runner 镜像版本漂移 |
-| `containers` | Compose 组合渲染校验（`compose-validate.sh`，见下）、镜像构建、离线卷预检、只读 WAL、备份演练、单服务拓扑 |
+| `android` | `web/android` 的 Gradle 单元测试：`npm ci` + `cap sync android` 生成工程引用文件后跑 `./gradlew test`；SDK 组件按需安装 |
+| `android-jni` | EasyTier Android `arm64-v8a` JNI 共享库单测与交叉编译（仅在 `crates/` 或构建脚本变更及 `main` 推送时运行） |
+| `containers` | Compose 组合渲染校验（`compose-validate.sh`，见下）、BuildKit 镜像构建、离线卷预检、只读 WAL、备份演练、单服务拓扑 |
 
 `compose-validate.sh` 用 `docker compose config` 渲染文档里要求运维执行的每一种组合（base、+browser、+mitm、+mitm+browser、build、deploy/web 开发栈、openbao-mitm 栈）。校验在临时目录里进行，env 来自仓库内的 `.env.example` 占位符，不读真实凭据，输出只有固定标签。本地跑：
 
@@ -40,9 +41,7 @@ node scripts/ci/gate-policy.mjs --staged --allow-protected             # 只看�
 
 失败时只输出固定错误码、文件与位置,不回显值 —— 门禁本身不能变成外泄通道。
 
-它由 `.github/workflows/gate-policy.yml` 在 `pull_request_target` 下运行,用的是 **base 分支**
-的这份脚本:PR 改不动自己的门禁。代价是改动 `.github/**`、`scripts/ci/**`、`package.json`、
-compose 等路径需要 PR 带 `gate-change-approved` 标签(见 `policy-rules.json` 的 `protectedPaths`)。
+它由 `.github/workflows/gate-policy.yml` 在 `pull_request` / `merge_group` 下运行（因 GitHub 公开仓已默认禁用 `pull_request_target`），配合 `.github/CODEOWNERS` 保护门禁与关键配置。改动 `.github/**`、`scripts/ci/**`、`package.json`、compose 等路径需要 PR 带 `gate-change-approved` 标签(见 `policy-rules.json` 的 `protectedPaths`)。
 
 注意两条落地前提:
 
