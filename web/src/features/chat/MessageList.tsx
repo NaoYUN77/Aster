@@ -262,6 +262,7 @@ export function MessageList({
   }
 
   let previousDay = "";
+  const showBrowserDock = browserActive || hasHandoff;
 
   return (
     <div className="relative flex h-full min-h-0 flex-col">
@@ -274,15 +275,29 @@ export function MessageList({
         </div>
       )}
 
+      {showBrowserDock && (
+        <div
+          data-browser-dock-pinned="true"
+          className={`z-10 shrink-0 border-b border-hairline/70 bg-stage/95 backdrop-blur-sm ${
+            hasTopBanner ? "pt-2 pb-2 md:pt-2.5" : "pt-14 pb-2 md:pt-[58px]"
+          }`}
+        >
+          <div className="mx-auto w-full max-w-[780px] px-3 sm:px-5 lg:px-6">
+            <BrowserDockedStrip />
+          </div>
+        </div>
+      )}
+
       <div
         ref={scrollRef}
         onScroll={handleScroll}
         className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain"
       >
         <div
-          className={`${chatColumnClass(inspectorOpen, "thread", { hasTopBanner })} min-w-0 space-y-5`}
+          className={`${chatColumnClass(inspectorOpen, "thread", {
+            hasTopBanner: hasTopBanner || showBrowserDock,
+          })} min-w-0 space-y-5`}
         >
-          <BrowserDockedStrip />
           {isFetchingEarlier && (
             <div className="flex justify-center py-1">
               <Spinner className="size-4 text-text-muted" />

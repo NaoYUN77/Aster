@@ -159,8 +159,13 @@ describe("MessageList Hooks 一致性回归（防 React Error #310 黑屏）", (
     });
 
     const { html } = renderWithHooks({ isLoading: false, messages: [] });
+    expect(html).toContain('data-browser-dock-pinned="true"');
     expect(html).toContain('data-browser-docked-strip="true"');
     expect(html).toContain("example.com");
+    // 浏览器小窗必须吸附在滚动消息区之外，避免长历史自动吸底时被滚出视口
+    expect(html.indexOf('data-browser-dock-pinned="true"')).toBeLessThan(
+      html.indexOf("overflow-y-auto"),
+    );
   });
 });
 
