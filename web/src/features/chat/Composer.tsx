@@ -2,11 +2,29 @@ import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 
 import { ArrowUp, Square } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { isCapacitor } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { COMPOSER_PLACEHOLDER, chatColumnClass } from "./chat-layout";
 import type { SendMode } from "./use-chat-actions";
 
 const MAX_CHARS = 32_000;
+
+/**
+ * 桌面键鼠环境发送后保持输入框聚焦便于连发；
+ * 手机端/触控端（Capacitor 原生壳、coarse pointer 或窄屏 <768px）发送后不得重新聚焦，
+ * 避免软键盘在发出消息后再次弹出遮挡对话。
+ */
+export function shouldRefocusAfterSend(): boolean {
+  if (typeof window === "undefined") return true;
+  if (isCapacitor()) return false;
+  if (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches
+  ) {
+    return false;
+  }
+  return window.innerWidth >= 768;
+}
 
 type ComposerProps = {
   onSend: (text: string, mode: SendMode) => Promise<boolean>;
@@ -131,18 +149,26 @@ export function Composer({ onSend, onStop, activeStatus, leftSlot, inspectorOpen
 
     const mode: SendMode =
       activeStatus === "running" ? requestedMode : "queue";
+    const keepFocus = shouldRefocusAfterSend();
 
     setText("");
+    if (!keepFocus) {
+      textareaRef.current?.blur();
+    }
     setPending(true);
     try {
       const ok = await onSend(value, mode);
       if (!ok) {
         setText((current) => (current === "" ? value : current));
-        textareaRef.current?.focus();
+        if (keepFocus) textareaRef.current?.focus();
       }
     } finally {
       setPending(false);
-      textareaRef.current?.focus();
+      if (keepFocus) {
+        textareaRef.current?.focus();
+      } else {
+        textareaRef.current?.blur();
+      }
     }
   };
 

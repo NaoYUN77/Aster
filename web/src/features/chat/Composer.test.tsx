@@ -1,9 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   Composer,
   ComposerActions,
   sendModeForKey,
+  shouldRefocusAfterSend,
 } from "./Composer";
 
 const noop = () => {};
@@ -82,5 +83,33 @@ describe("Composer 键盘映射", () => {
 
   it("其他按键不触发发送", () => {
     expect(sendModeForKey({ ...base, key: "a" })).toBeNull();
+  });
+});
+
+describe("Composer 发送后焦点策略（防止手机端软键盘重弹）", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("手机窄屏或触控指针发送后不重新聚焦输入框", () => {
+    vi.stubGlobal("window", {
+      innerWidth: 390,
+      matchMedia: () => ({ matches: false }),
+    });
+    expect(shouldRefocusAfterSend()).toBe(false);
+
+    vi.stubGlobal("window", {
+      innerWidth: 1024,
+      matchMedia: (q: string) => ({ matches: q === "(pointer: coarse)" }),
+    });
+    expect(shouldRefocusAfterSend()).toBe(false);
+  });
+
+  it("桌面宽屏键鼠环境发送后保持输入框聚焦", () => {
+    vi.stubGlobal("window", {
+      innerWidth: 1440,
+      matchMedia: () => ({ matches: false }),
+    });
+    expect(shouldRefocusAfterSend()).toBe(true);
   });
 });

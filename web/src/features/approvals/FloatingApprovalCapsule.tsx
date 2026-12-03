@@ -16,7 +16,7 @@ export function FloatingApprovalCapsule() {
 
   return (
     <div
-      className="pointer-events-none fixed inset-x-0 bottom-4 z-40 flex justify-center px-3 safe-bottom sm:px-6"
+      className="pointer-events-none fixed inset-x-0 bottom-[68px] z-40 flex justify-center px-3 safe-bottom sm:px-6 md:bottom-4"
       role="region"
       aria-label="待处理敏感操作审批"
     >

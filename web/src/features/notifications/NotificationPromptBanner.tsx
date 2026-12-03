@@ -7,7 +7,7 @@ import { cn } from "@/lib/utils";
 import { useNotificationStore } from "@/store/notifications";
 
 /**
- * 系统通知引导条：放在顶栏和消息列表之间（对话列顶部），不要放回输入框上方。
+ * 系统通知申请胶囊：固定渲染在输入框上方（与重连提醒胶囊统一收口），不占用对话顶部视口。
  */
 export function NotificationPromptBanner({ className }: { className?: string }) {
   const hydrated = useNotificationStore((state) => state.hydrated);
@@ -37,8 +37,9 @@ export function NotificationPromptBanner({ className }: { className?: string }) 
 
   return (
     <div
+      data-notification-capsule="true"
       className={cn(
-        "flex w-full items-center justify-between gap-2 py-1.5 text-[11.5px]",
+        "flex w-full items-center justify-between gap-2 rounded-full border border-border bg-card/90 px-3 py-1.5 text-[11.5px] shadow-xs backdrop-blur-sm",
         className,
       )}
     >

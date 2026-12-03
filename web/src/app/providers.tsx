@@ -22,11 +22,13 @@ export function AppProviders({ children }: { children: ReactNode }) {
       <Toaster
         position="bottom-center"
         theme={resolvedTheme}
+        offset={{ bottom: 116 }}
+        mobileOffset={{ bottom: "calc(env(safe-area-inset-bottom, 0px) + 162px)" }}
         closeButton
         toastOptions={{
           classNames: {
             toast:
-              "!rounded-2xl !border !border-border !bg-popover !text-popover-foreground !shadow-xl",
+              "!rounded-full !border !border-border !bg-popover !text-popover-foreground !shadow-xl !px-4",
             description: "!text-muted-foreground",
             closeButton: "!bg-popover !text-muted-foreground !border-border",
           },
