@@ -145,6 +145,6 @@ pub fn restore_from_store(app: &AppHandle, state: &NetState) {
 
 fn set_tray_status(app: &AppHandle, status: &str) {
     if let Some(tray) = app.tray_by_id("main-tray") {
-        let _ = tray.set_tooltip(Some(&format!("Aster — {status}")));
+        let _ = tray.set_tooltip(Some(&format!("Piko — {status}")));
     }
 }

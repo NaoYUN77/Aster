@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Piko",
-  "version": "0.1.0",
+  "version": "0.6.1",
   "identifier": "com.aster.desktop",
   "build": {
     "frontendDist": "../dist",

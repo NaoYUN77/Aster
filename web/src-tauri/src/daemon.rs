@@ -101,7 +101,7 @@ fn notify(app: &AppHandle, title: &str, body: &str) {
 
 fn set_tray_status(app: &AppHandle, status: &str) {
   if let Some(tray) = app.tray_by_id("main-tray") {
-    let _ = tray.set_tooltip(Some(&format!("Aster — {status}")));
+    let _ = tray.set_tooltip(Some(&format!("Piko — {status}")));
   }
 }
 
@@ -174,12 +174,12 @@ fn summarize_payload(event: &str, data: &str) -> (String, String) {
     .take(120)
     .collect::<String>();
   let title = match event {
-    "host.message" => "Aster 发来消息".to_string(),
+    "host.message" => "Piko 发来消息".to_string(),
     "approval.requested" => "操作需要你的批准".to_string(),
     "credential.request" => "需要填写凭证".to_string(),
     other => other.to_string(),
   };
-  (title, if text.is_empty() { "打开 Aster 查看详情".to_string() } else { text })
+  (title, if text.is_empty() { "打开 Piko 查看详情".to_string() } else { text })
 }
 
 async fn run_stream(app: AppHandle, base_url: &str) -> Result<(), String> {
@@ -323,7 +323,7 @@ mod tests {
   #[test]
   fn summarize_payload_picks_text_and_truncates() {
     let (title, body) = summarize_payload("host.message", "{\"text\":\"hello world\"}");
-    assert_eq!(title, "Aster 发来消息");
+    assert_eq!(title, "Piko 发来消息");
     assert_eq!(body, "hello world");
     let long = format!("{{\"text\":\"{}\"}}", "x".repeat(200));
     let (_, body) = summarize_payload("host.message", &long);
