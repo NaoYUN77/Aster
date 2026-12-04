@@ -99,8 +99,8 @@ test("quick-deploy.sh default --dry-run pulls the prebuilt release image", () =>
   const out = run(QUICK, [
     "--dry-run", "--provider", "deepseek", "--api-key", FAKE_KEY, "--yes",
   ]);
-  assert.match(out, /docker pull ghcr\.io\/naoyun77\/aster:latest/);
-  assert.match(out, /ASTER_IMAGE=ghcr\.io\/naoyun77\/aster:latest docker compose -f docker-compose\.yml up -d/);
+  assert.match(out, /docker pull ghcr\.io\/naoyun77\/piko:latest/);
+  assert.match(out, /ASTER_IMAGE=ghcr\.io\/naoyun77\/piko:latest docker compose -f docker-compose\.yml up -d/);
   assert.match(out, /fall[s]? back|falls back/);
   assert.doesNotMatch(out, new RegExp(FAKE_KEY));
 });
@@ -115,11 +115,11 @@ test("quick-deploy.sh --build --dry-run keeps the local source build", () => {
 
 test("quick-deploy.sh --image overrides the pulled image ref", () => {
   const out = run(QUICK, [
-    "--dry-run", "--image", "ghcr.io/naoyun77/aster:v9.9.9",
+    "--dry-run", "--image", "ghcr.io/naoyun77/piko:v9.9.9",
     "--provider", "deepseek", "--api-key", FAKE_KEY, "--yes",
   ]);
-  assert.match(out, /docker pull ghcr\.io\/naoyun77\/aster:v9\.9\.9/);
-  assert.match(out, /ASTER_IMAGE=ghcr\.io\/naoyun77\/aster:v9\.9\.9/);
+  assert.match(out, /docker pull ghcr\.io\/naoyun77\/piko:v9\.9\.9/);
+  assert.match(out, /ASTER_IMAGE=ghcr\.io\/naoyun77\/piko:v9\.9\.9/);
 });
 
 test("quick-deploy.sh --help documents --build and --image", () => {

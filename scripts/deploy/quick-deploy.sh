@@ -67,7 +67,7 @@ Options:
   --peer-url <url>  public EasyTier relay URL, e.g. tcp://1.2.3.4:11010
   --port <port>     host loopback port for the web UI (default 8787)
   --image <ref>     prebuilt image to deploy
-                    (default: ghcr.io/naoyun77/aster:latest)
+                    (default: ghcr.io/naoyun77/piko:latest)
   --build           build the image locally from source instead of pulling the
                     prebuilt release image (for modified source)
   --cn-mirror       build with the npmmirror.com registry (faster in China;
@@ -79,7 +79,7 @@ Options:
   --help, -h        show this text
 
 Remote one-liner:
-  curl -fsSL https://raw.githubusercontent.com/NaoYUN77/Aster/main/deploy.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/NaoYUN77/Piko/main/deploy.sh | bash
 EOF
 }
 
@@ -259,7 +259,7 @@ dc_base() { docker compose -f "$ROOT/docker-compose.yml" "$@"; }
 
 # Release image published by .github/workflows/release.yml; pulled by default so a
 # 1 GiB VPS never compiles TypeScript/Vite. --build / --cn-mirror switch to source.
-DEFAULT_RELEASE_IMAGE="ghcr.io/naoyun77/aster:latest"
+DEFAULT_RELEASE_IMAGE="ghcr.io/naoyun77/piko:latest"
 
 # Pull-path target image: --image flag > ASTER_IMAGE env > .env > release default.
 resolve_target_image() {
@@ -543,7 +543,7 @@ print_pairing() {
   fi
   local port="${ARG_PORT:-8787}"
   info "Web UI (this host): http://127.0.0.1:$port"
-  info "Android APK: https://github.com/NaoYUN77/Aster/releases/latest"
+  info "Android APK: https://github.com/NaoYUN77/Piko/releases/latest"
   warn "Firewall/security group: open TCP+UDP 11010 for the EasyTier mesh — NEVER expose $port publicly."
 }
 
@@ -632,7 +632,7 @@ cmd_pair() {
     | awk '/Aster pairing/{f=1} f{print} /└─/{if(f) exit}' || true)
   if [ -n "$banner" ]; then
     printf '%s\n' "$banner"
-    info "Android APK: https://github.com/NaoYUN77/Aster/releases/latest"
+    info "Android APK: https://github.com/NaoYUN77/Piko/releases/latest"
   else
     warn "no pairing banner in logs — is the stack up? try: $0 status"
     exit 1
