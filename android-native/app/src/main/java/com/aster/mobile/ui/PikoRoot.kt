@@ -58,7 +58,7 @@ private val NAV_ITEMS = listOf(
 /**
  * Route decision — pair form vs. main scaffold. Pure and unit-tested: a missing
  * CONNECTING branch here once dropped the UI into ChatScreen while `api` was
- * still null (the api!! NPE crash).
+ * still null (the force-unwrapped api NPE crash).
  *
  * - CONNECTING without an established session (no baseUrl, no cached messages)
  *   stays on [PairScreen] so the spinner and phase text remain visible.
