@@ -15,13 +15,14 @@
 - **事件驱动与 One-Shot 子代理**：双层收件箱（0-token 规则直派 + 主代理调度）、无状态 One-Shot Worker（审批即释放断点、打断即销毁重开、幂等与租约回收），支持网页 Diff、连接器轮询与 Webhook 触发器。
 - **夜间 Dreaming 分层记忆**：隔离 staging 副本自动整理长期记忆，逐文件 CAS 应用，一键快照回滚。
 - **宿主审批门与凭据盲注**：高危命令与越界写自动挂起等所有者确认；凭据经 `{{secret:...}}` 宿主盲注，明文永不进入模型上下文。
-- **106 个内置工具 + 动态 MCP / 连接器**：内置按需 Chromium 浏览器、11 个主流连接器（GitHub / Gmail / Outlook / Linear / Notion / Calendar / Drive / 飞书 / Slack / Discord / Spotify），支持 UI 热重载 MCP 与 Skills。
+- **内置按需浏览器与实时真人接管**：Compose 默认自带 Headful Chromium sidecar（Xvfb 桌面渲染，空闲仅占 ~10 MiB、180 秒无操作自动停、登录态持久化）；支持将实时画面串流到 Web / 桌面 / 手机端，遇到扫码、短信或验证码一键真人接管，点完由 Agent 继续跑。
+- **106 个内置工具 + 动态 MCP / 连接器**：11 个主流连接器（GitHub / Gmail / Outlook / Linear / Notion / Calendar / Drive / 飞书 / Slack / Discord / Spotify），支持 UI 热重载 MCP 与 Skills。
 - **多模型角色路由**：支持按角色（主对话 / 子代理 / 夜间整理 / 上下文压缩）动态分配模型与多协议网关配置。
 - **三端直连，零公网 API 暴露**：Web、桌面端（Tauri）与原生 Android（Kotlin + Compose）通过 EasyTier 私网点对点直连，仅暴露 `11010/tcp+udp`，轻量单机常驻（实测约 89 MiB RSS）。
 
 ## 一键部署
 
-一条命令完成：环境检测 → 自动安装 Docker → 模型提供商向导 → 构建镜像 → 打印 `aster://pair` 配对链接与二维码。防火墙只需放行 TCP+UDP `11010`；Web 端口仅绑定回环，不要公网暴露。
+一条命令完成：环境检测 → 自动安装 Docker → 模型提供商向导 → 拉取预构建镜像（Piko + EasyTier + 按需 Chromium 浏览器）→ 打印 `aster://pair` 配对链接与二维码。防火墙只需放行 TCP+UDP `11010`；Web 端口仅绑定回环，不要公网暴露。
 
 ```sh
 # 远程一键（无需先克隆）
@@ -53,8 +54,9 @@ flowchart TB
   http --> inbox["双层收件箱<br/>0-token 规则直派 + 主代理调度"]
   inbox --> agent["主代理<br/>durable 会话 · 宿主审批门"]
   inbox --> worker["One-Shot Worker<br/>无状态 · 幂等 · 租约回收"]
-  agent --> caps["分层记忆 + 106 内置工具<br/>浏览器 / MCP / 连接器"]
+  agent --> caps["分层记忆 + 106 内置工具<br/>MCP / 11 个连接器 / 技能"]
   worker --> caps
+  worker --> browser["内置按需浏览器<br/>Headful Chromium · 实时接管"]
   caps --> model["多模型角色路由<br/>12 家内置提供商 + 自定义网关"]
   agent --> db[("SQLite<br/>agent / web / memory-fs")]
 ```
