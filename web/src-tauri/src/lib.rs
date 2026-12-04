@@ -43,13 +43,13 @@ pub fn run() {
 
       #[cfg(desktop)]
       {
-        let show_item = MenuItem::with_id(app, "show", "打开 Aster", true, None::<&str>)?;
-        let quit_item = MenuItem::with_id(app, "quit", "退出 Aster", true, None::<&str>)?;
+        let show_item = MenuItem::with_id(app, "show", "打开 Piko", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "quit", "退出 Piko", true, None::<&str>)?;
         let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
         let mut tray = TrayIconBuilder::with_id("main-tray")
           .menu(&menu)
-          .tooltip("Aster — 后台运行中")
+          .tooltip("Piko — 后台运行中")
           .show_menu_on_left_click(false)
           .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => restore_main_window(app),
