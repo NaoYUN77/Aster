@@ -1,6 +1,6 @@
 # 部署与运维手册
 
-本文件是 Aster 部署与运维的**高级手册**。普通用户请直接用仓库根目录的 `./deploy.sh`（远程一键：`curl -fsSL https://raw.githubusercontent.com/NaoYUN77/Aster/main/deploy.sh | bash`）：它覆盖环境检测、Docker 安装引导、模型提供商向导、`.env` 生成、镜像构建（含 Web UI）、健康检查与配对引导；日常运维用 `./deploy.sh update | status | pair | logs | doctor | stop | restart`。本手册保留生产运维细节：镜像交付、Compose 拓扑、卷备份与还原、离线预检、迁移与上线判定。生产交付统一使用 Docker 镜像 **Aster**（镜像仓库名 `aster`）；服务器只需要 Docker Engine 24+ 和 Compose 2.24.4+，不需要主机 Node.js 或 Go，开发运行仍可用 README 的 npm 命令。原 systemd 部署已退役，迁移见第 9 节。标注【生产机】的步骤必须在生产服务器上执行，其余在构建机或运维机执行。
+本文件是 Aster 部署与运维的**高级手册**。普通用户请直接用仓库根目录的 `./deploy.sh`（远程一键：`curl -fsSL https://raw.githubusercontent.com/NaoYUN77/Piko/main/deploy.sh | bash`）：它覆盖环境检测、Docker 安装引导、模型提供商向导、`.env` 生成、镜像构建（含 Web UI）、健康检查与配对引导；日常运维用 `./deploy.sh update | status | pair | logs | doctor | stop | restart`。本手册保留生产运维细节：镜像交付、Compose 拓扑、卷备份与还原、离线预检、迁移与上线判定。生产交付统一使用 Docker 镜像 **Aster**（镜像仓库名 `aster`）；服务器只需要 Docker Engine 24+ 和 Compose 2.24.4+，不需要主机 Node.js 或 Go，开发运行仍可用 README 的 npm 命令。原 systemd 部署已退役，迁移见第 9 节。标注【生产机】的步骤必须在生产服务器上执行，其余在构建机或运维机执行。
 
 ## 1. 交付物与镜像
 

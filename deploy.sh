@@ -4,13 +4,13 @@ set -Eeuo pipefail
 # Aster one-command deployment entry point.
 #
 # Local (inside a clone):        ./deploy.sh [command] [options]
-# Remote one-liner (no clone):   curl -fsSL https://raw.githubusercontent.com/NaoYUN77/Aster/main/deploy.sh | bash
+# Remote one-liner (no clone):   curl -fsSL https://raw.githubusercontent.com/NaoYUN77/Piko/main/deploy.sh | bash
 #
 # When this script does not sit inside an Aster checkout it clones the repository
 # to ${ASTER_DIR:-/opt/aster} (or $HOME/aster when /opt is not writable) and then
 # hands off to scripts/deploy/quick-deploy.sh.
 
-REPO_URL="https://github.com/NaoYUN77/Aster.git"
+REPO_URL="https://github.com/NaoYUN77/Piko.git"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-}")" 2>/dev/null && pwd || true)"
 
 is_aster_repo() {
