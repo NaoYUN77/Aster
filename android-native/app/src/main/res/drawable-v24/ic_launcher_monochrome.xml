@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Monochrome themed-icon silhouette of the Piko mark: same open orbit ring and capsule eyes,
+     inset identically inside the 66dp safe zone. Alpha only; the system applies the theme tint. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M72.69,41.47 A22.5,22.5 0 1 1 45.14,33.32"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M46.35,50.95 a2.35,2.35 0 0 1 4.7,0 v6.1 a2.35,2.35 0 0 1 -4.7,0 z"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M56.95,50.95 a2.35,2.35 0 0 1 4.7,0 v6.1 a2.35,2.35 0 0 1 -4.7,0 z"
+        android:fillColor="#FFFFFF" />
+</vector>

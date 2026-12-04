@@ -693,7 +693,9 @@ export type ConnectorsConfig = {
   /** Where connector secrets and OAuth tokens live; `file` (default) or `cf`. */
   readonly secretBackend: SecretBackend;
   readonly broker?: SecretBrokerConfig;
-  /** Public origin the OAuth provider redirects to; the callback path is appended. */
+  /** Public origin the OAuth provider redirects to; the callback path is appended.
+   *  Resolved by {@link resolveDefaultOAuthRedirectBase}: explicit env wins, then the deployment's
+   *  public address, then loopback on the web port. */
   readonly redirectBaseUrl?: string;
   /**
    * Optional app URL shown on the OAuth success page. When set, the page offers a button and a
@@ -767,6 +769,79 @@ function readSecretBroker(env: NodeJS.ProcessEnv): SecretBrokerConfig {
   };
 }
 
+/**
+ * Hosts that can never be the public callback origin: the peer URL pointing back at the machine
+ * itself says nothing about its external address, so these fall through to the loopback default.
+ */
+const OAUTH_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "0.0.0.0", "::1", "::"]);
+
+/** Quote a bare IPv6 literal for the authority of a URL; hostnames pass through unchanged. */
+function urlHost(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
+
+function envPort(env: NodeJS.ProcessEnv, key: string): number | undefined {
+  const raw = env[key]?.trim();
+  if (raw === undefined || !/^\d+$/.test(raw)) return undefined;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 1 && value <= 65_535 ? value : undefined;
+}
+
+/** The host portion of ASTER_NET_PEER_URL, or null when it is loopback or cannot be parsed. */
+function oauthPeerHost(raw: string | undefined): string | null {
+  const value = raw?.trim() ?? "";
+  if (value === "") return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(value.includes("://") ? value : `tcp://${value}`);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (host === "" || OAUTH_LOOPBACK_HOSTS.has(host)) return null;
+  return host;
+}
+
+/** The host named by ASTER_PUBLIC_IP: a bare host, a bracketed IPv6 literal, or host:port. */
+function oauthPublicHost(raw: string | undefined): string | null {
+  const value = raw?.trim() ?? "";
+  if (value === "" || /\s/.test(value)) return null;
+  let host = value;
+  if (host.includes("://")) {
+    try {
+      host = new URL(host).hostname;
+    } catch {
+      return null;
+    }
+  }
+  host = host.replace(/^\[|\]$/g, "");
+  const hostPort = /^([^:]+):\d+$/.exec(host);
+  if (hostPort !== null) host = hostPort[1]!;
+  return host === "" || /\s/.test(host) ? null : host;
+}
+
+/**
+ * The `http://host:port` origin the OAuth callback URL is built on, resolved from the environment
+ * alone so `readConnectorsConfig` stays a pure env reader. Priority:
+ *   1. `CONNECTOR_OAUTH_REDIRECT_BASE` (explicit operator override, trailing slashes stripped);
+ *   2. `ASTER_PUBLIC_IP` (the address the deployment is reachable on);
+ *   3. the host of `ASTER_NET_PEER_URL` — the relay address a NATed deployment already publishes,
+ *      so the callback URL rides on the same public address;
+ *   4. loopback on the web port.
+ * `webPort` wins when the caller already resolved the listening port; otherwise ASTER_WEB_PORT
+ * (the host-published port compose maps to the container) then WEB_PORT then 8787 decide.
+ */
+export function resolveDefaultOAuthRedirectBase(env: NodeJS.ProcessEnv, webPort?: number): string {
+  const explicit = env.CONNECTOR_OAUTH_REDIRECT_BASE?.trim();
+  if (explicit !== undefined && explicit !== "") return explicit.replace(/\/+$/, "");
+  const port = webPort ?? envPort(env, "ASTER_WEB_PORT") ?? envPort(env, "WEB_PORT") ?? 8787;
+  const publicHost = oauthPublicHost(env.ASTER_PUBLIC_IP);
+  if (publicHost !== null) return `http://${urlHost(publicHost)}:${port}`;
+  const peerHost = oauthPeerHost(env.ASTER_NET_PEER_URL);
+  if (peerHost !== null) return `http://${urlHost(peerHost)}:${port}`;
+  return `http://127.0.0.1:${port}`;
+}
+
 function readOAuthReturnUrl(env: NodeJS.ProcessEnv): string | undefined {
   const raw = env.CONNECTOR_OAUTH_RETURN_URL?.trim();
   if (raw === undefined || raw === "") return undefined;
@@ -838,7 +913,7 @@ export function readConnectorsConfig(env: NodeJS.ProcessEnv = process.env): Conn
     secretDir,
     secretBackend,
     ...(broker === undefined ? {} : { broker }),
-    ...(redirectRaw === undefined || redirectRaw === "" ? {} : { redirectBaseUrl: redirectRaw.replace(/\/+$/, "") }),
+    redirectBaseUrl: resolveDefaultOAuthRedirectBase(env),
     ...(oauthReturnUrl === undefined ? {} : { oauthReturnUrl }),
     migrateCredentials,
     httpTimeoutMs: boundedInteger(env, "CONNECTOR_HTTP_TIMEOUT_MS", 15_000, 1_000, 120_000),
