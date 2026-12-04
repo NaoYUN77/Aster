@@ -3,16 +3,20 @@ set -Eeuo pipefail
 
 # Aster one-command deployment wizard.
 #
-#   install (default)  interactive wizard: env checks -> .env -> build -> health -> pairing
-#   update             git pull --ff-only, rebuild, restart (volumes are kept)
+#   install (default)  interactive wizard: env checks -> .env -> image -> health -> pairing
+#   update             git pull --ff-only, refresh image, restart (volumes are kept)
 #   status             container state + health endpoint + resource usage
 #   pair               reprint the EasyTier pairing link and QR from the app logs
 #   logs               follow the app logs
 #   doctor             offline check of .env and `docker compose config`
 #   stop | restart     stop / restart the stack
 #
+# By default install/update pull the prebuilt release image from GHCR (~30s on a
+# small VPS); --build or --cn-mirror switches to a local source build.
+#
 # Flags: --provider <id> --model <id> --api-key <value> --peer-url <url>
-#        --port <port> --cn-mirror --dir <repo> --dry-run --yes --help
+#        --port <port> --image <ref> --build --cn-mirror --dir <repo>
+#        --dry-run --yes --help
 #
 # Credentials are accepted via flag or hidden prompt and are never echoed back;
 # --dry-run previews the generated .env with every secret value masked.
@@ -45,7 +49,7 @@ Usage:
 
 Commands:
   install   (default) interactive deployment wizard
-  update    git pull --ff-only, rebuild and restart; data volumes are kept
+  update    git pull --ff-only, refresh image and restart; data volumes are kept
   status    container state, health endpoint and resource usage
   pair      reprint the EasyTier pairing link and QR code
   logs      follow the personal-agent logs
@@ -62,7 +66,12 @@ Options:
   --api-key <value> API key for the selected provider (never echoed)
   --peer-url <url>  public EasyTier relay URL, e.g. tcp://1.2.3.4:11010
   --port <port>     host loopback port for the web UI (default 8787)
-  --cn-mirror       build with the npmmirror.com registry (faster in China)
+  --image <ref>     prebuilt image to deploy
+                    (default: ghcr.io/naoyun77/aster:latest)
+  --build           build the image locally from source instead of pulling the
+                    prebuilt release image (for modified source)
+  --cn-mirror       build with the npmmirror.com registry (faster in China;
+                    implies a local source build)
   --dir <path>      Aster repository directory (default: auto-detected)
   --dry-run         validate and preview without touching files or Docker;
                     secret values are always masked
@@ -146,6 +155,8 @@ ARG_MODEL=""
 ARG_API_KEY=""
 ARG_PEER_URL=""
 ARG_PORT=""
+ARG_IMAGE=""
+ARG_BUILD=0
 ARG_CN_MIRROR=0
 ARG_DIR=""
 ARG_DRY_RUN=0
@@ -166,6 +177,9 @@ while [ $# -gt 0 ]; do
     --peer-url=*) ARG_PEER_URL="${1#*=}" ;;
     --port)      ARG_PORT="${2:?--port needs a value}"; shift ;;
     --port=*)    ARG_PORT="${1#*=}" ;;
+    --image)     ARG_IMAGE="${2:?--image needs a value}"; shift ;;
+    --image=*)   ARG_IMAGE="${1#*=}" ;;
+    --build)     ARG_BUILD=1 ;;
     --cn-mirror) ARG_CN_MIRROR=1 ;;
     --dir)       ARG_DIR="${2:?--dir needs a value}"; shift ;;
     --dir=*)     ARG_DIR="${1#*=}" ;;
@@ -242,6 +256,36 @@ confirm() { # confirm <prompt> -> 0 yes / 1 no ; --yes or no tty => yes
 COMPOSE_FILES=(-f "$ROOT/docker-compose.yml" -f "$ROOT/docker-compose.build.yml")
 dc() { docker compose "${COMPOSE_FILES[@]}" "$@"; }
 dc_base() { docker compose -f "$ROOT/docker-compose.yml" "$@"; }
+
+# Release image published by .github/workflows/release.yml; pulled by default so a
+# 1 GiB VPS never compiles TypeScript/Vite. --build / --cn-mirror switch to source.
+DEFAULT_RELEASE_IMAGE="ghcr.io/naoyun77/aster:latest"
+
+# Pull-path target image: --image flag > ASTER_IMAGE env > .env > release default.
+resolve_target_image() {
+  if [ -n "$ARG_IMAGE" ]; then printf '%s' "$ARG_IMAGE"; return; fi
+  if [ -n "${ASTER_IMAGE:-}" ]; then printf '%s' "$ASTER_IMAGE"; return; fi
+  if [ -f "$ROOT/.env" ]; then
+    local v
+    v=$(grep -E '^ASTER_IMAGE=' "$ROOT/.env" | tail -n 1 | cut -d= -f2-)
+    [ -n "$v" ] && { printf '%s' "$v"; return; }
+  fi
+  printf '%s' "$DEFAULT_RELEASE_IMAGE"
+}
+
+# Record the pulled image in .env so compose invocations outside this script
+# resolve the same image. No-op when .env does not exist yet.
+persist_image_env() {
+  local file="$ROOT/.env" image="$1" tmp
+  [ -f "$file" ] || return 0
+  if grep -qE '^ASTER_IMAGE=' "$file"; then
+    tmp="$file.tmp.$$"
+    sed "s|^ASTER_IMAGE=.*|ASTER_IMAGE=$image|" "$file" > "$tmp" \
+      && cat "$tmp" > "$file" && rm -f "$tmp"
+  else
+    printf 'ASTER_IMAGE=%s\n' "$image" >> "$file"
+  fi
+}
 
 # ---------------------------------------------------------------- preflight
 
@@ -444,15 +488,32 @@ resolve_env() {
 
 # ---------------------------------------------------------------- run
 
-build_and_up() {
+build_from_source_and_up() {
   step "Building and starting (first build downloads base images — a few minutes)"
   if [ "$ARG_CN_MIRROR" = "1" ]; then
     info "Using npm registry mirror: https://registry.npmmirror.com"
-    DOCKER_BUILDKIT=1 dc build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
-    DOCKER_BUILDKIT=1 dc up -d
+    ASTER_IMAGE=aster:local DOCKER_BUILDKIT=1 dc build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
+    ASTER_IMAGE=aster:local DOCKER_BUILDKIT=1 dc up -d
   else
-    DOCKER_BUILDKIT=1 dc up -d --build
+    ASTER_IMAGE=aster:local DOCKER_BUILDKIT=1 dc up -d --build
   fi
+}
+
+build_and_up() {
+  if [ "$ARG_BUILD" = "1" ] || [ "$ARG_CN_MIRROR" = "1" ]; then
+    build_from_source_and_up
+    return
+  fi
+  local target_image
+  target_image=$(resolve_target_image)
+  step "Pulling prebuilt image: $target_image"
+  if docker pull "$target_image"; then
+    persist_image_env "$target_image"
+    ASTER_IMAGE="$target_image" dc_base up -d
+    return
+  fi
+  warn "Prebuilt image pull failed; falling back to local source build..."
+  build_from_source_and_up
 }
 
 wait_healthy() {
@@ -482,6 +543,7 @@ print_pairing() {
   fi
   local port="${ARG_PORT:-8787}"
   info "Web UI (this host): http://127.0.0.1:$port"
+  info "Android APK: https://github.com/NaoYUN77/Aster/releases/latest"
   warn "Firewall/security group: open TCP+UDP 11010 for the EasyTier mesh — NEVER expose $port publicly."
 }
 
@@ -494,7 +556,14 @@ cmd_install() {
     if [ "$ARG_CN_MIRROR" = "1" ]; then
       printf '  DOCKER_BUILDKIT=1 docker compose -f docker-compose.yml -f docker-compose.build.yml build --build-arg NPM_REGISTRY=https://registry.npmmirror.com\n'
       printf '  DOCKER_BUILDKIT=1 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d\n'
+    elif [ "$ARG_BUILD" = "1" ]; then
+      printf '  DOCKER_BUILDKIT=1 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build\n'
     else
+      local image
+      image=$(resolve_target_image)
+      printf '  docker pull %s\n' "$image"
+      printf '  ASTER_IMAGE=%s docker compose -f docker-compose.yml up -d\n' "$image"
+      printf '  # if the pull fails the installer falls back to a local source build:\n'
       printf '  DOCKER_BUILDKIT=1 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build\n'
     fi
     printf '  curl -fsS http://127.0.0.1:%s/api/v1/health\n' "${ARG_PORT:-8787}"
@@ -563,6 +632,7 @@ cmd_pair() {
     | awk '/Aster pairing/{f=1} f{print} /└─/{if(f) exit}' || true)
   if [ -n "$banner" ]; then
     printf '%s\n' "$banner"
+    info "Android APK: https://github.com/NaoYUN77/Aster/releases/latest"
   else
     warn "no pairing banner in logs — is the stack up? try: $0 status"
     exit 1

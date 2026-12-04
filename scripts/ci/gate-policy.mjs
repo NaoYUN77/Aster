@@ -179,7 +179,11 @@ function checkWorkflows(files, head, added) {
         const t = line.trim();
         if (!t || !t.includes(":")) continue;
         const [k, v] = t.split(":").map((s) => s.trim());
-        if (!(k === "contents" && v === "read")) fail(rule.permissions.code, f.path, `permissions.${k}: ${v}`);
+        const packagesWriteAllowed =
+          k === "packages" && v === "write" && (rule.permissions.allowPackagesWrite ?? []).includes(f.path);
+        if (!(k === "contents" && v === "read") && !packagesWriteAllowed) {
+          fail(rule.permissions.code, f.path, `permissions.${k}: ${v}`);
+        }
       }
     }
 

@@ -52,9 +52,12 @@
       }
     ],
     "permissions": {
-      "_comment": "CI 通路的 job 权限必须恰好是 contents: read。放宽需审批。",
+      "_comment": "CI 通路的 job 权限必须恰好是 contents: read。放宽需审批；release.yml 推送 GHCR 镜像显式白名单允许 packages: write。",
       "allowed": [
         "contents: read"
+      ],
+      "allowPackagesWrite": [
+        ".github/workflows/release.yml"
       ],
       "code": "GATE_PERMISSIONS_WIDENED"
     },
