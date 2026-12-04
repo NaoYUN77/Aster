@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -23,7 +22,6 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.Storage
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -46,12 +44,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aster.mobile.net.ApiException
-import com.aster.mobile.net.ConfiguredModel
 import com.aster.mobile.net.ModelRoutingConfig
 import com.aster.mobile.net.ModelRoutingResponse
 import com.aster.mobile.net.ProviderModelRef
-import com.aster.mobile.net.ProviderPreset
 import com.aster.mobile.net.ProviderRecordView
+import com.aster.mobile.net.deriveProviderIdentity
+import com.aster.mobile.net.isSecondaryProviderApi
+import com.aster.mobile.net.providerApiLabel
 import com.aster.mobile.state.PikoViewModel
 import com.aster.mobile.ui.theme.Piko
 import kotlinx.coroutines.launch
@@ -61,18 +60,15 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 
-private val API_CHOICES = listOf(
-    "openai-completions" to "Completions",
-    "openai-responses" to "Responses",
-    "anthropic-messages" to "Anthropic",
-    "google-generative-ai" to "Gemini",
-)
+private val PRIMARY_API_IDS = listOf("openai-completions", "openai-responses")
+
+private val SECONDARY_API_IDS = listOf("anthropic-messages", "google-generative-ai")
 
 private val ROLE_ROWS = listOf(
-    Triple("chat", "主对话", "日常回复默认使用的主模型"),
-    Triple("subagent", "子代理", "并行子任务与工具执行"),
-    Triple("dreaming", "夜间整理", "空闲期记忆梳理与提炼"),
-    Triple("compaction", "上下文压缩", "长对话自动摘要压缩"),
+    Triple("chat", "主对话", "日常回复"),
+    Triple("subagent", "子代理", "后台任务"),
+    Triple("dreaming", "夜间整理", "记忆提炼"),
+    Triple("compaction", "上下文压缩", "长对话摘要"),
 )
 
 /** Serialize routing for PUT — explicit nulls mean "继承主对话" (matches web JSON.stringify). */
@@ -114,7 +110,6 @@ private fun routingBody(cfg: ModelRoutingConfig): String = buildJsonObject {
 fun ModelsConfigScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
     var providers by remember { mutableStateOf<List<ProviderRecordView>>(emptyList()) }
     var routing by remember { mutableStateOf<ModelRoutingResponse?>(null) }
-    var presets by remember { mutableStateOf<List<ProviderPreset>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var refreshTick by remember { mutableStateOf(0) }
@@ -134,7 +129,6 @@ fun ModelsConfigScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
         try {
             providers = api.listProviders().items
             routing = api.getModelRouting()
-            runCatching { presets = api.listProviderPresets().presets }
         } catch (e: Exception) {
             error = (e as? ApiException)?.message ?: "模型配置加载失败"
         }
@@ -207,10 +201,11 @@ fun ModelsConfigScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
         )
     }
 
+    val existingIds = providers.map { it.id }.toSet()
     if (showAdd) {
         ProviderEditSheet(
-            presets = presets,
             existing = null,
+            existingIds = existingIds,
             vm = vm,
             onClose = { showAdd = false },
             onSaved = { showAdd = false; refreshTick++ },
@@ -218,8 +213,8 @@ fun ModelsConfigScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
     }
     editor?.let {
         ProviderEditSheet(
-            presets = presets,
             existing = it,
+            existingIds = existingIds,
             vm = vm,
             onClose = { editor = null },
             onSaved = { editor = null; refreshTick++ },
@@ -235,7 +230,7 @@ private fun RoleRoutingCard(
     providers: List<ProviderRecordView>,
     onPick: (String) -> Unit,
 ) {
-    PanelCard(icon = Icons.Outlined.Route, title = "角色模型动态分配") {
+    PanelCard(icon = Icons.Outlined.Route, title = "角色模型") {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             ROLE_ROWS.forEachIndexed { idx, (role, label, hint) ->
                 if (idx > 0) {
@@ -260,17 +255,23 @@ private fun RoleRoutingCard(
                         .padding(horizontal = 4.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(Modifier.weight(1f)) {
+                    // Fixed label column — the weighted value column can never
+                    // crush these titles to 0dp on long model ids.
+                    Column(Modifier.width(104.dp)) {
                         Text(label, color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                        Text(hint, color = Piko.textMuted, fontSize = 11.sp)
+                        Text(
+                            hint,
+                            color = Piko.textMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     Spacer(Modifier.width(10.dp))
-                    Column(horizontalAlignment = Alignment.End) {
+                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
                         if (role == "chat" || ref != null) {
                             Text(
-                                resolved?.let { "${it.provider}/${it.modelId}" }
-                                    ?: ref?.let { "${it.provider}/${it.modelId}" }
-                                    ?: "未配置",
+                                resolved?.modelId ?: ref?.modelId ?: "未配置",
                                 color = Piko.foreground,
                                 fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace,
@@ -278,13 +279,7 @@ private fun RoleRoutingCard(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         } else {
-                            Text(
-                                "继承主对话" + (resolved?.let { " · ${it.modelId}" } ?: ""),
-                                color = Piko.textSecondary,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            MiniChip("继承主对话")
                         }
                     }
                     Spacer(Modifier.width(6.dp))
@@ -386,13 +381,13 @@ private fun ProvidersCard(
 ) {
     PanelCard(
         icon = Icons.Outlined.Storage,
-        title = "模型接口厂商",
+        title = "模型接口",
         right = {
-            PikoPillButton("+ 添加厂商", PillStyle.Outline, onClick = onAdd)
+            PikoPillButton("+ 添加", PillStyle.Primary, onClick = onAdd)
         },
     ) {
         if (providers.isEmpty()) {
-            Text("暂无厂商配置", color = Piko.textMuted, fontSize = 12.5.sp)
+            Text("暂无接口配置", color = Piko.textMuted, fontSize = 12.5.sp)
         }
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             providers.forEach { p -> ProviderRow(p, vm, onChanged, onEdit) }
@@ -407,12 +402,25 @@ private fun ProviderRow(
     onChanged: () -> Unit,
     onEdit: (ProviderRecordView) -> Unit,
 ) {
-    var expanded by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<String?>(null) }
     var testOk by remember { mutableStateOf(true) }
     val scope = rememberCoroutineScope()
     val readonly = p.source == "env"
+
+    fun refresh() {
+        busy = true
+        scope.launch {
+            try {
+                val r = vm.apiClient()?.refreshProviderModels(p.id)
+                vm.toast("已刷新：新增 ${r?.added ?: 0} · 跳过 ${r?.skipped ?: 0}")
+                onChanged()
+            } catch (e: Exception) {
+                vm.toast((e as? ApiException)?.message ?: "刷新失败")
+            }
+            busy = false
+        }
+    }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -432,8 +440,10 @@ private fun ProviderRow(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Spacer(Modifier.width(6.dp))
-                        MiniChip(if (readonly) "环境变量(只读)" else "自定义")
+                        if (readonly) {
+                            Spacer(Modifier.width(6.dp))
+                            MiniChip("环境变量")
+                        }
                     }
                     Text(
                         p.baseUrl,
@@ -458,105 +468,58 @@ private fun ProviderRow(
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                MiniChip(API_CHOICES.firstOrNull { it.first == p.defaultApi }?.second ?: p.defaultApi)
-                MiniChip("模型 ${p.models.size}")
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    MiniChip(providerApiLabel(p.defaultApi))
+                    MiniChip("${p.models.size} 模型")
+                }
+                Spacer(Modifier.weight(1f))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (readonly) {
+                        PikoPillButton(if (busy) "…" else "测试", PillStyle.Outline, enabled = !busy) {
+                            busy = true
+                            testResult = null
+                            scope.launch {
+                                try {
+                                    val r = vm.apiClient()?.testSavedProvider(p.id)
+                                    testOk = r?.ok == true
+                                    testResult = if (r?.ok == true) {
+                                        "连通正常 · ${r.latencyMs}ms · 发现 ${r.discoveredModels ?: r.models.size} 个模型"
+                                    } else {
+                                        r?.message ?: r?.errorCode ?: "测试失败"
+                                    }
+                                } catch (e: Exception) {
+                                    testOk = false
+                                    testResult = (e as? ApiException)?.message ?: "测试失败"
+                                }
+                                busy = false
+                            }
+                        }
+                        PikoPillButton("刷新", PillStyle.Outline, enabled = !busy) { refresh() }
+                    } else {
+                        PikoPillButton("刷新", PillStyle.Outline, enabled = !busy) { refresh() }
+                        PikoPillButton("编辑", PillStyle.Outline, enabled = !busy) { onEdit(p) }
+                        PikoPillButton("删除", PillStyle.Destructive, enabled = !busy) {
+                            busy = true
+                            scope.launch {
+                                try {
+                                    vm.apiClient()?.deleteProvider(p.id)
+                                    onChanged()
+                                } catch (e: Exception) {
+                                    vm.toast((e as? ApiException)?.message ?: "删除失败")
+                                }
+                                busy = false
+                            }
+                        }
+                    }
+                }
             }
             testResult?.let {
                 Spacer(Modifier.height(6.dp))
                 Text(it, color = if (testOk) Piko.online else Piko.destructive, fontSize = 11.5.sp)
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PikoPillButton(if (busy) "…" else "测试连通", PillStyle.Outline, enabled = !busy) {
-                    busy = true
-                    testResult = null
-                    scope.launch {
-                        try {
-                            val r = vm.apiClient()?.testSavedProvider(p.id)
-                            testOk = r?.ok == true
-                            testResult = if (r?.ok == true) {
-                                "连通正常 · ${r.latencyMs}ms · 发现 ${r.discoveredModels ?: r.models.size} 个模型"
-                            } else {
-                                r?.message ?: r?.errorCode ?: "测试失败"
-                            }
-                        } catch (e: Exception) {
-                            testOk = false
-                            testResult = (e as? ApiException)?.message ?: "测试失败"
-                        }
-                        busy = false
-                    }
-                }
-                PikoPillButton("刷新模型", PillStyle.Outline, enabled = !busy) {
-                    busy = true
-                    scope.launch {
-                        try {
-                            val r = vm.apiClient()?.refreshProviderModels(p.id)
-                            vm.toast("已刷新：新增 ${r?.added ?: 0} · 跳过 ${r?.skipped ?: 0}")
-                            onChanged()
-                        } catch (e: Exception) {
-                            vm.toast((e as? ApiException)?.message ?: "刷新失败")
-                        }
-                        busy = false
-                    }
-                }
-                if (!readonly) {
-                    PikoPillButton("编辑", PillStyle.Outline, enabled = !busy) { onEdit(p) }
-                    PikoPillButton("删除", PillStyle.Destructive, enabled = !busy) {
-                        busy = true
-                        scope.launch {
-                            try {
-                                vm.apiClient()?.deleteProvider(p.id)
-                                onChanged()
-                            } catch (e: Exception) {
-                                vm.toast((e as? ApiException)?.message ?: "删除失败")
-                            }
-                            busy = false
-                        }
-                    }
-                }
-                Spacer(Modifier.weight(1f))
-                Icon(
-                    if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                    null,
-                    tint = Piko.textMuted,
-                    modifier = Modifier
-                        .size(20.dp)
-                        .clip(CircleShape)
-                        .clickable { expanded = !expanded },
-                )
-            }
-            if (expanded) {
-                Spacer(Modifier.height(8.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (p.models.isEmpty()) {
-                        Text("暂无模型 — 点「刷新模型」从接口目录拉取", color = Piko.textMuted, fontSize = 11.5.sp)
-                    }
-                    p.models.forEach { m ->
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                m.id,
-                                color = Piko.textSecondary,
-                                fontSize = 11.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (m.contextWindow > 0) {
-                                Text(
-                                    "${m.contextWindow / 1000}k",
-                                    color = Piko.textMuted,
-                                    fontSize = 10.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                        }
-                    }
-                }
             }
         }
     }
@@ -592,65 +555,52 @@ private fun EnableSwitch(checked: Boolean, enabled: Boolean = true, onToggle: (B
 
 @Composable
 private fun ProviderEditSheet(
-    presets: List<ProviderPreset>,
     existing: ProviderRecordView?,
+    existingIds: Set<String>,
     vm: PikoViewModel,
     onClose: () -> Unit,
     onSaved: () -> Unit,
 ) {
-    var id by remember { mutableStateOf(existing?.id ?: "") }
-    var label by remember { mutableStateOf(existing?.label ?: "") }
     var baseUrl by remember { mutableStateOf(existing?.baseUrl ?: "") }
     var api by remember { mutableStateOf(existing?.defaultApi ?: "openai-completions") }
     var apiKey by remember { mutableStateOf("") }
-    var noAuth by remember { mutableStateOf(existing?.auth?.type == "none") }
+    var showAltApis by remember { mutableStateOf(isSecondaryProviderApi(existing?.defaultApi ?: "")) }
     var busy by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<String?>(null) }
     var testOk by remember { mutableStateOf(false) }
-    var discovered by remember { mutableStateOf<List<ConfiguredModel>>(emptyList()) }
     var errorText by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
-    fun applyPreset(preset: ProviderPreset) {
+    // id/label are auto-derived from the base URL — the user never types them.
+    fun draftBody(): String = buildJsonObject {
         if (existing == null) {
-            if (id.isBlank() || presets.any { it.presetId == id }) {
-                id = preset.presetId.replace(Regex("[^a-z0-9-]"), "-").take(24)
-            }
+            val (id, label) = deriveProviderIdentity(baseUrl, existingIds)
+            put("id", id)
+            put("label", label)
+            put("enabled", true)
         }
-        if (label.isBlank()) label = preset.label
-        if (preset.defaultBaseUrl.isNotBlank()) baseUrl = preset.defaultBaseUrl
-        api = preset.defaultApi
-        noAuth = preset.defaultAuthType == "none"
-    }
-
-    fun draftBody(includeId: Boolean): String = buildJsonObject {
-        if (includeId) put("id", id.trim())
-        if (label.isNotBlank()) put("label", label.trim())
         put("baseUrl", baseUrl.trim())
         put("defaultApi", api)
-        put("auth", buildJsonObject {
-            if (noAuth) {
-                put("type", "none")
-            } else if (apiKey.isNotBlank()) {
+        if (apiKey.isNotBlank()) {
+            put("auth", buildJsonObject {
                 put("type", "api_key")
                 put("apiKey", apiKey)
-            } else if (existing == null) {
-                put("type", "api_key")
-                put("apiKey", "")
-            }
-        })
-        if (existing == null) put("enabled", true)
+            })
+        } else if (existing == null) {
+            put("auth", buildJsonObject { put("type", "none") })
+        }
+        // Edit + blank key → `auth` omitted so the backend keeps the stored key.
     }.toString()
 
     fun testBody(): String = buildJsonObject {
         put("baseUrl", baseUrl.trim())
         put("defaultApi", api)
         put("auth", buildJsonObject {
-            if (noAuth) {
-                put("type", "none")
-            } else {
+            if (apiKey.isNotBlank()) {
                 put("type", "api_key")
                 put("apiKey", apiKey)
+            } else {
+                put("type", "none")
             }
         })
     }.toString()
@@ -663,70 +613,81 @@ private fun ProviderEditSheet(
                 .padding(horizontal = 16.dp),
         ) {
             Text(
-                if (existing == null) "添加厂商" else "编辑厂商 · ${existing.label.ifBlank { existing.id }}",
+                if (existing == null) "添加接口" else "编辑接口",
                 color = Piko.foreground,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
             )
             Spacer(Modifier.height(12.dp))
 
-            if (existing == null && presets.isNotEmpty()) {
-                Text("从预设开始", color = Piko.textMuted, fontSize = 11.5.sp)
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    presets.forEach { preset ->
+            Text("接口格式", color = Piko.textMuted, fontSize = 11.5.sp)
+            Spacer(Modifier.height(6.dp))
+            SegmentedCapsule(
+                options = PRIMARY_API_IDS.map { providerApiLabel(it) },
+                selected = PRIMARY_API_IDS.indexOf(api),
+                onSelect = { api = PRIMARY_API_IDS[it] },
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { showAltApis = !showAltApis }
+                    .padding(horizontal = 2.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("其他格式", color = Piko.textSecondary, fontSize = 12.sp)
+                if (isSecondaryProviderApi(api)) {
+                    Spacer(Modifier.width(6.dp))
+                    MiniChip(providerApiLabel(api))
+                }
+                Spacer(Modifier.weight(1f))
+                Icon(
+                    if (showAltApis) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                    null,
+                    tint = Piko.textMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            if (showAltApis) {
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SECONDARY_API_IDS.forEach { alt ->
+                        val selected = api == alt
                         Surface(
-                            onClick = { applyPreset(preset) },
+                            onClick = { api = alt },
                             shape = RoundedCornerShape(999.dp),
-                            color = Piko.chip,
+                            color = if (selected) Piko.primary else Piko.chip,
                             border = androidx.compose.foundation.BorderStroke(1.dp, Piko.chipBorder),
                         ) {
                             Text(
-                                preset.label,
-                                color = Piko.foreground,
+                                providerApiLabel(alt),
+                                color = if (selected) Piko.primaryForeground else Piko.foreground,
                                 fontSize = 11.5.sp,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                             )
                         }
                     }
                 }
-                Spacer(Modifier.height(10.dp))
             }
+            Spacer(Modifier.height(12.dp))
 
-            if (existing == null) {
-                SheetField("厂商 ID（小写字母/数字/-）", id) { id = it }
-                Spacer(Modifier.height(8.dp))
-            }
-            SheetField("名称", label) { label = it }
-            Spacer(Modifier.height(8.dp))
-            SheetField("Base URL", baseUrl, mono = true, placeholder = "https://api.example.com/v1") { baseUrl = it }
-            Spacer(Modifier.height(10.dp))
-
-            Text("协议类型", color = Piko.textMuted, fontSize = 11.5.sp)
-            Spacer(Modifier.height(6.dp))
-            SegmentedCapsule(
-                options = API_CHOICES.map { it.second },
-                selected = API_CHOICES.indexOfFirst { it.first == api }.coerceAtLeast(0),
-                onSelect = { api = API_CHOICES[it].first },
-            )
+            SheetField("Base URL", baseUrl, mono = true, placeholder = "https://api.openai.com/v1") { baseUrl = it }
             Spacer(Modifier.height(10.dp))
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = noAuth, onCheckedChange = { noAuth = it })
-                Text("无需鉴权（本地/内网中转）", color = Piko.textSecondary, fontSize = 12.sp)
+                Text("API Key", color = Piko.textMuted, fontSize = 11.5.sp)
+                Spacer(Modifier.weight(1f))
+                Text("留空免鉴权", color = Piko.textMuted, fontSize = 11.sp)
             }
-            if (!noAuth) {
-                SheetField(
-                    "API Key" + (if (existing != null) "（留空保持不变）" else ""),
-                    apiKey,
-                    mono = true,
-                    secret = true,
-                    placeholder = existing?.auth?.hint ?: "sk-…",
-                ) { apiKey = it }
-            }
+            Spacer(Modifier.height(6.dp))
+            SheetField(
+                null,
+                apiKey,
+                mono = true,
+                secret = true,
+                placeholder = if (existing?.auth?.hasCredential == true) "留空保持不变" else "输入 API Key",
+            ) { apiKey = it }
             Spacer(Modifier.height(8.dp))
 
             errorText?.let {
@@ -737,23 +698,13 @@ private fun ProviderEditSheet(
                 Text(it, color = if (testOk) Piko.online else Piko.destructive, fontSize = 11.5.sp)
                 Spacer(Modifier.height(6.dp))
             }
-            if (discovered.isNotEmpty()) {
-                Column {
-                    discovered.take(8).forEach { m ->
-                        Text(
-                            "· ${m.id}" + (if (m.contextWindow > 0) "  ${m.contextWindow / 1000}k" else ""),
-                            color = Piko.textSecondary,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-            }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 PikoPillButton(
-                    if (busy) "处理中…" else "测试连通并发现模型",
+                    if (busy) "处理中…" else "测试连接",
                     PillStyle.Outline,
                     enabled = !busy && baseUrl.isNotBlank(),
                 ) {
@@ -764,13 +715,12 @@ private fun ProviderEditSheet(
                         try {
                             val client = vm.apiClient()
                                 ?: throw ApiException("OFFLINE", "尚未连接服务器")
-                            val r = if (existing != null && apiKey.isBlank() && !noAuth) {
+                            val r = if (existing != null && apiKey.isBlank()) {
                                 client.testSavedProvider(existing.id)
                             } else {
                                 client.testProviderDraft(testBody())
                             }
                             testOk = r.ok
-                            discovered = r.models
                             testResult = if (r.ok) {
                                 "连通正常 · ${r.latencyMs}ms · 发现 ${r.discoveredModels ?: r.models.size} 个模型"
                             } else r.message ?: r.errorCode ?: "测试失败"
@@ -781,10 +731,11 @@ private fun ProviderEditSheet(
                         busy = false
                     }
                 }
+                Spacer(Modifier.weight(1f))
                 PikoPillButton(
-                    if (existing == null) "保存厂商" else "保存修改",
+                    "保存",
                     PillStyle.Primary,
-                    enabled = !busy && baseUrl.isNotBlank() && (existing != null || id.isNotBlank()),
+                    enabled = !busy && baseUrl.isNotBlank(),
                 ) {
                     busy = true
                     errorText = null
@@ -793,9 +744,9 @@ private fun ProviderEditSheet(
                             val client = vm.apiClient()
                                 ?: throw ApiException("OFFLINE", "尚未连接服务器")
                             if (existing == null) {
-                                client.createProvider(draftBody(includeId = true))
+                                client.createProvider(draftBody())
                             } else {
-                                client.updateProvider(existing.id, draftBody(includeId = false))
+                                client.updateProvider(existing.id, draftBody())
                             }
                             onSaved()
                         } catch (e: Exception) {
@@ -812,7 +763,7 @@ private fun ProviderEditSheet(
 
 @Composable
 private fun SheetField(
-    label: String,
+    label: String?,
     value: String,
     mono: Boolean = false,
     secret: Boolean = false,
@@ -822,7 +773,7 @@ private fun SheetField(
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
-        label = { Text(label, fontSize = 11.5.sp) },
+        label = if (label == null) null else ({ Text(label, fontSize = 11.5.sp) }),
         placeholder = { if (placeholder.isNotBlank()) Text(placeholder, fontSize = 12.sp) },
         singleLine = true,
         visualTransformation = if (secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,

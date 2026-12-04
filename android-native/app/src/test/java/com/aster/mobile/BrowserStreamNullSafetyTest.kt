@@ -12,7 +12,8 @@ import org.junit.Test
  * Regression for the pair-screen NPE: ChatScreen calls browserStream.start()
  * as soon as it composes, which can happen while PikoViewModel.api is still
  * null (CONNECTING). The stream must idle — never throw — until an api
- * appears or stop() is called. Previously `BrowserStreamClient(api!!, …)`
+ * appears or stop() is called. Previously `BrowserStreamClient(api, …)` with a
+ * force-unwrapped api
  * crashed the main thread on first touch.
  */
 class BrowserStreamNullSafetyTest {

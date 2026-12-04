@@ -30,7 +30,7 @@ class ContainBoxTest {
     fun `touch inside maps to remote pixels`() {
         // frame 1280x800 in 400x400 stage: box = (0,75,400,250)
         val remote = ContainBox.toRemote(200f, 200f, 400f, 400f, 1280f, 800f)
-        assertEquals(640, remote!!.first)
+        assertEquals(640, checkNotNull(remote).first)
         assertEquals(400, remote.second)
     }
 
