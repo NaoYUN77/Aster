@@ -2,85 +2,87 @@
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-7.0.2-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/) [![Node.js](https://img.shields.io/badge/Node.js-24.19.0-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/) [![SQLite](https://img.shields.io/badge/SQLite-node:sqlite-003B57?logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html) [![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/) [![Release](https://img.shields.io/github/v/release/NaoYUN77/Piko)](https://github.com/NaoYUN77/Piko/releases/latest) [![License](https://img.shields.io/badge/License-AGPL--3.0--only-blue)](LICENSE)
 
-**Piko is a self-hosted, single-owner personal AI agent — native Web, Desktop & Android clients over a zero-config EasyTier private mesh.**
+**English** | [简体中文](README.zh-CN.md)
 
-自托管、单所有者的个人 AI agent：Web、桌面端（Tauri）与原生 Android（Kotlin + Compose）三端经 EasyTier 私网点对点直连；消息在可恢复的 durable 运行时里执行 agent 与工具，回复先落盘再经 SSE 送回。
+**Piko is a self-hosted, single-owner personal AI agent — native Web, Windows Desktop & Android clients over a zero-config EasyTier private mesh.**
+
+Web, Windows Desktop (Tauri) and native Android (Kotlin + Jetpack Compose) clients connect peer-to-peer over a zero-config EasyTier private mesh. Messages run inside a durable checkpoint/replay runtime — replies persist to disk before SSE delivery.
 
 > 🎬 **One-shot Demo Video** — coming soon.
 
-## 核心能力
+## Core Capabilities
 
-- **事件驱动与 One-Shot 子代理**：双层收件箱（0-token 规则直派 + 主代理调度）、无状态 One-Shot Worker（审批即释放断点、打断即销毁重开、幂等与租约回收），支持网页 Diff、连接器轮询与 Webhook 触发器。
-- **夜间 Dreaming 分层记忆**：隔离 staging 副本自动整理长期记忆，逐文件 CAS 应用，一键快照回滚。
-- **宿主审批门与凭据盲注**：高危命令与越界写自动挂起等所有者确认；凭据经 `{{secret:...}}` 宿主盲注，明文永不进入模型上下文。
-- **106 个内置工具 + 动态 MCP / 连接器**：内置按需 Chromium 浏览器、11 个主流连接器（GitHub / Gmail / Outlook / Linear / Notion / Calendar / Drive / 飞书 / Slack / Discord / Spotify），支持 UI 热重载 MCP 与 Skills。
-- **多模型角色路由**：支持按角色（主对话 / 子代理 / 夜间整理 / 上下文压缩）动态分配模型与多协议网关配置。
-- **三端直连，零公网 API 暴露**：Web、桌面端（Tauri）与原生 Android（Kotlin + Compose）通过 EasyTier 私网点对点直连，仅暴露 `11010/tcp+udp`，轻量单机常驻（实测约 89 MiB RSS）。
+- **Event-driven dual-level inbox & One-Shot workers**: two-level inbox (0-token deterministic routing + Main Agent dispatch); stateless One-Shot Workers with exit-on-approval checkpoints, cancel-and-respawn, idempotent receipts and TTL leases; webpage-diff, connector-polling and webhook triggers.
+- **Nightly Dreaming layered memory**: long-term memory consolidated inside an isolated staging copy, applied file-by-file via CAS, with one-command snapshot rollback.
+- **Host-enforced approval gates & blind credential injection**: high-risk commands and out-of-scope writes suspend for owner approval; credentials injected via `{{secret:...}}` — plaintext secrets never enter model context.
+- **106 built-in tools + dynamic MCP & connectors**: on-demand Chromium browser sidecar with human takeover, 11 connectors (GitHub / Gmail / Outlook / Linear / Notion / Calendar / Drive / Feishu / Slack / Discord / Spotify), live MCP & Skills hot-reload.
+- **Multi-model role routing**: per-role models (`chat` / `subagent` / `dreaming` / `compaction`) with OpenAI-compatible and multi-protocol endpoints.
+- **Three clients, zero public API exposure**: Web, Windows Desktop and native Android peer-to-peer over the EasyTier mesh — only `11010/tcp+udp` exposed; lightweight always-on daemon (~89 MiB RSS).
 
-## 一键部署
+## One-Click Deploy
 
-一条命令完成：环境检测 → 自动安装 Docker → 模型提供商向导 → 构建镜像 → 打印 `aster://pair` 配对链接与二维码。防火墙只需放行 TCP+UDP `11010`；Web 端口仅绑定回环，不要公网暴露。
+One command: environment check → auto-install Docker → model provider wizard → image build → print `aster://pair` link and QR code. The firewall only needs TCP+UDP `11010`; the Web port binds loopback only — do not expose it publicly.
 
 ```sh
-# 远程一键（无需先克隆）
+# Remote one-liner (no clone needed)
 curl -fsSL https://raw.githubusercontent.com/NaoYUN77/Piko/main/deploy.sh | bash
 
-# 或克隆后部署
+# Or clone, then deploy
 git clone https://github.com/NaoYUN77/Piko.git && cd Piko && ./deploy.sh
 
-# 国内服务器加速构建
-./deploy.sh --cn-mirror
+# Build from modified source / China mirror
+./deploy.sh --build    |    ./deploy.sh --cn-mirror
 ```
 
-| 命令 | 作用 |
+| Command | Action |
 | --- | --- |
-| `./deploy.sh update` | `git pull` 后重建并平滑重启（数据卷保留） |
-| `./deploy.sh status` | 容器状态 + 健康检查 + 资源占用 |
-| `./deploy.sh pair` | 重新打印配对链接与二维码 |
-| `./deploy.sh logs` | 实时日志 |
+| `./deploy.sh update` | `git pull`, rebuild & smooth restart (volumes preserved) |
+| `./deploy.sh status` | container status + health check + resource usage |
+| `./deploy.sh pair` | re-print pairing link & QR code |
+| `./deploy.sh logs` | live logs |
 
-非交互部署：`./deploy.sh --provider <id> --model <id> --api-key <key> --yes`；`--dry-run` 只预览不写文件。默认拉取 GHCR 预构建发布镜像（小内存 VPS 约 30 秒完成，拉取失败自动回退源码构建）；改过源码后用 `./deploy.sh --build` 本地构建，`--image <ref>` 指定其他镜像。
+Non-interactive: `./deploy.sh --provider <id> --model <id> --api-key <key> --yes`; `--dry-run` previews without writing. Pulls GHCR prebuilt release images by default (~30 s on small VPS, auto-fallback to source build); use `--build` after editing source, `--image <ref>` for other images.
 
-**客户端接入**：Web 打开 `http://127.0.0.1:8787`；桌面端与 Android 粘贴 `aster://pair` 链接或扫码接入私网。Android APK 直链下载：[Releases 最新版](https://github.com/NaoYUN77/Piko/releases/latest)。
+**Clients**: Web at `http://127.0.0.1:8787`; Windows Desktop & Android installers at [Latest Release](https://github.com/NaoYUN77/Piko/releases/latest) — paste or scan an `aster://pair` link to join the mesh.
 
-## 架构速览
+## Architecture
 
 ```mermaid
 flowchart TB
-  clients["Web / Desktop (Tauri) / Android (Kotlin+Compose)"] --> http["Fastify HTTP/SSE<br/>EasyTier 私网 · 仅 11010 对外"]
-  http --> inbox["双层收件箱<br/>0-token 规则直派 + 主代理调度"]
-  inbox --> agent["主代理<br/>durable 会话 · 宿主审批门"]
-  inbox --> worker["One-Shot Worker<br/>无状态 · 幂等 · 租约回收"]
-  agent --> caps["分层记忆 + 106 内置工具<br/>浏览器 / MCP / 连接器"]
+  clients["Web / Windows Desktop (Tauri) / Android (Kotlin+Compose)"] --> http["Fastify HTTP/SSE<br/>EasyTier mesh · only 11010 exposed"]
+  http --> inbox["Two-level inbox<br/>0-token rules + Main Agent dispatch"]
+  inbox --> agent["Main Agent<br/>durable session · host approval gates"]
+  inbox --> worker["One-Shot Worker<br/>stateless · idempotent · TTL leases"]
+  agent --> caps["Layered memory + 106 built-in tools<br/>browser / MCP / connectors"]
   worker --> caps
-  caps --> model["多模型角色路由<br/>12 家内置提供商 + 自定义网关"]
+  caps --> model["Multi-model role routing<br/>12 built-in providers + custom gateways"]
   agent --> db[("SQLite<br/>agent / web / memory-fs")]
 ```
 
-单所有者意味着请求串行、工具调用轮内并发；回复先落盘再投递，进程重启从 checkpoint 恢复不丢已完成轮次；观测走旁路，只记标识与耗时，不碰正文与凭据。
+Single owner means serialized requests with concurrent tool calls per turn; replies persist before delivery and restarts resume from checkpoints without losing completed turns. Observability runs off-band — identifiers and latency only, never bodies or credentials.
 
-数据目录：`agent.sqlite`（durable 会话与恢复状态）、`web.sqlite`（请求队列与历史）、`memory-fs/`（分层记忆与回滚快照）。
+Data directory: `agent.sqlite` (durable sessions & recovery state), `web.sqlite` (request queue & history), `memory-fs/` (layered memory & rollback snapshots).
 
-## 本地开发
+## Local Development
 
-需要 Node.js 24.19.0+；`cp .env.example .env` 填入所选提供商的 API key。测试全部离线（faux 模型 + 本地 SQLite）。
+Requires Node.js 24.19.0+; `cp .env.example .env` and fill in your provider's API key. All tests run offline (faux models + local SQLite).
 
 ```sh
-npm ci          # 安装依赖
-npm run check   # 类型检查
-npm test        # 全量离线测试
-npm run build   # 构建
+npm ci          # install dependencies
+npm run check   # typecheck
+npm test        # full offline test suite
+npm run build   # build
 ```
 
-开发运行用 `npm run dev`。
+Run `npm run dev` for development.
 
-## 文档
+## Documentation
 
-- [内置工具手册](docs/tools.md)：全部 106 个内置工具 + 动态 MCP 的启用条件、权限与安全边界
-- [部署与运维](scripts/deploy/README.md)：镜像交付、Compose 拓扑、卷备份还原、上线判定
-- [OpenAPI 契约](docs/api/three-client-v1.openapi.yaml)：Web / 桌面端 / Android 三端共用的 v1 API
-- [开发基线](CLAUDE.md)：技术栈、精确版本与架构约束
+- [Built-in tools handbook](docs/tools.md): all 106 built-in tools + dynamic MCP — enablement, permissions & security boundaries
+- [Deploy & ops](scripts/deploy/README.md): image delivery, Compose topology, volume backup/restore, go-live checklist
+- [OpenAPI contract](docs/api/three-client-v1.openapi.yaml): shared v1 API for Web / Desktop / Android
+- [Dev baseline](CLAUDE.md): tech stack, pinned versions & architecture constraints
 
-## 许可
+## License
 
-Aster 的第一方源代码与文档按 **AGPL-3.0-only** 提供，完整文本见 [LICENSE](LICENSE)。许可证切换前已发布的历史版本（当时以 Apache-2.0 提供）仍按 Apache-2.0 可用，本次变更不撤销已授予的许可。第三方组件保留各自许可。
+Aster's first-party source code and documentation are licensed **AGPL-3.0-only** — full text in [LICENSE](LICENSE). Releases published before the license change (Apache-2.0 at the time) remain available under Apache-2.0; the change does not revoke granted licenses. Third-party components keep their own licenses.
