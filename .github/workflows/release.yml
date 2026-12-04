@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish (e.g. v0.6.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish-image:
+    name: Build and publish the GHCR image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+
+    env:
+      INPUT_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Resolve image tags
+        id: meta
+        run: |
+          IMAGE_REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          RAW_TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          # GHCR tags are lowercase; map anything outside [a-z0-9._-] to '-'.
+          TAG="$(printf '%s' "$RAW_TAG" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g')"
+          [ -n "$TAG" ] || { echo "resolved an empty image tag from '$RAW_TAG'" >&2; exit 1; }
+          TAGS="$IMAGE_REPO:$TAG"
+          # :latest only tracks a clean SemVer release (no pre-release suffix).
+          if [[ "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            TAGS="$TAGS $IMAGE_REPO:latest"
+          fi
+          echo "repo=$IMAGE_REPO" >> "$GITHUB_OUTPUT"
+          echo "raw_tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
+          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          RAW_TAG: ${{ steps.meta.outputs.raw_tag }}
+        run: |
+          read -ra tag_list <<< "$TAGS"
+          tag_args=()
+          for t in "${tag_list[@]}"; do tag_args+=(-t "$t"); done
+          DOCKER_BUILDKIT=1 docker build \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${RAW_TAG}" \
+            "${tag_args[@]}" .
+
+      - name: Push image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          read -ra tag_list <<< "$TAGS"
+          for t in "${tag_list[@]}"; do docker push "$t"; done
+
+      - name: Published digests
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          echo "Published image(s):" >> "$GITHUB_STEP_SUMMARY"
+          read -ra tag_list <<< "$TAGS"
+          for t in "${tag_list[@]}"; do
+            digest="$(docker inspect --format='{{index .RepoDigests 0}}' "$t")"
+            echo "- \`$t\` -> \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          done

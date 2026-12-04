@@ -1,6 +1,6 @@
 # Aster
 
-[![TypeScript](https://img.shields.io/badge/TypeScript-7.0.2-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/) [![Node.js](https://img.shields.io/badge/Node.js-24.19.0-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/) [![SQLite](https://img.shields.io/badge/SQLite-node:sqlite-003B57?logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html) [![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/) [![License](https://img.shields.io/badge/License-AGPL--3.0--only-blue)](LICENSE)
+[![TypeScript](https://img.shields.io/badge/TypeScript-7.0.2-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/) [![Node.js](https://img.shields.io/badge/Node.js-24.19.0-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/) [![SQLite](https://img.shields.io/badge/SQLite-node:sqlite-003B57?logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html) [![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/) [![Release](https://img.shields.io/github/v/release/NaoYUN77/Aster)](https://github.com/NaoYUN77/Aster/releases/latest) [![License](https://img.shields.io/badge/License-AGPL--3.0--only-blue)](LICENSE)
 
 **Self-hosted, single-owner personal AI agent — native Web, Desktop & Android clients over a zero-config EasyTier private mesh.**
 
@@ -39,9 +39,9 @@ git clone https://github.com/NaoYUN77/Aster.git && cd Aster && ./deploy.sh
 | `./deploy.sh pair` | 重新打印配对链接与二维码 |
 | `./deploy.sh logs` | 实时日志 |
 
-非交互部署：`./deploy.sh --provider <id> --model <id> --api-key <key> --yes`；`--dry-run` 只预览不写文件。
+非交互部署：`./deploy.sh --provider <id> --model <id> --api-key <key> --yes`；`--dry-run` 只预览不写文件。默认拉取 GHCR 预构建发布镜像（小内存 VPS 约 30 秒完成，拉取失败自动回退源码构建）；改过源码后用 `./deploy.sh --build` 本地构建，`--image <ref>` 指定其他镜像。
 
-**客户端接入**：Web 打开 `http://127.0.0.1:8787`；桌面端与 Android 粘贴 `aster://pair` 链接或扫码接入私网。
+**客户端接入**：Web 打开 `http://127.0.0.1:8787`；桌面端与 Android 粘贴 `aster://pair` 链接或扫码接入私网。Android APK 直链下载：[Releases 最新版](https://github.com/NaoYUN77/Aster/releases/latest)。
 
 ## 架构速览
 

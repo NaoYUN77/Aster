@@ -89,3 +89,41 @@ test("quick-deploy.sh non-interactive run without api key refuses", () => {
   const res = runExpectFail(QUICK, ["--dry-run", "--provider", "deepseek", "--yes"]);
   assert.notEqual(res.status, 0);
 });
+
+test("quick-deploy.sh passes bash syntax check", () => {
+  execFileSync("bash", ["-n", QUICK], { cwd: ROOT });
+  execFileSync("bash", ["-n", DEPLOY], { cwd: ROOT });
+});
+
+test("quick-deploy.sh default --dry-run pulls the prebuilt release image", () => {
+  const out = run(QUICK, [
+    "--dry-run", "--provider", "deepseek", "--api-key", FAKE_KEY, "--yes",
+  ]);
+  assert.match(out, /docker pull ghcr\.io\/naoyun77\/aster:latest/);
+  assert.match(out, /ASTER_IMAGE=ghcr\.io\/naoyun77\/aster:latest docker compose -f docker-compose\.yml up -d/);
+  assert.match(out, /fall[s]? back|falls back/);
+  assert.doesNotMatch(out, new RegExp(FAKE_KEY));
+});
+
+test("quick-deploy.sh --build --dry-run keeps the local source build", () => {
+  const out = run(QUICK, [
+    "--dry-run", "--build", "--provider", "deepseek", "--api-key", FAKE_KEY, "--yes",
+  ]);
+  assert.doesNotMatch(out, /docker pull/);
+  assert.match(out, /docker compose -f docker-compose\.yml -f docker-compose\.build\.yml up -d --build/);
+});
+
+test("quick-deploy.sh --image overrides the pulled image ref", () => {
+  const out = run(QUICK, [
+    "--dry-run", "--image", "ghcr.io/naoyun77/aster:v9.9.9",
+    "--provider", "deepseek", "--api-key", FAKE_KEY, "--yes",
+  ]);
+  assert.match(out, /docker pull ghcr\.io\/naoyun77\/aster:v9\.9\.9/);
+  assert.match(out, /ASTER_IMAGE=ghcr\.io\/naoyun77\/aster:v9\.9\.9/);
+});
+
+test("quick-deploy.sh --help documents --build and --image", () => {
+  const out = run(QUICK, ["--help"]);
+  assert.match(out, /--build/);
+  assert.match(out, /--image/);
+});
