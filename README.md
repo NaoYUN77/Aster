@@ -15,13 +15,14 @@ Web, Windows Desktop (Tauri) and native Android (Kotlin + Jetpack Compose) clien
 - **Event-driven dual-level inbox & One-Shot workers**: two-level inbox (0-token deterministic routing + Main Agent dispatch); stateless One-Shot Workers with exit-on-approval checkpoints, cancel-and-respawn, idempotent receipts and TTL leases; webpage-diff, connector-polling and webhook triggers.
 - **Nightly Dreaming layered memory**: long-term memory consolidated inside an isolated staging copy, applied file-by-file via CAS, with one-command snapshot rollback.
 - **Host-enforced approval gates & blind credential injection**: high-risk commands and out-of-scope writes suspend for owner approval; credentials injected via `{{secret:...}}` — plaintext secrets never enter model context.
-- **106 built-in tools + dynamic MCP & connectors**: on-demand Chromium browser sidecar with human takeover, 11 connectors (GitHub / Gmail / Outlook / Linear / Notion / Calendar / Drive / Feishu / Slack / Discord / Spotify), live MCP & Skills hot-reload.
+- **Built-in on-demand browser with live human takeover**: bundled Headful Chromium sidecar (Xvfb, ~10 MiB idle, auto-stops after 180 s, persistent login profile); streams live view to Web, Desktop & Android so you can take over QR login, SMS, or CAPTCHAs with one tap and hand back to the agent.
+- **106 built-in tools + dynamic MCP & connectors**: 11 connectors (GitHub / Gmail / Outlook / Linear / Notion / Calendar / Drive / Feishu / Slack / Discord / Spotify), live MCP & Skills hot-reload.
 - **Multi-model role routing**: per-role models (`chat` / `subagent` / `dreaming` / `compaction`) with OpenAI-compatible and multi-protocol endpoints.
 - **Three clients, zero public API exposure**: Web, Windows Desktop and native Android peer-to-peer over the EasyTier mesh — only `11010/tcp+udp` exposed; lightweight always-on daemon (~89 MiB RSS).
 
 ## One-Click Deploy
 
-One command: environment check → auto-install Docker → model provider wizard → image build → print `aster://pair` link and QR code. The firewall only needs TCP+UDP `11010`; the Web port binds loopback only — do not expose it publicly.
+One command: environment check → auto-install Docker → model provider wizard → pull prebuilt images (Piko + EasyTier + on-demand Chromium browser) → print `aster://pair` link and QR code. The firewall only needs TCP+UDP `11010`; the Web port binds loopback only — do not expose it publicly.
 
 ```sh
 # Remote one-liner (no clone needed)
@@ -53,8 +54,9 @@ flowchart TB
   http --> inbox["Two-level inbox<br/>0-token rules + Main Agent dispatch"]
   inbox --> agent["Main Agent<br/>durable session · host approval gates"]
   inbox --> worker["One-Shot Worker<br/>stateless · idempotent · TTL leases"]
-  agent --> caps["Layered memory + 106 built-in tools<br/>browser / MCP / connectors"]
+  agent --> caps["Layered memory + 106 built-in tools<br/>MCP / 11 connectors / skills"]
   worker --> caps
+  worker --> browser["Built-in On-Demand Browser<br/>Headful Chromium · live takeover"]
   caps --> model["Multi-model role routing<br/>12 built-in providers + custom gateways"]
   agent --> db[("SQLite<br/>agent / web / memory-fs")]
 ```
