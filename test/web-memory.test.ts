@@ -141,8 +141,9 @@ test("a MEMORY.md rewrite updates the context tail while the prompt stays byte-i
     await writeFile(join(memoryDir, "MEMORY.md"), "# Owner\n\nDeploy checklist: red first.\n");
     assert.equal(await reply("web:memory:b"), "noted");
     assert.equal(seen[callCountV1]!.system, systemV1, "block A must stay byte-identical across a memory edit");
+    assert.match(seen[callCountV1]!.full, /<system-reminder>/, "mid-session memory rewrite appends a system-reminder tail");
     assert.match(seen[callCountV1]!.full, /red first/, "the new request sees the rewritten index");
-    assert.doesNotMatch(seen[callCountV1]!.full, /blue first/, "the superseded render is omitted from context");
+    assert.match(seen[callCountV1]!.full, /blue first/, "the earlier prefix entry stays frozen to preserve KV prefix cache");
 
     // An unchanged index projects nothing new: the same tail entry serves the next request.
     assert.equal(await reply("web:memory:c"), "noted");
