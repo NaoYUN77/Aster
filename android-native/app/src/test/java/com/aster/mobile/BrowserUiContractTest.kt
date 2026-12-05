@@ -4,8 +4,11 @@ import com.aster.mobile.ui.BrowserPrimaryAction
 import com.aster.mobile.ui.browser.ContainBox
 import com.aster.mobile.ui.browserPrimaryActionLabel
 import com.aster.mobile.ui.resolveBrowserPrimaryAction
+import com.aster.mobile.ui.shouldShowDockedBrowserStrip
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -54,6 +57,14 @@ class BrowserUiContractTest {
             BrowserPrimaryAction.TAKE_OVER,
             resolveBrowserPrimaryAction("idle", hasPendingHandoff = false),
         )
+    }
+
+    @Test
+    fun `docked strip hides while a handoff is pending and returns after`() {
+        assertTrue(shouldShowDockedBrowserStrip(browserActive = true, hasPendingHandoff = false))
+        assertFalse(shouldShowDockedBrowserStrip(browserActive = true, hasPendingHandoff = true))
+        assertFalse(shouldShowDockedBrowserStrip(browserActive = false, hasPendingHandoff = false))
+        assertFalse(shouldShowDockedBrowserStrip(browserActive = false, hasPendingHandoff = true))
     }
 
     @Test

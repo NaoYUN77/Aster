@@ -85,6 +85,7 @@ internal fun shouldShowPairScreen(
 fun PikoRoot(vm: PikoViewModel, onRequestNotifications: () -> Unit = {}) {
     val ui by vm.ui.collectAsState()
     var tab by rememberSaveable { mutableStateOf(0) }
+    var browserFullScreen by rememberSaveable { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val imeVisible = WindowInsets.isImeVisible
 
@@ -120,11 +121,22 @@ fun PikoRoot(vm: PikoViewModel, onRequestNotifications: () -> Unit = {}) {
         // While the soft keyboard is up the nav bar yields its strip back to the
         // composer — the scaffold already rides on imePadding, so the bar would
         // otherwise sit on top of the IME and waste vertical space.
-        bottomBar = { if (!imeVisible) RadicalCalmNavBar(tab, onSelect = { tab = it }) },
+        bottomBar = {
+            // The full-screen browser overlay owns the whole window — the nav
+            // bar yields so the remote keyboard bar can sit flush above Gboard.
+            if (!imeVisible && !browserFullScreen) {
+                RadicalCalmNavBar(tab, onSelect = { tab = it })
+            }
+        },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (tab) {
-                0 -> ChatScreen(vm, ui, onRequestNotifications)
+                0 -> ChatScreen(
+                    vm,
+                    ui,
+                    onRequestNotifications,
+                    onBrowserFullScreenChange = { browserFullScreen = it },
+                )
                 1 -> ConnectorsScreen(vm, ui)
                 2 -> UsageScreen(vm, ui)
                 else -> SettingsScreen(vm, ui)
