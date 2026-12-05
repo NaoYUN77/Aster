@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -24,6 +26,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ArrowForward
@@ -42,6 +47,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,24 +57,53 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.aster.mobile.net.BrowserHandoffView
 import com.aster.mobile.net.BrowserStatusSnapshot
 import com.aster.mobile.state.PikoViewModel
 import com.aster.mobile.ui.browser.ContainBox
 import com.aster.mobile.ui.theme.Piko
 
-private fun hostOf(url: String): String = runCatching {
+internal fun hostOf(url: String): String = runCatching {
     java.net.URI(url.ifBlank { "about:blank" }).host ?: url
 }.getOrDefault(url)
+
+/** Primary pill action for browser surfaces — pure state machine, unit-tested. */
+internal enum class BrowserPrimaryAction {
+    /** Pending handoff: hand the page back to the agent via handoff continue. */
+    HAND_BACK_HANDOFF,
+    /** Human currently holds the page: release takeover back to the agent. */
+    HAND_BACK_TAKEOVER,
+    /** Agent holds the page: take manual control. */
+    TAKE_OVER,
+}
+
+internal fun resolveBrowserPrimaryAction(
+    mode: String,
+    hasPendingHandoff: Boolean,
+): BrowserPrimaryAction = when {
+    hasPendingHandoff -> BrowserPrimaryAction.HAND_BACK_HANDOFF
+    mode == "human_takeover" -> BrowserPrimaryAction.HAND_BACK_TAKEOVER
+    else -> BrowserPrimaryAction.TAKE_OVER
+}
+
+internal fun browserPrimaryActionLabel(action: BrowserPrimaryAction): String = when (action) {
+    BrowserPrimaryAction.HAND_BACK_HANDOFF,
+    BrowserPrimaryAction.HAND_BACK_TAKEOVER -> "交回 Agent 接管"
+    BrowserPrimaryAction.TAKE_OVER -> "人工接管"
+}
 
 private fun modeLabel(connected: Boolean, mode: String): String =
     if (!connected) "启动中" else when (mode) {
@@ -85,12 +120,18 @@ private fun modeLabel(connected: Boolean, mode: String): String =
  * live frame. 放大 opens the full-screen sheet.
  */
 @Composable
-fun BrowserDockedStrip(vm: PikoViewModel, status: BrowserStatusSnapshot, onExpand: () -> Unit) {
+fun BrowserDockedStrip(
+    vm: PikoViewModel,
+    status: BrowserStatusSnapshot,
+    pendingHandoff: BrowserHandoffView? = null,
+    onExpand: () -> Unit,
+) {
     var expanded by remember { mutableStateOf(false) }
     val connected = status.connected
     val mode = status.mode.ifBlank { "idle" }
     val attention = mode == "awaiting_human"
-    val interactive = attention || mode == "human_takeover"
+    val interactive = attention || mode == "human_takeover" || pendingHandoff != null
+    val primaryAction = resolveBrowserPrimaryAction(mode, pendingHandoff != null)
     val domain = if (connected) hostOf(status.url).ifBlank { "about:blank" } else "正在启动…"
 
     Surface(
@@ -151,15 +192,23 @@ fun BrowserDockedStrip(vm: PikoViewModel, status: BrowserStatusSnapshot, onExpan
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (connected) {
-                    val takeoverPrimary = mode == "human_takeover"
+                if (connected || pendingHandoff != null) {
+                    val handBack = primaryAction != BrowserPrimaryAction.TAKE_OVER
                     Surface(
-                        onClick = { vm.browserTakeover(!interactive) },
+                        onClick = {
+                            when (primaryAction) {
+                                BrowserPrimaryAction.HAND_BACK_HANDOFF -> pendingHandoff?.let {
+                                    vm.resolveHandoff(it.id, "{\"action\":\"continue\"}")
+                                }
+                                BrowserPrimaryAction.HAND_BACK_TAKEOVER -> vm.browserTakeover(false)
+                                BrowserPrimaryAction.TAKE_OVER -> vm.browserTakeover(true)
+                            }
+                        },
                         shape = RoundedCornerShape(999.dp),
-                        color = if (takeoverPrimary) Piko.primary else Piko.card,
+                        color = if (handBack) Piko.primary else Piko.card,
                         border = androidx.compose.foundation.BorderStroke(
                             1.dp,
-                            if (takeoverPrimary) Piko.primary else Piko.border,
+                            if (handBack) Piko.primary else Piko.border,
                         ),
                     ) {
                         Row(
@@ -169,13 +218,13 @@ fun BrowserDockedStrip(vm: PikoViewModel, status: BrowserStatusSnapshot, onExpan
                             Icon(
                                 Icons.Outlined.Mouse,
                                 null,
-                                tint = if (takeoverPrimary) Piko.primaryForeground else Piko.foreground,
+                                tint = if (handBack) Piko.primaryForeground else Piko.foreground,
                                 modifier = Modifier.size(12.dp),
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
-                                if (takeoverPrimary) "退出接管" else "接管控制",
-                                color = if (takeoverPrimary) Piko.primaryForeground else Piko.foreground,
+                                browserPrimaryActionLabel(primaryAction),
+                                color = if (handBack) Piko.primaryForeground else Piko.foreground,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                             )
@@ -297,16 +346,30 @@ private fun NavButton(icon: androidx.compose.ui.graphics.vector.ImageVector, des
 }
 
 /**
- * Shared live stage: latest decoded frame drawn contain-fit; taps and drags map to
- * remote viewport coordinates via ContainBox (only while interactive).
+ * Shared live stage: latest decoded frame drawn contain-fit (falling back to a
+ * still snapshot before the stream lands); taps and drags map to remote viewport
+ * coordinates via ContainBox (only while interactive), and each forwarded tap
+ * flashes a small ring so the user sees the click registered.
  */
 @Composable
-fun LiveStage(vm: PikoViewModel, interactive: Boolean, modifier: Modifier = Modifier) {
+fun LiveStage(
+    vm: PikoViewModel,
+    interactive: Boolean,
+    fallbackBitmap: android.graphics.Bitmap? = null,
+    modifier: Modifier = Modifier,
+) {
     val frame by vm.browserStream.frame.collectAsState()
     val frameSize by vm.browserStream.frameSize.collectAsState()
     val cursor by vm.browserStream.cursor.collectAsState()
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
     var lastMoveSent by remember { mutableStateOf(0L) }
+    var tapMark by remember { mutableStateOf<Offset?>(null) }
+    LaunchedEffect(tapMark) {
+        if (tapMark != null) {
+            kotlinx.coroutines.delay(350)
+            tapMark = null
+        }
+    }
 
     Box(
         modifier
@@ -318,7 +381,10 @@ fun LiveStage(vm: PikoViewModel, interactive: Boolean, modifier: Modifier = Modi
                         pos.x, pos.y,
                         stageSize.width.toFloat(), stageSize.height.toFloat(),
                         frameSize.width.toFloat(), frameSize.height.toFloat(),
-                    )?.let { (x, y) -> vm.browserClick(x, y) }
+                    )?.let { (x, y) ->
+                        vm.browserClick(x, y)
+                        tapMark = pos
+                    }
                 }
             }
             .pointerInput(interactive, frameSize) {
@@ -347,7 +413,7 @@ fun LiveStage(vm: PikoViewModel, interactive: Boolean, modifier: Modifier = Modi
                 }
             },
     ) {
-        val bmp = frame
+        val bmp = frame ?: fallbackBitmap
         if (bmp != null) {
             Image(
                 bitmap = bmp.asImageBitmap(),
@@ -364,6 +430,23 @@ fun LiveStage(vm: PikoViewModel, interactive: Boolean, modifier: Modifier = Modi
                     modifier = Modifier.align(Alignment.Center),
                 )
             }
+        }
+
+        // Tap feedback: a crisp 22dp ring at the touched point for ~350ms.
+        val tap = tapMark
+        if (tap != null) {
+            Box(
+                Modifier
+                    .size(22.dp)
+                    .align(Alignment.TopStart)
+                    .offset {
+                        androidx.compose.ui.unit.IntOffset(
+                            (tap.x - 11.dp.toPx()).toInt(),
+                            (tap.y - 11.dp.toPx()).toInt(),
+                        )
+                    }
+                    .border(2.dp, Piko.primary, CircleShape),
+            )
         }
 
         // AI cursor overlay — normalized coordinates over the contain box.
@@ -396,11 +479,22 @@ fun LiveStage(vm: PikoViewModel, interactive: Boolean, modifier: Modifier = Modi
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun BrowserWindowSheet(vm: PikoViewModel, status: BrowserStatusSnapshot, onClose: () -> Unit) {
+fun BrowserWindowSheet(
+    vm: PikoViewModel,
+    status: BrowserStatusSnapshot,
+    pendingHandoff: BrowserHandoffView? = null,
+    onClose: () -> Unit,
+) {
     val connected = status.connected
-    val mode = if (connected) status.mode.ifBlank { "idle" } else "starting"
-    val interactive = mode == "awaiting_human" || mode == "human_takeover"
+    val mode = when {
+        pendingHandoff != null && (!connected || status.mode.isBlank() || status.mode == "idle") ->
+            "awaiting_human"
+        connected -> status.mode.ifBlank { "idle" }
+        else -> "starting"
+    }
+    val interactive = pendingHandoff != null || mode == "awaiting_human" || mode == "human_takeover"
     val agentBusy = mode == "agent_running" || mode == "awaiting_human"
+    val primaryAction = resolveBrowserPrimaryAction(mode, pendingHandoff != null)
 
     PikoBottomSheet(
         onDismissRequest = onClose,
@@ -469,9 +563,17 @@ fun BrowserWindowSheet(vm: PikoViewModel, status: BrowserStatusSnapshot, onClose
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val takeoverPrimary = mode == "human_takeover"
                 Surface(
-                    onClick = { if (connected) vm.browserTakeover(!interactive) },
+                    onClick = {
+                        when (primaryAction) {
+                            BrowserPrimaryAction.HAND_BACK_HANDOFF -> pendingHandoff?.let {
+                                vm.resolveHandoff(it.id, "{\"action\":\"continue\"}")
+                                onClose()
+                            }
+                            BrowserPrimaryAction.HAND_BACK_TAKEOVER -> vm.browserTakeover(false)
+                            BrowserPrimaryAction.TAKE_OVER -> if (connected) vm.browserTakeover(true)
+                        }
+                    },
                     shape = RoundedCornerShape(999.dp),
                     color = Piko.primary,
                     border = androidx.compose.foundation.BorderStroke(1.dp, Piko.primary),
@@ -483,10 +585,29 @@ fun BrowserWindowSheet(vm: PikoViewModel, status: BrowserStatusSnapshot, onClose
                         Icon(Icons.Outlined.Mouse, null, tint = Piko.primaryForeground, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            if (takeoverPrimary) "退出接管" else "接管控制",
+                            browserPrimaryActionLabel(primaryAction),
                             color = Piko.primaryForeground,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+                if (pendingHandoff != null) {
+                    Surface(
+                        onClick = {
+                            vm.resolveHandoff(pendingHandoff.id, "{\"action\":\"abort\",\"reason\":\"user\"}")
+                            onClose()
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = Piko.stage,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Piko.destructive.copy(alpha = 0.5f)),
+                    ) {
+                        Text(
+                            "中止",
+                            color = Piko.destructive,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                     }
                 }
@@ -545,6 +666,39 @@ fun BrowserWindowSheet(vm: PikoViewModel, status: BrowserStatusSnapshot, onClose
                 }
             }
 
+            // Compact browser nav bar: ← → ↻ + 🔒 URL pill.
+            Row(
+                Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                NavButton(Icons.Outlined.ArrowBack, "后退") { vm.browserNavigate("back") }
+                NavButton(Icons.Outlined.ArrowForward, "前进") { vm.browserNavigate("forward") }
+                NavButton(Icons.Outlined.Refresh, "刷新") { vm.browserNavigate("reload") }
+                Spacer(Modifier.width(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Piko.card,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Piko.border),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Icon(Icons.Outlined.Lock, null, tint = Piko.textMuted, modifier = Modifier.size(11.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            status.url.ifBlank { pendingHandoff?.url.orEmpty().ifBlank { "about:blank" } },
+                            color = Piko.textSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
             // Full-width live viewport.
             LiveStage(
                 vm = vm,
@@ -557,7 +711,80 @@ fun BrowserWindowSheet(vm: PikoViewModel, status: BrowserStatusSnapshot, onClose
                     .border(1.dp, Piko.border, RoundedCornerShape(10.dp))
                     .background(Piko.shell),
             )
+
+            // Remote keyboard bar — type into the page / Backspace / Enter.
+            if (interactive) {
+                RemoteKeyboardBar(vm)
+            }
             Spacer(Modifier.height(12.dp))
         }
+    }
+}
+
+/** Single-line remote keyboard row pinned above the IME inside the window sheet. */
+@Composable
+private fun RemoteKeyboardBar(vm: PikoViewModel) {
+    var input by remember { mutableStateOf("") }
+    val sendText = {
+        if (input.isNotBlank()) {
+            vm.browserType(input)
+            input = ""
+        }
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .imePadding()
+            .navigationBarsPadding()
+            .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = Piko.composer,
+            border = androidx.compose.foundation.BorderStroke(1.dp, Piko.border),
+            modifier = Modifier.weight(1f),
+        ) {
+            BasicTextField(
+                value = input,
+                onValueChange = { input = it },
+                singleLine = true,
+                textStyle = TextStyle(color = Piko.foreground, fontSize = 12.sp),
+                cursorBrush = SolidColor(Piko.primary),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { sendText() }),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                decorationBox = { inner ->
+                    Box {
+                        if (input.isEmpty()) {
+                            Text("向页面输入文字…", color = Piko.textMuted, fontSize = 12.sp)
+                        }
+                        inner()
+                    }
+                },
+            )
+        }
+        SheetPill("发送") { sendText() }
+        SheetPill("退格") { vm.browserKey("Backspace", "Backspace") }
+        SheetPill("回车") { vm.browserKey("Enter", "Enter") }
+    }
+}
+
+@Composable
+private fun SheetPill(label: String, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(999.dp),
+        color = Piko.card,
+        border = androidx.compose.foundation.BorderStroke(1.dp, Piko.border),
+    ) {
+        Text(
+            label,
+            color = Piko.foreground,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+        )
     }
 }

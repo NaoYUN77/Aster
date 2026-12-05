@@ -4,13 +4,16 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -77,11 +80,13 @@ internal fun shouldShowPairScreen(
     PikoViewModel.ConnectionState.CONNECTED -> false
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PikoRoot(vm: PikoViewModel, onRequestNotifications: () -> Unit = {}) {
     val ui by vm.ui.collectAsState()
     var tab by rememberSaveable { mutableStateOf(0) }
     val snackbar = remember { SnackbarHostState() }
+    val imeVisible = WindowInsets.isImeVisible
 
     LaunchedEffect(ui.toast) {
         ui.toast?.let { snackbar.showSnackbar(it) }
@@ -112,7 +117,10 @@ fun PikoRoot(vm: PikoViewModel, onRequestNotifications: () -> Unit = {}) {
                 )
             }
         },
-        bottomBar = { RadicalCalmNavBar(tab, onSelect = { tab = it }) },
+        // While the soft keyboard is up the nav bar yields its strip back to the
+        // composer — the scaffold already rides on imePadding, so the bar would
+        // otherwise sit on top of the IME and waste vertical space.
+        bottomBar = { if (!imeVisible) RadicalCalmNavBar(tab, onSelect = { tab = it }) },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (tab) {

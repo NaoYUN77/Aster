@@ -286,22 +286,24 @@ afterEach(() => {
 });
 
 describe("BrowserHandoffCard 渲染（AC-14）", () => {
-  it("qr_scan：展示标题/说明/页面快照与操作按钮", async () => {
+  it("qr_scan：顶部状态条展示标题，正文零文案墙（无 message 横幅），展示快照与操作按钮", async () => {
     const view = handoff();
     await seedStore(view);
     const html = renderCard(view);
     expect(html).toContain("需要你介入");
-    expect(html).toContain("请用手机扫码完成登录");
+    // handoff.message 散文墙已移除：标题收敛进顶部 chrome，正文直达可交互画面。
+    expect(html).not.toContain("请用手机扫码完成登录");
 
     const img = elements("img").find((e) => String(e.props.src ?? "").startsWith("data:image/"));
     expect(img, "card must render the page snapshot for QR display").toBeTruthy();
     expect(String(img!.props.src)).toBe(view.snapshotDataUrl);
 
-    expect(buttonByText(/我已扫码/) ?? buttonByText(/继续/)).toBeTruthy();
-    expect(buttonByText(/中止任务|中止|取消任务/)).toBeTruthy();
+    expect(buttonByText(/交回 Agent 接管/)).toBeTruthy();
+    expect(buttonByText(/展开全屏 ↗/)).toBeTruthy();
+    expect(buttonByText(/^中止$/)).toBeTruthy();
   });
 
-  it("verification_code：渲染验证码输入框与提交按钮", async () => {
+  it("verification_code：渲染验证码输入框与「提交并交回 Agent」按钮", async () => {
     const view = handoff({ kind: "verification_code", codeHint: "6 位数字" });
     await seedStore(view);
     renderCard(view);
@@ -309,23 +311,25 @@ describe("BrowserHandoffCard 渲染（AC-14）", () => {
       (e) => e.props.type === "text" || e.props.type === undefined || e.props.inputMode === "numeric",
     );
     expect(input, "verification_code handoff must render a code input").toBeTruthy();
-    expect(buttonByText(/提交验证码/) ?? elements("button").find((e) => e.props.type === "submit")).toBeTruthy();
+    expect(
+      buttonByText(/提交并交回 Agent/) ?? elements("button").find((e) => e.props.type === "submit"),
+    ).toBeTruthy();
   });
 });
 
 describe("BrowserHandoffCard 三路径 resolve（AC-09）", () => {
-  it("点「我已扫码，继续执行」→ resolve {action:continue}", async () => {
+  it("点「交回 Agent 接管」→ resolve {action:continue}", async () => {
     const view = handoff();
     await seedStore(view);
     renderCard(view);
-    const btn = buttonByText(/我已扫码/) ?? buttonByText(/继续执行|继续/);
+    const btn = buttonByText(/交回 Agent 接管/) ?? buttonByText(/继续执行|继续/);
     expect(btn).toBeTruthy();
     click(btn!.props);
     await flush();
     expectResolved({ action: "continue" }, view.id);
   });
 
-  it("输入验证码后「提交验证码并继续」→ resolve {action:submit_code,code}", async () => {
+  it("输入验证码后「提交并交回 Agent」→ resolve {action:submit_code,code}", async () => {
     const view = handoff({ kind: "verification_code" });
     await seedStore(view);
     renderCard(view);
@@ -338,7 +342,8 @@ describe("BrowserHandoffCard 三路径 resolve（AC-09）", () => {
 
     renderCard(view); // 二次渲染：让受控 value 反映 fake useState 的新值
     const submitBtn =
-      buttonByText(/提交验证码/) ?? elements("button").find((e) => e.props.type === "submit");
+      buttonByText(/提交并交回 Agent|提交验证码/) ??
+      elements("button").find((e) => e.props.type === "submit");
     const form = elements("form")[0];
     if (submitBtn?.props.onClick) {
       click(submitBtn.props);
@@ -354,11 +359,11 @@ describe("BrowserHandoffCard 三路径 resolve（AC-09）", () => {
     expectResolved({ action: "submit_code", code: "123456" }, view.id);
   });
 
-  it("「中止任务」→ resolve {action:abort}", async () => {
+  it("「中止」→ resolve {action:abort}", async () => {
     const view = handoff();
     await seedStore(view);
     renderCard(view);
-    const btn = buttonByText(/中止任务|中止|取消任务/);
+    const btn = buttonByText(/^中止$|中止任务|取消任务/);
     expect(btn).toBeTruthy();
     click(btn!.props);
     await flush();
@@ -366,13 +371,13 @@ describe("BrowserHandoffCard 三路径 resolve（AC-09）", () => {
   });
 });
 
-describe("BrowserHandoffCard 放大窗口接管入口", () => {
-  it("「放大窗口接管 ↗」打开按需浏览器窗口模态框并回调 onOpen", async () => {
+describe("BrowserHandoffCard 展开全屏入口", () => {
+  it("「展开全屏 ↗」打开按需浏览器窗口模态框并回调 onOpen", async () => {
     const view = handoff();
     await seedStore(view);
     renderCard(view);
-    const btn = buttonByText(/放大窗口接管|全屏/);
-    expect(btn, "需要放大窗口接管入口按钮").toBeTruthy();
+    const btn = buttonByText(/展开全屏|放大窗口接管|全屏/);
+    expect(btn, "需要展开全屏入口按钮").toBeTruthy();
     click(btn!.props);
     renderCard(view);
     await flush();
