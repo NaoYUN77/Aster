@@ -1456,6 +1456,45 @@ paths:
                 description: UTF-8 SSE framing; JSON payload per event name.
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /api/v1/settings/style:
+    get:
+      tags: [settings]
+      operationId: getReplyStyle
+      summary: Get the owner's reply-style preset and custom instructions
+      description: |
+        Returns the currently saved reply style plus the list of built-in
+        presets (`id`, `label`, `summary`). Write calls on this path require the
+        `X-Aster-Client` header like every other mutating endpoint.
+      responses:
+        "200":
+          description: Current reply style and available presets.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReplyStyleResponse"
+    put:
+      tags: [settings]
+      operationId: updateReplyStyle
+      summary: Persist the owner's reply style; applies at the next safe prompt boundary
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateReplyStyleRequest"
+      responses:
+        "200":
+          description: Saved reply style and available presets.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReplyStyleResponse"
+        "400":
+          description: Unknown preset or customInstructions over the 600-character cap.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 components:
   securitySchemes:
     bearerAuth:
@@ -2820,5 +2859,46 @@ components:
             message:
               type: string
               description: Safe user-facing text; never contains stack traces or provider credentials.
+    ReplyStylePreset:
+      type: string
+      enum: [crisp, minimal, neutral, detailed]
+    ReplyStylePresetInfo:
+      type: object
+      additionalProperties: false
+      required: [id, label, summary]
+      properties:
+        id:
+          $ref: "#/components/schemas/ReplyStylePreset"
+        label:
+          type: string
+        summary:
+          type: string
+    UpdateReplyStyleRequest:
+      type: object
+      additionalProperties: false
+      required: [preset]
+      properties:
+        preset:
+          $ref: "#/components/schemas/ReplyStylePreset"
+        customInstructions:
+          type: string
+          maxLength: 600
+          description: Optional owner style note; appended to the preset and never overrides core safety rules.
+    ReplyStyleResponse:
+      type: object
+      additionalProperties: false
+      required: [preset, customInstructions, updatedAt, presets]
+      properties:
+        preset:
+          $ref: "#/components/schemas/ReplyStylePreset"
+        customInstructions:
+          type: string
+        updatedAt:
+          type: [string, "null"]
+          format: date-time
+        presets:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReplyStylePresetInfo"
 security:
   - bearerAuth: []

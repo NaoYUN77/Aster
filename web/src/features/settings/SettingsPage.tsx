@@ -12,6 +12,7 @@ import {
   Play,
   PlugZap,
   Server,
+  SlidersHorizontal,
   Smartphone,
   UserRound,
   Volume2,
@@ -44,6 +45,7 @@ import { useNotificationStore } from "@/store/notifications";
 import { useSoundStore } from "@/store/sound";
 import { useThemeStore, type ThemeMode } from "@/store/theme";
 import { EvalCapturesCard } from "./EvalCapturesCard";
+import { ReplyStyleCard } from "./ReplyStyleCard";
 import { ServerAddressForm } from "./ServerAddressForm";
 
 const SSE_LABEL = {
@@ -365,7 +367,12 @@ export function SettingsPage() {
               </div>
             </Section>
 
-            {/* Card 2: 外观与提示音 */}
+            {/* Card 2: 回复风格（内置预设 + 可选自定义补充） */}
+            <Section icon={<SlidersHorizontal className="size-4" />} title="回复风格">
+              <ReplyStyleCard />
+            </Section>
+
+            {/* Card 3: 外观与提示音 */}
             <Section icon={<Volume2 className="size-4" />} title="外观与系统提醒">
               <div className="space-y-4">
                 <div className="flex items-center justify-between gap-3">

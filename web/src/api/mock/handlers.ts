@@ -1,6 +1,7 @@
 import { HttpResponse, delay, http } from "msw";
 import type { BrowserHandoffResolveInput } from "../browser";
 import type { EvalCaptureInput, EvalVerdict } from "../evals";
+import type { ReplyStylePreset } from "../style";
 import type {
   ModelRoutingConfig,
   ProviderCreateInput,
@@ -36,6 +37,7 @@ import {
   mockFlushWatchDigest,
   mockGetAutomations,
   mockGetModelRouting,
+  mockGetReplyStyle,
   mockListEvalCaptures,
   mockListMcpServers,
   mockListPendingInjections,
@@ -63,6 +65,7 @@ import {
   mockSubmitSecretInjection,
   mockUpdateDailyTokenBudget,
   mockUpdateProvider,
+  mockUpdateReplyStyle,
   mockUsageSummary,
   subscribeMockEvents,
 } from "./store";
@@ -451,6 +454,25 @@ export const handlers = [
     const result = mockDeleteEvalCapture(String(params.id));
     if (!result.ok) return apiError(result.code, result.message, result.status);
     return HttpResponse.json({ ok: true });
+  }),
+
+  /* ------------------ 回复风格设置 ------------------ */
+
+  http.get(`${API}/settings/style`, async () => {
+    await delay(120);
+    return HttpResponse.json(mockGetReplyStyle());
+  }),
+
+  http.put(`${API}/settings/style`, async ({ request }) => {
+    await delay(140);
+    const body = (await request.json().catch(() => null)) as {
+      preset?: ReplyStylePreset;
+      customInstructions?: string;
+    } | null;
+    if (!body) return apiError("INVALID_REQUEST", "请求不合法", 400);
+    const result = mockUpdateReplyStyle(body);
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json(result.body);
   }),
 
   http.post(`${API}/reminders/:id/cancel`, async ({ request, params }) => {

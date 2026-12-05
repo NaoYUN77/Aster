@@ -29,6 +29,8 @@ type AgentRuntimeOptions = Pick<
   | "subagentRunProviders"
   | "usageLedger"
   | "toolSpill"
+  | "replyStyle"
+  | "recentFeedback"
 >;
 
 export function buildAgentOptions(

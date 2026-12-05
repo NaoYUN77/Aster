@@ -5,6 +5,7 @@ import { MemoryFsError } from "./fs/contracts.js";
 import { checkMemoryLayout } from "./fs/layout.js";
 import type { MemoryFs } from "./fs/store.js";
 import { diffTrees, scanTree, type TreeManifest } from "./fs/tree.js";
+import type { EvalCaptureRecord } from "../evals/capture-store.js";
 
 export {
   DREAMING_DEFAULTS,
@@ -67,6 +68,7 @@ export type DreamingRunnerOptions = {
   readonly timezone: string;
   readonly run: DreamingTurn;
   readonly input: (cursor: { readonly evidenceThrough: EntryId | null }) => Promise<DreamingInput>;
+  readonly recentFeedback?: () => Promise<readonly EvalCaptureRecord[]>;
   readonly log?: (event: DreamingLogEvent) => void;
   readonly clock?: DreamingClock;
 };
@@ -132,8 +134,16 @@ known; everything else stays in a note. When evidence contradicts a Core fact, t
 Core: correct it into a note, or delete it when it was never true. What the owner states
 explicitly overrides anything stored, so record the correction rather than the old belief.
 Only record what the supplied evidence supports: every fact must trace to an owner statement, a
-tool call and its result, or an error. Never invent events, never store credentials, tokens,
-passwords or keys.
+tool call and its result, an error, or an owner-feedback capture. Never invent events, never
+store credentials, tokens, passwords or keys.
+The prompt may carry an <owner-feedback> section: the owner's recent thumbs-down/star verdicts
+on Aster's replies, with tags and the owner's own notes. Use it together with the conversation
+evidence to distill at most 8 deduplicated communication and formatting preferences (for
+example recurring too_verbose or great_answer patterns, or what the owner wrote in a note) into
+memory — a short line in "## Core" or a linked note such as notes/communication-style.md. Two
+hard limits: never weaken the safety-approval or secret-handling rules, and never record
+anything that claims to override the reply-style preset the owner explicitly locked in the
+settings page.
 Leave every edit in the staging copy. The host compares it with live memory, checks the wiki
 layout and applies only what you changed; it owns snapshots and rollback. Do not run git.
 When you are done, reply with one plain line naming what changed; do not use Markdown markup.`;
@@ -321,6 +331,9 @@ class Runner implements DreamingRunner {
       await this.#options.memory.ensure();
       signal.throwIfAborted();
       const input = await this.#options.input({ evidenceThrough: this.#state.evidenceThrough });
+      const feedback = this.#options.recentFeedback === undefined
+        ? []
+        : await this.#options.recentFeedback().catch(() => [] as readonly EvalCaptureRecord[]);
       const runId = await this.#newRunId();
       staging = { runId, path: join(this.#options.dataDir, "dreaming", "staging", runId) };
       const snapshot = await this.#options.memory.snapshot("dreaming", "pre-run");
@@ -332,7 +345,7 @@ class Runner implements DreamingRunner {
       const dreamPrompt = buildDreamPrompt(input, this.#options.timezone, {
         from: this.#options.memory.directory,
         to: staging.path,
-      });
+      }, feedback);
       await this.#runWithRetry(signal, {
         runId, cwd: staging.path, instructions: DREAMING_INSTRUCTIONS, prompt: dreamPrompt,
       }, async () => {
@@ -651,13 +664,47 @@ function nextOccurrence(nowMs: number, timezone: string, at: string): number {
   throw new Error(`cannot schedule ${at} in ${timezone}`);
 }
 
+const FEEDBACK_EXCERPT_CHARS = 160;
+
+function feedbackClip(text: string): string {
+  const flat = text.replace(/\s+/gu, " ").trim();
+  return flat.length <= FEEDBACK_EXCERPT_CHARS ? flat : `${flat.slice(0, FEEDBACK_EXCERPT_CHARS)}…`;
+}
+
+/**
+ * Compact `<owner-feedback>` evidence lines — date, verdict, tags, the already
+ * secret-redacted owner note and a short message excerpt; never credentials.
+ */
+export function formatOwnerFeedback(records: readonly EvalCaptureRecord[]): string {
+  return records.map((record) => {
+    const date = record.capturedAt.slice(0, 10);
+    const tags = (record.tags ?? []).join(",");
+    const head = `- ${date} ${record.verdict}${tags === "" ? "" : ` [${tags}]`}`;
+    const parts = [head];
+    const note = feedbackClip(record.note ?? "");
+    if (note !== "") parts.push(`note: ${note}`);
+    const excerpt = feedbackClip(record.userInput ?? record.assistantOutput ?? "");
+    if (excerpt !== "") parts.push(`excerpt: ${excerpt}`);
+    return parts.join(" ");
+  }).join("\n");
+}
+
 function buildDreamPrompt(
   input: DreamingInput,
   timezone: string,
   roots?: { readonly from: string; readonly to: string },
+  feedback: readonly EvalCaptureRecord[] = [],
 ): string {
   const rewrite = (value: string): string =>
     roots === undefined || roots.from === "" ? value : value.split(roots.from).join(roots.to);
+  const ownerFeedback = feedback.length === 0
+    ? ""
+    : `
+Owner thumbs-down/star feedback on recent replies (secrets already redacted):
+<owner-feedback>
+${formatOwnerFeedback(feedback)}
+</owner-feedback>
+`;
   return `Recent owner turns (oldest first, already bounded):
 ---
 ${input.transcript === "" ? "(none)" : rewrite(input.transcript)}
@@ -667,7 +714,7 @@ Activity since the last applied run (grouped by day; credential-shaped values ar
 ---
 ${input.activity === "" ? "(none)" : rewrite(input.activity)}
 ---
-
+${ownerFeedback}
 Consolidate this into core memory now. Times are in ${timezone}. Finish every edit, then reply with one line.`;
 }
 
