@@ -951,3 +951,30 @@ data class EvalCapturesResponse(val items: List<EvalCaptureRecord> = emptyList()
 
 @Serializable
 data class EvalCaptureCreateResponse(val capture: EvalCaptureRecord = EvalCaptureRecord())
+
+/* ============================ reply style ============================ */
+
+/**
+ * Built-in reply-style preset — mirrors the server's `/api/v1/settings/style`
+ * contract (see src/persona/style.ts). `id` is one of crisp/minimal/neutral/detailed.
+ */
+@Serializable
+data class ReplyStylePresetDto(
+    val id: String = "",
+    val label: String = "",
+    val summary: String = "",
+)
+
+@Serializable
+data class ReplyStyleResponse(
+    val preset: String = "crisp",
+    val customInstructions: String = "",
+    val updatedAt: String? = null,
+    val presets: List<ReplyStylePresetDto> = emptyList(),
+)
+
+@Serializable
+data class UpdateReplyStyleRequest(
+    val preset: String,
+    val customInstructions: String = "",
+)

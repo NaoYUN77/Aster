@@ -66,10 +66,11 @@ import {
 } from "./compaction.js";
 import { buildActivityDigest, type ActivitySource } from "./activity.js";
 import { planToolResultPruning, pruneRequestId, TOOL_PRUNE_ENTRY_KIND, toolPruneWrite } from "./pruning.js";
+import type { EvalCaptureRecord } from "../evals/capture-store.js";
 
 export type MemoryIntegrationOptions = {
   readonly root: string;
-  readonly instructions: string;
+  readonly instructions: string | (() => string);
   readonly model: SummaryModelSource;
   readonly contextWindow?: number | (() => number | undefined);
   readonly budget: MemoryBudget;
@@ -85,6 +86,7 @@ export type MemoryIntegrationOptions = {
     readonly memory: MemoryFs;
     readonly dataDir: string;
     readonly run: DreamingTurn;
+    readonly recentFeedback?: () => Promise<readonly EvalCaptureRecord[]>;
   };
 };
 
@@ -140,6 +142,9 @@ export class MemoryIntegration {
         timezone: options.timezone,
         run: options.dreaming.run,
         input: (cursor) => this.#dreamingInput(cursor),
+        ...(options.dreaming.recentFeedback === undefined
+          ? {}
+          : { recentFeedback: options.dreaming.recentFeedback }),
         log: (event) => this.#log({
           event: event.event,
           ...(event.runId === undefined ? {} : { runId: event.runId }),
@@ -161,6 +166,11 @@ export class MemoryIntegration {
 
   #contextWindowValue(): number | undefined {
     const value = this.#options.contextWindow;
+    return typeof value === "function" ? value() : value;
+  }
+
+  #instructionsText(): string {
+    const value = this.#options.instructions;
     return typeof value === "function" ? value() : value;
   }
 
@@ -254,7 +264,7 @@ export class MemoryIntegration {
 
     const facts = core === undefined
       ? await this.currentFacts()
-      : { instructionsDigest: digestText(this.#options.instructions), memoryDigest: core.hash };
+      : { instructionsDigest: digestText(this.#instructionsText()), memoryDigest: core.hash };
     let view = await root.context(context);
     let cycle = scanCycle(view.entries);
     const working = await readWorking(session, root.id, context);
@@ -287,12 +297,12 @@ export class MemoryIntegration {
     }
     const plan = planRequest({
       budget: this.#options.budget,
-      instructionsText: this.#options.instructions,
+      instructionsText: this.#instructionsText(),
       snapshot: cycle.snapshot,
       working,
       workingInContext: cycle.workingInContext(working.revision),
       inputTokens: measureRequest([...view.messages, userMessage(request.text)])
-        + estimateTextTokens(this.#options.instructions),
+        + estimateTextTokens(this.#instructionsText()),
       contextWindow: this.contextWindow,
       reserveTokens: this.#options.reserveTokens,
       userTurns: countUserTurns(view.entries),
@@ -324,7 +334,7 @@ export class MemoryIntegration {
 
   #prefixFingerprint(conversationId: ConversationId, snapshot: CycleSnapshot | undefined, requestId: string): void {
     const fingerprint = requestPrefixFingerprint({
-      instructionsText: this.#options.instructions,
+      instructionsText: this.#instructionsText(),
       snapshotText: snapshot === undefined ? "" : renderSnapshot(snapshot),
       toolNames: this.#options.toolNames?.() ?? [],
     });
@@ -370,7 +380,7 @@ export class MemoryIntegration {
     if (counted?.shouldEvaluate === true) {
       const view = await root.context(context);
       const decision = evaluateCompaction({
-        inputTokens: measureRequest(view.messages) + estimateTextTokens(this.#options.instructions),
+        inputTokens: measureRequest(view.messages) + estimateTextTokens(this.#instructionsText()),
         contextWindow: this.contextWindow,
         reserveTokens: this.#options.reserveTokens,
         budget: this.#options.budget,
@@ -413,7 +423,7 @@ export class MemoryIntegration {
 
   async currentFacts(): Promise<SnapshotFacts> {
     const core = await this.#options.coreMemory?.();
-    return { instructionsDigest: digestText(this.#options.instructions), memoryDigest: core?.hash ?? null };
+    return { instructionsDigest: digestText(this.#instructionsText()), memoryDigest: core?.hash ?? null };
   }
 
   async #dreamingInput(cursor: { readonly evidenceThrough: EntryId | null }): Promise<DreamingInput> {

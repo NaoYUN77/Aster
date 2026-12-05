@@ -57,6 +57,13 @@ import {
   type EvalCaptureStore,
   type EvalFeedbackTag,
 } from "../evals/capture-store.js";
+import {
+  isReplyStylePreset,
+  MAX_CUSTOM_INSTRUCTIONS_CHARS,
+  REPLY_STYLE_PRESETS,
+  type ReplyStyleConfig,
+  type ReplyStyleStore,
+} from "../persona/style.js";
 
 import type { EventHub } from "./events.js";
 
@@ -131,6 +138,7 @@ export type WebServerOptions = {
     readonly store: EvalCaptureStore;
     readonly memoryDir?: string;
   };
+  readonly replyStyle?: ReplyStyleStore;
   readonly log?: (line: string) => void;
 };
 
@@ -1632,6 +1640,37 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       return reply.code(404).send(errorBody("CAPTURE_NOT_FOUND", "没有找到该捕获"));
     }
     return { ok: true };
+  });
+
+  const replyStyle = options.replyStyle;
+  const styleUnavailable = (reply: FastifyReply) =>
+    reply.code(503).send(errorBody("SETTINGS_UNAVAILABLE", "回复风格设置未启用"));
+  const stylePayload = (config: ReplyStyleConfig) => ({
+    preset: config.preset,
+    customInstructions: config.customInstructions,
+    updatedAt: config.updatedAt,
+    presets: REPLY_STYLE_PRESETS,
+  });
+
+  app.get("/api/v1/settings/style", async (_request, reply) => {
+    if (replyStyle === undefined) return styleUnavailable(reply);
+    return stylePayload(replyStyle.get());
+  });
+
+  app.put("/api/v1/settings/style", async (request, reply) => {
+    if (replyStyle === undefined) return styleUnavailable(reply);
+    const body = request.body as { preset?: unknown; customInstructions?: unknown } | undefined;
+    if (!isReplyStylePreset(body?.preset)) return invalidRequest(reply);
+    const custom = body?.customInstructions;
+    if (custom !== undefined
+      && (typeof custom !== "string" || custom.length > MAX_CUSTOM_INSTRUCTIONS_CHARS)) {
+      return invalidRequest(reply);
+    }
+    const config = replyStyle.set({
+      preset: body.preset,
+      customInstructions: typeof custom === "string" ? custom : "",
+    });
+    return stylePayload(config);
   });
 
   const runtime = options.runtime;

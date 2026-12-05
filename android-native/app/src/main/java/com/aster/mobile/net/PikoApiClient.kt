@@ -453,6 +453,18 @@ class PikoApiClient(
         delete("/api/v1/evals/captures/${enc(id)}")
     }
 
+    /* ---------------- reply style settings ---------------- */
+
+    suspend fun getReplyStyle(): ReplyStyleResponse = decode(get("/api/v1/settings/style"))
+
+    suspend fun updateReplyStyle(preset: String, customInstructions: String): ReplyStyleResponse =
+        decode(
+            put(
+                "/api/v1/settings/style",
+                PikoJson.encodeToString(UpdateReplyStyleRequest(preset, customInstructions)),
+            )
+        )
+
     /* ---------------- automations (workbench) ---------------- */
 
     suspend fun getAutomations(): AutomationsResponse = decode(get("/api/v1/automations"))

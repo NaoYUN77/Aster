@@ -30,6 +30,7 @@ import { SseEventStore } from "./event-store.js";
 import { EventHub } from "./events.js";
 import { loadOrCreatePairing, printPairingBanner, writeEasytierServerConfig } from "../pairing.js";
 import { EvalCaptureStore } from "../evals/capture-store.js";
+import { ReplyStyleStore } from "../persona/style.js";
 import { createWebServer } from "./server.js";
 import { WebRequestStore } from "./store.js";
 import { RequestWorker } from "./worker.js";
@@ -311,6 +312,7 @@ export async function runWebMode(
         return workerImpl;
       },
     });
+    const replyStyleStore = new ReplyStyleStore(config.dataDir);
     const spillChars = Number(process.env.ASTER_TOOL_SPILL_CHARS ?? "8192");
     const toolSpill: ToolOutputSpill | undefined = !(Number.isFinite(spillChars) && spillChars > 0)
       ? undefined
@@ -349,6 +351,10 @@ export async function runWebMode(
       onModelSelectionChanged: () => {
         runtime?.notifyModelChanged();
       },
+      replyStyle: () => replyStyleStore.get(),
+      recentFeedback: async () => (captureStore === undefined
+        ? []
+        : captureStore.list({ limit: 20 })),
     }));
     host = new WebHostDelivery({ agent, hub, gate });
     const modelService = agent.modelService;
@@ -410,6 +416,7 @@ export async function runWebMode(
         store: captureStore,
         ...(memoryFs === undefined ? {} : { memoryDir: memoryFs.directory }),
       },
+      replyStyle: replyStyleStore,
     });
     await app.listen({ port: web.port, host: web.host });
     worker.start();

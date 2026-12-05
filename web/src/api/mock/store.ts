@@ -56,6 +56,11 @@ import type {
   EvalFeedbackTag,
   EvalVerdict,
 } from "../evals";
+import type {
+  ReplyStylePreset,
+  ReplyStylePresetInfo,
+  ReplyStyleResponse,
+} from "../style";
 import {
   MOCK_FALLBACK,
   MOCK_OWNER_ID,
@@ -122,6 +127,8 @@ type MockState = {
   routing: ModelRoutingConfig;
   /** 一键 Bad Case / Golden 捕获；与服务端 eval-captures JSON 文件同形。 */
   evalCaptures: EvalCaptureRecord[];
+  /** 回复风格设置；与服务端 reply-style.json 同形。 */
+  replyStyle: { preset: ReplyStylePreset; customInstructions: string; updatedAt: string | null };
 };
 
 const CONNECTOR_DEFS = [
@@ -473,6 +480,7 @@ function freshState(): MockState {
     providers: freshProviders(),
     routing: freshRouting(),
     evalCaptures: [],
+    replyStyle: { preset: "crisp", customInstructions: "", updatedAt: null },
   };
 }
 
@@ -511,6 +519,11 @@ function load(): MockState {
       providers: sanitizeProviders(parsed.providers) ?? freshProviders(),
       routing: sanitizeRouting(parsed.routing) ?? freshRouting(),
       evalCaptures: Array.isArray(parsed.evalCaptures) ? parsed.evalCaptures : [],
+      replyStyle: sanitizeReplyStyle(parsed.replyStyle) ?? {
+        preset: "crisp",
+        customInstructions: "",
+        updatedAt: null,
+      },
     };
     // 模拟后端重启恢复：未完成的请求置为失败，不自动重放。
     for (const request of state.requests) {
@@ -3269,6 +3282,66 @@ export function mockDeleteEvalCapture(id: string): { ok: true } | MockFailure {
   }
   persist();
   return { ok: true };
+}
+
+/* ------------------ 回复风格设置 ------------------ */
+
+const MOCK_STYLE_PRESETS: readonly ReplyStylePresetInfo[] = [
+  { id: "crisp", label: "利落", summary: "锋利干练：短问一两句落结论，零 AI 客套" },
+  { id: "minimal", label: "极简", summary: "电报风：1–3 行封顶，纯信息密度" },
+  { id: "neutral", label: "平实", summary: "冷静专业：等比例简洁，无调侃" },
+  { id: "detailed", label: "详尽", summary: "深度解析：结构清晰，带推理与示例" },
+];
+
+const MOCK_STYLE_IDS = new Set(MOCK_STYLE_PRESETS.map((preset) => preset.id));
+
+function sanitizeReplyStyle(
+  value: unknown,
+): MockState["replyStyle"] | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as { preset?: unknown; customInstructions?: unknown; updatedAt?: unknown };
+  if (typeof record.preset !== "string" || !MOCK_STYLE_IDS.has(record.preset as ReplyStylePreset)) {
+    return null;
+  }
+  return {
+    preset: record.preset as ReplyStylePreset,
+    customInstructions: typeof record.customInstructions === "string"
+      ? record.customInstructions
+      : "",
+    updatedAt: typeof record.updatedAt === "string" ? record.updatedAt : null,
+  };
+}
+
+function stylePayload(): ReplyStyleResponse {
+  return {
+    ...state.replyStyle,
+    presets: [...MOCK_STYLE_PRESETS],
+  };
+}
+
+export function mockGetReplyStyle(): ReplyStyleResponse {
+  return stylePayload();
+}
+
+export function mockUpdateReplyStyle(input: {
+  preset?: unknown;
+  customInstructions?: unknown;
+}): { ok: true; body: ReplyStyleResponse } | MockFailure {
+  if (typeof input.preset !== "string" || !MOCK_STYLE_IDS.has(input.preset as ReplyStylePreset)) {
+    return fail(400, "INVALID_REQUEST", "preset must be one of crisp, minimal, neutral, detailed");
+  }
+  if (input.customInstructions !== undefined
+    && (typeof input.customInstructions !== "string"
+      || input.customInstructions.length > 600)) {
+    return fail(400, "INVALID_REQUEST", "customInstructions must be a string of at most 600 chars");
+  }
+  state.replyStyle = {
+    preset: input.preset as ReplyStylePreset,
+    customInstructions: typeof input.customInstructions === "string" ? input.customInstructions : "",
+    updatedAt: new Date().toISOString(),
+  };
+  persist();
+  return { ok: true, body: stylePayload() };
 }
 
 export { MOCK_FALLBACK, MOCK_PRIMARY };

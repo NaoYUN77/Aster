@@ -29,6 +29,7 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.Storage
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -54,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aster.mobile.net.ApiException
 import com.aster.mobile.net.EvalCaptureRecord
+import com.aster.mobile.net.ReplyStylePresetDto
 import com.aster.mobile.net.evalTagLabel
 import com.aster.mobile.state.PikoViewModel
 import com.aster.mobile.state.ThemeMode
@@ -105,6 +107,7 @@ fun SettingsScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             PairingCard(vm, ui)
+            ReplyStyleCard(vm, ui)
             AppearanceAndAlertsCard(vm, ui)
             EvalCapturesCard(vm, ui)
             Spacer(Modifier.height(20.dp))
@@ -564,6 +567,147 @@ private fun PikoSwitch(checked: Boolean, onToggle: () -> Unit) {
                 .clip(CircleShape)
                 .background(if (checked) Piko.primaryForeground else Piko.card),
         )
+    }
+}
+
+/* ---------------- reply style ---------------- */
+
+/**
+ * 「回复风格」card — 2×2 equal-width preset grid + optional custom
+ * supplement input + save. Mirrors web's ReplyStyleCard.
+ */
+@Composable
+private fun ReplyStyleCard(vm: PikoViewModel, ui: PikoViewModel.UiState) {
+    var loaded by remember { mutableStateOf(false) }
+    var presets by remember { mutableStateOf<List<ReplyStylePresetDto>>(emptyList()) }
+    var selected by remember { mutableStateOf("crisp") }
+    var custom by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+    var savedFlash by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(ui.baseUrl) {
+        val api = vm.apiClient() ?: return@LaunchedEffect
+        try {
+            val res = api.getReplyStyle()
+            presets = res.presets
+            selected = res.preset
+            custom = res.customInstructions
+            loaded = true
+            error = null
+        } catch (e: Exception) {
+            error = (e as? ApiException)?.message ?: "加载失败"
+        }
+    }
+
+    SectionCard(icon = Icons.Outlined.Tune, title = "回复风格") {
+        if (presets.isNotEmpty()) {
+            presets.chunked(2).forEach { row ->
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    row.forEach { preset ->
+                        val active = preset.id == selected
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .border(
+                                    1.dp,
+                                    if (active) Piko.foreground.copy(alpha = 0.5f) else Piko.border,
+                                    RoundedCornerShape(12.dp),
+                                )
+                                .background(
+                                    if (active) Piko.foreground.copy(alpha = 0.08f) else Piko.shell
+                                )
+                                .clickable { selected = preset.id }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                preset.label,
+                                color = Piko.foreground,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (preset.summary.isNotBlank()) {
+                                Text(
+                                    preset.summary,
+                                    color = Piko.textMuted,
+                                    fontSize = 10.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    if (row.size == 1) Spacer(Modifier.weight(1f))
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+        if (!loaded && error == null) {
+            Text("加载中…", color = Piko.textMuted, fontSize = 11.5.sp)
+            Spacer(Modifier.height(8.dp))
+        }
+        error?.let {
+            Text(it, color = Piko.textMuted, fontSize = 11.sp)
+            Spacer(Modifier.height(8.dp))
+        }
+        OutlinedTextField(
+            value = custom,
+            onValueChange = { if (it.length <= 600) custom = it },
+            placeholder = {
+                Text(
+                    "自定义风格补充（可选，如：技术问题直接给命令）",
+                    color = Piko.textMuted,
+                    fontSize = 12.sp,
+                )
+            },
+            minLines = 2,
+            shape = RoundedCornerShape(12.dp),
+            textStyle = androidx.compose.ui.text.TextStyle(color = Piko.foreground, fontSize = 12.sp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = Piko.composer,
+                unfocusedContainerColor = Piko.composer,
+                focusedBorderColor = Piko.foreground.copy(alpha = 0.4f),
+                unfocusedBorderColor = Piko.border,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Spacer(Modifier.weight(1f))
+            if (savedFlash) {
+                Text("已保存", color = Piko.online, fontSize = 11.sp)
+            }
+            PikoPillButton(
+                if (saving) "保存中…" else "保存",
+                PillStyle.Outline,
+                enabled = loaded && !saving,
+            ) {
+                val api = vm.apiClient() ?: return@PikoPillButton
+                saving = true
+                savedFlash = false
+                scope.launch {
+                    try {
+                        val res = api.updateReplyStyle(selected, custom)
+                        presets = res.presets
+                        selected = res.preset
+                        custom = res.customInstructions
+                        savedFlash = true
+                    } catch (e: Exception) {
+                        vm.toast((e as? ApiException)?.message ?: "保存失败")
+                    }
+                    saving = false
+                }
+            }
+        }
     }
 }
 
