@@ -78,12 +78,12 @@ npm run build   # 构建
 
 开发运行用 `npm run dev`。
 
-## 文档
+## 契约与代码不变量
 
-- [内置工具手册](docs/tools.md)：全部 106 个内置工具 + 动态 MCP 的启用条件、权限与安全边界
-- [部署与运维](scripts/deploy/README.md)：镜像交付、Compose 拓扑、卷备份还原、上线判定
-- [OpenAPI 契约](docs/api/three-client-v1.openapi.yaml)：Web / 桌面端 / Android 三端共用的 v1 API
-- [开发基线](CLAUDE.md)：技术栈、精确版本与架构约束
+- [OpenAPI 契约](api/three-client-v1.openapi.yaml)：Web / 桌面端 / Android 三端共用的 v1 HTTP/SSE 接口定义
+- [仓库不变量测试](test/repo-invariants.test.ts)：可执行架构红线、依赖锁版本、Android 与评测用例校验
+- [CI 门禁规则](scripts/ci/policy-rules.json)：自动化 PR 门禁、密钥扫描与受保护路径
+- [一键部署脚本](scripts/deploy/quick-deploy.sh)：GHCR 镜像优先拉取与 Compose 编排入口
 
 ## 许可
 

@@ -78,12 +78,12 @@ npm run build   # build
 
 Run `npm run dev` for development.
 
-## Documentation
+## Contracts & Invariants
 
-- [Built-in tools handbook](docs/tools.md): all 106 built-in tools + dynamic MCP — enablement, permissions & security boundaries
-- [Deploy & ops](scripts/deploy/README.md): image delivery, Compose topology, volume backup/restore, go-live checklist
-- [OpenAPI contract](docs/api/three-client-v1.openapi.yaml): shared v1 API for Web / Desktop / Android
-- [Dev baseline](CLAUDE.md): tech stack, pinned versions & architecture constraints
+- [OpenAPI contract](api/three-client-v1.openapi.yaml): shared v1 HTTP/SSE schema for Web / Desktop / Android
+- [Repository invariants](test/repo-invariants.test.ts): executable architecture, dependency pinning, Android & eval checks
+- [CI policy gate](scripts/ci/policy-rules.json): automated PR rules, secret scanning & protected paths
+- [One-click deploy script](scripts/deploy/quick-deploy.sh): GHCR pull-first deployment & Compose bootstrap
 
 ## License
 
