@@ -1,6 +1,8 @@
 package com.aster.mobile.net
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.jsonObject
@@ -9,6 +11,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -28,9 +31,10 @@ class PikoApiClient(
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .addInterceptor { chain ->
                 val original = chain.request()
                 if (original.method.equals("GET", ignoreCase = true) ||
@@ -52,11 +56,47 @@ class PikoApiClient(
 
     private fun url(path: String) = "$base$path"
 
-    private suspend fun get(path: String): String = withContext(Dispatchers.IO) {
-        val request = Request.Builder().url(url(path)).get()
+    /** Drop pooled idle sockets (critical after Android Doze / EasyTier NAT sleep). */
+    fun evictIdleConnections() {
+        client.connectionPool.evictAll()
+    }
+
+    /** Fast 4s liveness probe used on foreground resume so recovery never hangs. */
+    suspend fun quickHealthCheck(): Boolean = withContext(Dispatchers.IO) {
+        val probeClient = client.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .build()
+        val request = Request.Builder().url(url("/api/v1/health")).get()
             .header("Accept", "application/json")
             .build()
-        execute(request)
+        try {
+            probeClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@withContext false
+                val body = response.body?.string().orEmpty()
+                runCatching { decode<HealthResponse>(body).ok }.getOrDefault(false)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun buildGetRequest(path: String): Request =
+        Request.Builder().url(url(path)).get()
+            .header("Accept", "application/json")
+            .build()
+
+    private suspend fun get(path: String): String = withContext(Dispatchers.IO) {
+        try {
+            execute(buildGetRequest(path))
+        } catch (_: IOException) {
+            // Stale pooled socket after backgrounding / NAT sleep: evict and retry GET once.
+            evictIdleConnections()
+            delay(250L)
+            execute(buildGetRequest(path))
+        }
     }
 
     private suspend fun post(path: String, body: String = ""): String = withContext(Dispatchers.IO) {

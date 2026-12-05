@@ -77,6 +77,7 @@ class MainActivity : ComponentActivity() {
         // Foreground: park the native keep-alive SSE (the UI holds its own stream).
         AsterKeepAliveService.setAppForeground(true)
         vm.setNotificationsGranted(hasNotificationPermission())
+        vm.onAppForeground()
     }
 
     override fun onPause() {

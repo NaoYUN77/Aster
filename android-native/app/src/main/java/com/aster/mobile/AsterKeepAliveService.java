@@ -69,6 +69,7 @@ public class AsterKeepAliveService extends Service {
     static final String PREFS_NAME = "aster_keepalive";
     static final String PREF_BASE_URL = "baseUrl";
     static final String PREF_ENABLED = "enabled";
+    static final String PREF_USER_DISABLED = "userDisabledKeepAlive";
     static final String PREF_MUTED = "muted";
     static final String PREF_NOTIFY_ENABLED = "notifyEnabled";
     static final String PREF_LAST_EVENT_ID = "lastEventId";
@@ -105,6 +106,7 @@ public class AsterKeepAliveService extends Service {
     private volatile boolean muted = false;
     private volatile boolean notifyEnabled = true;
     private volatile long lastEventId = 0;
+    private volatile boolean sseConnected = false;
     private volatile HttpURLConnection currentConnection = null;
     private Thread workerThread = null;
     private ConnectivityManager.NetworkCallback networkCallback = null;
@@ -130,8 +132,28 @@ public class AsterKeepAliveService extends Service {
         prefs(context).edit().putBoolean(PREF_ENABLED, enabled).apply();
     }
 
+    public static void setUserDisabledPreference(Context context, boolean disabled) {
+        prefs(context).edit().putBoolean(PREF_USER_DISABLED, disabled).apply();
+    }
+
+    public static boolean isUserDisabledInPreferences(Context context) {
+        return prefs(context).getBoolean(PREF_USER_DISABLED, false);
+    }
+
+    /**
+     * Defaults to enabled once a valid baseUrl is stored, unless the user explicitly turned
+     * keep-alive off in Settings ({@link #PREF_USER_DISABLED}).
+     */
     public static boolean isEnabledInPreferences(Context context) {
-        return prefs(context).getBoolean(PREF_ENABLED, false);
+        SharedPreferences stored = prefs(context);
+        if (stored.getBoolean(PREF_USER_DISABLED, false)) {
+            return false;
+        }
+        if (stored.contains(PREF_ENABLED)) {
+            return stored.getBoolean(PREF_ENABLED, false);
+        }
+        String base = stored.getString(PREF_BASE_URL, "");
+        return base != null && !base.trim().isEmpty();
     }
 
     public static String baseUrlFromPreferences(Context context) {
@@ -195,7 +217,7 @@ public class AsterKeepAliveService extends Service {
                 .apply();
         }
 
-        if (!stored.getBoolean(PREF_ENABLED, false)) {
+        if (!isEnabledInPreferences(this)) {
             // Never enabled (or the user turned it off) — a system resurrection should exit.
             stopSelf();
             return START_STICKY;
@@ -257,6 +279,7 @@ public class AsterKeepAliveService extends Service {
                     // ignore
                 }
             }
+            updateKeepAliveNotification(true);
         }
         synchronized (wakeLock) {
             wakeLock.notifyAll();
@@ -308,7 +331,7 @@ public class AsterKeepAliveService extends Service {
 
     private boolean promoteToForeground() {
         try {
-            Notification notification = buildKeepAliveNotification();
+            Notification notification = buildKeepAliveNotification(appForeground || sseConnected);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
                     KEEPALIVE_NOTIFICATION_ID,
@@ -344,7 +367,7 @@ public class AsterKeepAliveService extends Service {
 
         NotificationChannel keepAlive = new NotificationChannel(
             CHANNEL_KEEPALIVE,
-            "Aster 后台保活",
+            "Piko 后台保活",
             NotificationManager.IMPORTANCE_MIN
         );
         keepAlive.setDescription("保持后台连接以实时接收定时任务、监控和提醒通知");
@@ -356,7 +379,7 @@ public class AsterKeepAliveService extends Service {
         if (manager.getNotificationChannel(CHANNEL_ALERTS_V2) == null) {
             NotificationChannel alerts = new NotificationChannel(
                 CHANNEL_ALERTS_V2,
-                "Aster 提醒",
+                "Piko 提醒",
                 NotificationManager.IMPORTANCE_HIGH
             );
             alerts.setDescription("敏感操作审批、定时提醒与后台任务通知");
@@ -375,7 +398,7 @@ public class AsterKeepAliveService extends Service {
         if (manager.getNotificationChannel(CHANNEL_ALERTS_SILENT) == null) {
             NotificationChannel silent = new NotificationChannel(
                 CHANNEL_ALERTS_SILENT,
-                "Aster 静音提醒",
+                "Piko 静音提醒",
                 NotificationManager.IMPORTANCE_DEFAULT
             );
             silent.setDescription("静音模式下的系统通知");
@@ -385,18 +408,40 @@ public class AsterKeepAliveService extends Service {
         }
     }
 
-    private Notification buildKeepAliveNotification() {
+    private Notification buildKeepAliveNotification(boolean online) {
         PendingIntent openApp = buildLaunchIntent();
+        String statusText = online
+            ? "Piko 实时在线 · 监听提醒与任务"
+            : "Piko 正在重连内网…";
         return new NotificationCompat.Builder(this, CHANNEL_KEEPALIVE)
-            .setSmallIcon(getApplicationInfo().icon)
-            .setContentTitle("Aster 后台运行中")
-            .setContentText("实时监听定时任务、监控与提醒通知")
+            .setSmallIcon(R.drawable.ic_stat_piko)
+            .setContentTitle("Piko 后台运行中")
+            .setContentText(statusText)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(openApp)
             .build();
+    }
+
+    private void updateKeepAliveNotification(boolean online) {
+        sseConnected = online;
+        if (!serviceRunning) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+        }
+        try {
+            NotificationManagerCompat.from(this).notify(
+                KEEPALIVE_NOTIFICATION_ID,
+                buildKeepAliveNotification(online || appForeground)
+            );
+        } catch (SecurityException ignored) {
+            // ignore
+        }
     }
 
     private PendingIntent buildLaunchIntent() {
@@ -485,7 +530,21 @@ public class AsterKeepAliveService extends Service {
             }
             HttpURLConnection conn = null;
             try {
+                // Re-sync cursor and settings before every connect so events already handled in
+                // the foreground are never replayed and fresh background events arrive immediately.
+                SharedPreferences stored = prefs(this);
+                this.lastEventId = Math.max(this.lastEventId, stored.getLong(PREF_LAST_EVENT_ID, 0L));
+                String storedUrl = stored.getString(PREF_BASE_URL, "");
+                if (storedUrl != null && !storedUrl.trim().isEmpty()) {
+                    this.baseUrl = storedUrl.trim().replaceAll("/+$", "");
+                }
+                this.muted = stored.getBoolean(PREF_MUTED, false);
+                this.notifyEnabled = stored.getBoolean(PREF_NOTIFY_ENABLED, true);
+
                 ensureLoopbackTunnel();
+                if (this.baseUrl == null || this.baseUrl.isEmpty()) {
+                    throw new IllegalStateException("Missing baseUrl for SSE keep-alive");
+                }
                 long cursor = this.lastEventId;
                 String urlText = this.baseUrl + "/api/v1/events" + (cursor > 0 ? "?after=" + cursor : "");
                 URL url = new URL(urlText);
@@ -513,6 +572,7 @@ public class AsterKeepAliveService extends Service {
                 }
 
                 backoffIndex = 0;
+                updateKeepAliveNotification(true);
                 SseEventParser parser = new SseEventParser();
                 try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
@@ -523,8 +583,14 @@ public class AsterKeepAliveService extends Service {
                     }
                     parser.flush(this::handleServerEvent);
                 }
+                if (active.get() && !appForeground) {
+                    updateKeepAliveNotification(false);
+                }
             } catch (Exception e) {
                 if (!active.get()) return;
+                if (!appForeground) {
+                    updateKeepAliveNotification(false);
+                }
                 Log.d(TAG, "SSE keep-alive disconnected, retrying in "
                     + BACKOFF_LADDER_MS[Math.min(backoffIndex, BACKOFF_LADDER_MS.length - 1)] + "ms");
             } finally {
@@ -593,7 +659,7 @@ public class AsterKeepAliveService extends Service {
 
         String channelId = muted ? CHANNEL_ALERTS_SILENT : CHANNEL_ALERTS_V2;
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, channelId)
-            .setSmallIcon(getApplicationInfo().icon)
+            .setSmallIcon(R.drawable.ic_stat_piko)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(new NotificationCompat.BigTextStyle().bigText(body))

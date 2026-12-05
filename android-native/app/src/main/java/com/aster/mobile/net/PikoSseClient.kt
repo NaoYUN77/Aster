@@ -4,11 +4,13 @@ import com.aster.mobile.SseEventParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedReader
@@ -47,6 +49,10 @@ class PikoSseClient(
     val state: StateFlow<State> = _state
 
     @Volatile private var running = false
+    @Volatile private var lastActivityAtMs: Long = 0L
+    @Volatile private var activeCall: Call? = null
+    @Volatile private var nudgeRequested = false
+    private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
     private var job: Job? = null
     private val lastEventId = AtomicLong(0)
 
@@ -59,18 +65,48 @@ class PikoSseClient(
 
     fun stop() {
         running = false
+        nudgeRequested = false
+        activeCall?.cancel()
+        activeCall = null
+        wakeSignal.trySend(Unit)
         job?.cancel()
         job = null
         _state.value = State.CLOSED
     }
 
+    /**
+     * Immediately drop a half-open socket and/or cancel exponential backoff when returning to
+     * foreground so missed events replay without waiting up to 45s readTimeout + backoff.
+     */
+    fun nudgeReconnect(force: Boolean = false) {
+        if (!running) return
+        val silentMs = System.currentTimeMillis() - lastActivityAtMs
+        if (!force && _state.value == State.OPEN && lastActivityAtMs > 0L && silentMs <= 20_000L) {
+            return
+        }
+        nudgeRequested = true
+        activeCall?.cancel()
+        client.connectionPool.evictAll()
+        wakeSignal.trySend(Unit)
+    }
+
+    private suspend fun waitBackoff(ms: Long) {
+        if (!running || nudgeRequested) return
+        withTimeoutOrNull(ms) {
+            wakeSignal.receive()
+        }
+    }
+
     private suspend fun loop() {
         var attempt = 0
         while (running && kotlinx.coroutines.currentCoroutineContext().isActive) {
+            nudgeRequested = false
+            wakeSignal.tryReceive()
             _state.value = if (attempt == 0) State.CONNECTING else State.RECONNECTING
             val baseUrl = baseUrlProvider().trimEnd('/')
             if (baseUrl.isBlank()) {
-                delay(1_000)
+                waitBackoff(1_000L)
+                if (nudgeRequested) attempt = 0
                 continue
             }
             try {
@@ -78,17 +114,31 @@ class PikoSseClient(
                 attempt = 0
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                attempt += 1
+            } catch (_: Exception) {
+                if (nudgeRequested) {
+                    attempt = 0
+                } else {
+                    attempt += 1
+                }
             }
             if (!running) break
-            delay(minOf(1_000L * (1L shl minOf(attempt, 4)), 15_000L))
+            if (nudgeRequested) {
+                attempt = 0
+                continue
+            }
+            waitBackoff(minOf(1_000L * (1L shl minOf(attempt, 4)), 15_000L))
+            if (nudgeRequested) attempt = 0
         }
         _state.value = State.CLOSED
     }
 
     private fun streamOnce(baseUrl: String) {
-        val cursor = lastEventId.get()
+        // Re-read durable cursor before every connect so foreground picks up any events
+        // already consumed by AsterKeepAliveService while backgrounded.
+        val persisted = cursorStore.load()
+        val cursor = lastEventId.accumulateAndGet(persisted) { current, loaded ->
+            maxOf(current, loaded)
+        }
         val url = baseUrl + "/api/v1/events" + if (cursor > 0) "?after=$cursor" else ""
         val request = Request.Builder().url(url)
             .header("Accept", "text/event-stream")
@@ -97,30 +147,43 @@ class PikoSseClient(
             .apply { if (cursor > 0) header("Last-Event-ID", cursor.toString()) }
             .build()
 
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw ApiException("HTTP_${response.code}", "SSE ${response.code}", response.code)
-            val body = response.body ?: throw ApiException("NETWORK_ERROR", "SSE empty body")
-            _state.value = State.OPEN
+        val call = client.newCall(request)
+        activeCall = call
+        if (nudgeRequested || !running) {
+            call.cancel()
+            if (activeCall === call) activeCall = null
+            return
+        }
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) throw ApiException("HTTP_${response.code}", "SSE ${response.code}", response.code)
+                val body = response.body ?: throw ApiException("NETWORK_ERROR", "SSE empty body")
+                lastActivityAtMs = System.currentTimeMillis()
+                _state.value = State.OPEN
 
-            val parser = SseEventParser()
-            var lastBytesAt = System.currentTimeMillis()
-            BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8)).use { reader ->
-                while (running) {
-                    // readLine() is bounded by the socket's 45s read timeout — silence
-                    // past that throws SocketTimeoutException and drops to the backoff.
-                    val line = reader.readLine() ?: break
-                    lastBytesAt = System.currentTimeMillis()
-                    parser.feedLine(line) { eventType, data, id ->
-                        if (id > 0) {
-                            lastEventId.set(id)
-                            cursorStore.save(id)
+                val parser = SseEventParser()
+                BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8)).use { reader ->
+                    while (running) {
+                        // readLine() is bounded by the socket's 45s read timeout — silence
+                        // past that throws SocketTimeoutException and drops to the backoff.
+                        val line = reader.readLine() ?: break
+                        lastActivityAtMs = System.currentTimeMillis()
+                        parser.feedLine(line) { eventType, data, id ->
+                            if (id > 0) {
+                                lastEventId.accumulateAndGet(id) { cur, next -> maxOf(cur, next) }
+                                cursorStore.save(id)
+                            }
+                            onEvent(ServerEventParser.parse(eventType, data), if (id > 0) id else lastEventId.get())
                         }
+                    }
+                    parser.flush { eventType, data, id ->
                         onEvent(ServerEventParser.parse(eventType, data), if (id > 0) id else lastEventId.get())
                     }
                 }
-                parser.flush { eventType, data, id ->
-                    onEvent(ServerEventParser.parse(eventType, data), if (id > 0) id else lastEventId.get())
-                }
+            }
+        } finally {
+            if (activeCall === call) {
+                activeCall = null
             }
         }
     }

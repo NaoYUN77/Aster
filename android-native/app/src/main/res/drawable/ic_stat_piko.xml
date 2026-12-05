@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pure-white monochrome status-bar notification icon of the Piko mark (open orbit ring + two
+     vertical capsule eyes) on a transparent 24dp canvas so Android 12–15 and OEM ROMs never render
+     a solid white square. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M19.48,6.99 A9,9 0 1 1 8.46,3.73"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M8.78,10.8 a1.1,1.1 0 0 1 2.2,0 v2.4 a1.1,1.1 0 0 1 -2.2,0 z"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M13.02,10.8 a1.1,1.1 0 0 1 2.2,0 v2.4 a1.1,1.1 0 0 1 -2.2,0 z"
+        android:fillColor="#FFFFFF" />
+</vector>

@@ -14,9 +14,11 @@ import com.aster.mobile.net.ApprovalRequestView
 import com.aster.mobile.net.BrowserHandoffView
 import com.aster.mobile.net.BrowserStatusSnapshot
 import com.aster.mobile.net.BrowserStreamClient
+import com.aster.mobile.net.ConnectorListResponse
 import com.aster.mobile.net.CredentialRequestView
 import com.aster.mobile.net.HealthProbe
 import com.aster.mobile.net.LiveStreamSnapshot
+import com.aster.mobile.net.McpServerSummary
 import com.aster.mobile.net.MessageModel
 import com.aster.mobile.net.ModelEntry
 import com.aster.mobile.net.ModelsResponse
@@ -24,8 +26,10 @@ import com.aster.mobile.net.PairLink
 import com.aster.mobile.net.PikoApiClient
 import com.aster.mobile.net.PikoSseClient
 import com.aster.mobile.net.QueuedRequest
+import com.aster.mobile.net.SavedSecretMetadata
 import com.aster.mobile.net.SecretInjectionRequestView
 import com.aster.mobile.net.ServerEvent
+import com.aster.mobile.net.SkillsListResponse
 import com.aster.mobile.net.UiMessage
 import com.aster.mobile.net.evalCaptureBody
 import kotlinx.coroutines.Dispatchers
@@ -77,7 +81,15 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         val themeMode: ThemeMode = ThemeMode.DARK,
         val subagents: List<com.aster.mobile.net.SubagentSnapshot> = emptyList(),
         val automations: com.aster.mobile.net.AutomationsResponse? = null,
+        val connectorList: ConnectorListResponse? = null,
+        val mcpServers: List<McpServerSummary> = emptyList(),
+        val mcpLoaded: Boolean = false,
+        val skills: SkillsListResponse = SkillsListResponse(),
+        val skillsLoaded: Boolean = false,
+        val savedSecrets: List<SavedSecretMetadata> = emptyList(),
+        val savedSecretsLoaded: Boolean = false,
         val skillsVersion: Int = 0,
+        val foregroundResumeEpoch: Int = 0,
         val soundEnabled: Boolean = true,
         val hapticsEnabled: Boolean = true,
         val toast: String? = null,
@@ -96,6 +108,7 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
     private var sse: PikoSseClient? = null
     private var sseCollectJob: Job? = null
     private var historyJob: Job? = null
+    private var foregroundRecoveryJob: Job? = null
 
     /**
      * Cursor snapshot taken at (re)subscribe time. Frames arriving with
@@ -128,6 +141,7 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
         // Shared with AsterKeepAliveService (its PREFS_NAME/PREF_* are package-private Java).
         private const val KEY_BASE_URL = "baseUrl"
         private const val KEY_LAST_EVENT_ID = "lastEventId"
+        private const val KEY_USER_DISABLED_KEEP_ALIVE = "userDisabledKeepAlive"
     }
 
     init {
@@ -231,12 +245,16 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun onTunnelReady(base: String) {
         update { it.copy(connectPhase = ConnectPhase.PROBE) }
-        val client = PikoApiClient(base)
+        val normalizedBase = base.trim().trimEnd('/')
+        if (normalizedBase.isNotBlank()) {
+            keepAlivePrefs.edit().putString(KEY_BASE_URL, normalizedBase).apply()
+        }
+        val client = PikoApiClient(normalizedBase)
         var lastError: Exception? = null
         for (delayMs in HealthProbe.delaysMs()) {
             try {
                 client.health()
-                onConnected(client, base)
+                onConnected(client, normalizedBase)
                 return
             } catch (e: Exception) {
                 lastError = e
@@ -255,17 +273,101 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun onConnected(client: PikoApiClient, base: String) {
         api = client
         keepAlivePrefs.edit().putString(KEY_BASE_URL, base).apply()
+        val userDisabled = keepAlivePrefs.getBoolean(KEY_USER_DISABLED_KEEP_ALIVE, false)
         update {
             it.copy(
                 connection = ConnectionState.CONNECTED,
                 connectPhase = ConnectPhase.NONE,
                 baseUrl = base,
                 tunnelPort = base.substringAfterLast(':').toIntOrNull() ?: 0,
-                keepAliveEnabled = AsterKeepAliveService.isEnabledInPreferences(app),
+                keepAliveEnabled = !userDisabled && AsterKeepAliveService.isEnabledInPreferences(app),
             )
+        }
+        if (!userDisabled) {
+            setKeepAliveEnabled(true, userInitiated = false)
         }
         startSse()
         refreshAll()
+    }
+
+    /**
+     * Called from MainActivity.onResume(). Evicts half-open pooled sockets immediately,
+     * checks whether EasyTier moved to a new port or needs revival, wakes foreground SSE,
+     * and ONLY THEN bumps [UiState.foregroundResumeEpoch] so dependent screens refresh
+     * over a verified live tunnel.
+     */
+    fun onAppForeground() {
+        api?.evictIdleConnections()
+        val s = _ui.value
+        val shouldRecover = s.connection == ConnectionState.CONNECTED ||
+            (s.connection == ConnectionState.CONNECTING && savedPairTarget().isNotBlank())
+        if (!shouldRecover) return
+        if (foregroundRecoveryJob?.isActive == true) return
+        foregroundRecoveryJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                // 1. Sync baseUrl if AsterKeepAliveService restarted EasyTier on a new local port.
+                val storedBase = AsterKeepAliveService.baseUrlFromPreferences(app).trim().trimEnd('/')
+                val currentClient = api
+                if (storedBase.isNotBlank() && currentClient != null &&
+                    storedBase != currentClient.baseUrl.trimEnd('/')
+                ) {
+                    currentClient.baseUrl = storedBase
+                    currentClient.evictIdleConnections()
+                    update {
+                        it.copy(
+                            baseUrl = storedBase,
+                            tunnelPort = storedBase.substringAfterLast(':').toIntOrNull() ?: it.tunnelPort,
+                        )
+                    }
+                }
+
+                // 2. Fast liveness probe; heal EasyTier if the tunnel went down while backgrounded.
+                val healthy = api?.quickHealthCheck() == true
+                if (!healthy) {
+                    val pairLink = AsterEasyTier.pairLinkFromPreferences(app)?.trim().orEmpty()
+                    if (pairLink.isNotBlank()) {
+                        val healedUrl = runCatching {
+                            if (AsterEasyTier.ensureRunning(app)) {
+                                AsterEasyTier.localUrlFromPreferences(app)?.trim()?.trimEnd('/').orEmpty()
+                            } else {
+                                AsterEasyTier.connect(app, pairLink).trim().trimEnd('/')
+                            }
+                        }.getOrNull().orEmpty()
+                        if (healedUrl.isNotBlank()) {
+                            val existingApi = api
+                            if (existingApi != null) {
+                                existingApi.baseUrl = healedUrl
+                                existingApi.evictIdleConnections()
+                            } else {
+                                api = PikoApiClient(healedUrl)
+                            }
+                            keepAlivePrefs.edit().putString(KEY_BASE_URL, healedUrl).apply()
+                            update {
+                                it.copy(
+                                    baseUrl = healedUrl,
+                                    tunnelPort = healedUrl.substringAfterLast(':').toIntOrNull() ?: it.tunnelPort,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 3. Advance replay cursor from prefs and nudge foreground SSE immediately.
+                val latestCursor = AsterKeepAliveService.lastEventIdFromPreferences(app)
+                if (latestCursor > sseResumeCursor) {
+                    sseResumeCursor = latestCursor
+                }
+                sse?.nudgeReconnect()
+                // Silently refresh live 「连接」 slices over the verified tunnel (SWR — never blanks UI).
+                refreshConnectors()
+                refreshMcpServers()
+                refreshSkills()
+                refreshSavedSecrets()
+            } finally {
+                // 4. Signal foreground screens (e.g. 连接) only after recovery has completed.
+                update { it.copy(foregroundResumeEpoch = it.foregroundResumeEpoch + 1) }
+            }
+        }
     }
 
     private fun refreshAll() {
@@ -277,6 +379,10 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
             refreshPendingSecrets()
             refreshBrowserStatus()
             refreshAutomations()
+            refreshConnectors()
+            refreshMcpServers()
+            refreshSkills()
+            refreshSavedSecrets()
         }
     }
 
@@ -409,8 +515,9 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
             is ServerEvent.SecretInjectionRequested -> update { s ->
                 s.copy(pendingSecrets = (s.pendingSecrets.filterNot { it.id == ev.request.id } + ev.request))
             }
-            is ServerEvent.SecretInjectionResolved -> update { s ->
-                s.copy(pendingSecrets = s.pendingSecrets.filterNot { it.id == ev.requestId })
+            is ServerEvent.SecretInjectionResolved -> {
+                update { s -> s.copy(pendingSecrets = s.pendingSecrets.filterNot { it.id == ev.requestId }) }
+                refreshSavedSecrets()
             }
             is ServerEvent.BrowserStatus -> {
                 update { it.copy(browser = ev.status, handoff = ev.status.pendingHandoff ?: it.handoff) }
@@ -426,10 +533,13 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(handoff = if (it.handoff?.id == ev.handoffId) null else it.handoff)
             }
             is ServerEvent.CredentialRequest -> update { it.copy(credentialRequest = ev.request) }
-            is ServerEvent.ConnectorChanged -> Unit
-            is ServerEvent.McpChanged -> Unit
-            // The skills tab watches this counter to re-pull /api/v1/skills on hot reloads.
-            is ServerEvent.SkillsChanged -> update { it.copy(skillsVersion = it.skillsVersion + 1) }
+            is ServerEvent.ConnectorChanged -> refreshConnectors()
+            is ServerEvent.McpChanged -> refreshMcpServers()
+            // Live-push skill updates straight into UiState while also bumping skillsVersion.
+            is ServerEvent.SkillsChanged -> {
+                update { it.copy(skillsVersion = it.skillsVersion + 1) }
+                refreshSkills()
+            }
             is ServerEvent.ProvidersChanged -> refreshModels()
             is ServerEvent.SubagentUpdated -> update { s ->
                 val finished = ev.subagent.status == "done" || ev.subagent.status == "failed" ||
@@ -533,6 +643,59 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshBrowserStatus() = withApi { client ->
         val status = client.browserStatus()
         update { it.copy(browser = status) }
+    }
+
+    /* ============================ connectors / mcp / skills / secrets ============================ */
+
+    fun refreshConnectors() = withApi { client ->
+        val resp = client.listConnectors()
+        update { it.copy(connectorList = resp) }
+    }
+
+    fun refreshMcpServers() = withApi { client ->
+        val items = client.listMcpServers().items
+        update { it.copy(mcpServers = items, mcpLoaded = true) }
+    }
+
+    fun refreshSkills() = withApi { client ->
+        val resp = client.listSkills()
+        update { it.copy(skills = resp, skillsLoaded = true) }
+    }
+
+    fun refreshSavedSecrets() = withApi { client ->
+        val items = client.listSavedSecrets().secrets
+        update { it.copy(savedSecrets = items, savedSecretsLoaded = true) }
+    }
+
+    fun updateMcpServers(items: List<McpServerSummary>) {
+        update { it.copy(mcpServers = items, mcpLoaded = true) }
+    }
+
+    fun updateSkills(resp: SkillsListResponse) {
+        update { it.copy(skills = resp, skillsLoaded = true) }
+    }
+
+    /** Direct tab fetch for cold-start or manual refresh — updates live UiState on success. */
+    suspend fun fetchConnectorsTab(tab: Int) {
+        val client = api ?: throw ApiException("OFFLINE", "尚未连接服务器")
+        when (tab) {
+            0 -> {
+                val resp = client.listConnectors()
+                update { it.copy(connectorList = resp) }
+            }
+            1 -> {
+                val items = client.listMcpServers().items
+                update { it.copy(mcpServers = items, mcpLoaded = true) }
+            }
+            2 -> {
+                val resp = client.listSkills()
+                update { it.copy(skills = resp, skillsLoaded = true) }
+            }
+            else -> {
+                val items = client.listSavedSecrets().secrets
+                update { it.copy(savedSecrets = items, savedSecretsLoaded = true) }
+            }
+        }
     }
 
     /* ============================ automations ============================ */
@@ -725,6 +888,7 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
     fun submitSecret(requestId: String, values: Map<String, String>, persist: Boolean) = withApi { client ->
         client.submitSecretInjection(requestId, values, persist)
         update { s -> s.copy(pendingSecrets = s.pendingSecrets.filterNot { it.id == requestId }) }
+        if (persist) refreshSavedSecrets()
     }
 
     fun cancelSecret(requestId: String) = withApi { client ->
@@ -855,31 +1019,51 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
 
     /* ============================ keep-alive ============================ */
 
-    fun setKeepAliveEnabled(enabled: Boolean) {
+    fun setKeepAliveEnabled(enabled: Boolean, userInitiated: Boolean = true) {
+        if (userInitiated) {
+            AsterKeepAliveService.setUserDisabledPreference(app, !enabled)
+        }
         AsterKeepAliveService.setEnabledPreference(app, enabled)
         update { it.copy(keepAliveEnabled = enabled) }
         val ctx = app
         if (enabled) {
             AsterSyncWorker.schedule(ctx)
             try {
+                val targetBaseUrl = _ui.value.baseUrl.ifBlank {
+                    AsterKeepAliveService.baseUrlFromPreferences(ctx)
+                }.trim().trimEnd('/')
                 val intent = android.content.Intent(ctx, AsterKeepAliveService::class.java)
                     .setAction(AsterKeepAliveService.ACTION_START)
+                if (targetBaseUrl.isNotBlank()) {
+                    intent.putExtra(AsterKeepAliveService.EXTRA_BASE_URL, targetBaseUrl)
+                }
                 androidx.core.content.ContextCompat.startForegroundService(ctx, intent)
             } catch (ignored: Exception) {}
         } else {
-            val intent = android.content.Intent(ctx, AsterKeepAliveService::class.java)
-                .setAction(AsterKeepAliveService.ACTION_STOP)
-            ctx.startService(intent)
+            runCatching {
+                val intent = android.content.Intent(ctx, AsterKeepAliveService::class.java)
+                    .setAction(AsterKeepAliveService.ACTION_STOP)
+                ctx.startService(intent)
+            }
         }
     }
 
     fun setNotificationsGranted(granted: Boolean) {
         update { it.copy(notificationsGranted = granted) }
+        if (granted &&
+            _ui.value.connection == ConnectionState.CONNECTED &&
+            !keepAlivePrefs.getBoolean(KEY_USER_DISABLED_KEEP_ALIVE, false) &&
+            !AsterKeepAliveService.isRunning()
+        ) {
+            setKeepAliveEnabled(true, userInitiated = false)
+        }
     }
 
     fun clearError() = update { it.copy(error = null) }
 
     fun disconnect() {
+        foregroundRecoveryJob?.cancel()
+        foregroundRecoveryJob = null
         sse?.stop()
         sse = null
         sseCollectJob?.cancel()

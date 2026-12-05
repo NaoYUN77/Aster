@@ -92,9 +92,9 @@ public final class SseEventParser {
     }
 
     public static String hostMessageTitle(String source) {
-        if ("routine".equals(source)) return "Aster 定时任务";
-        if ("watch".equals(source)) return "Aster 监控动态";
-        return "Aster 提醒";
+        if ("routine".equals(source)) return "Piko 定时任务";
+        if ("watch".equals(source)) return "Piko 监控动态";
+        return "Piko 提醒";
     }
 
     /**
@@ -148,6 +148,56 @@ public final class SseEventParser {
                 );
                 String key = requestId.isEmpty() ? "cred:" + body.hashCode() : "cred:" + requestId;
                 return new AlertPayload(key, "需要凭据授权", body);
+            }
+
+            if ("browser.handoff.requested".equals(eventType)) {
+                JSONObject root = new JSONObject(rawJson);
+                JSONObject handoff = root.optJSONObject("handoff");
+                JSONObject source = handoff != null ? handoff : root;
+                String id = source.optString("id", "").trim();
+                String title = source.optString("title", "").trim();
+                String url = source.optString("url", "").trim();
+                String rawBody = !title.isEmpty()
+                    ? title
+                    : (!url.isEmpty() ? url : "请打开 Piko 完成页面验证");
+                String body = truncateSummary(rawBody, MAX_SUMMARY_CHARS);
+                String key = id.isEmpty() ? "handoff:" + body.hashCode() : "handoff:" + id;
+                return new AlertPayload(key, "浏览器需要你接管", body);
+            }
+
+            if ("secret.injection.requested".equals(eventType)) {
+                JSONObject root = new JSONObject(rawJson);
+                JSONObject req = root.optJSONObject("request");
+                String id = req != null ? req.optString("id", "").trim() : "";
+                if (id.isEmpty()) {
+                    id = root.optString("id", "").trim();
+                }
+                String purpose = req != null ? req.optString("purpose", "").trim() : "";
+                if (purpose.isEmpty()) {
+                    purpose = root.optString("purpose", "").trim();
+                }
+                String body = truncateSummary(
+                    purpose.isEmpty() ? "请打开 Piko 授权凭据" : purpose,
+                    MAX_SUMMARY_CHARS
+                );
+                String key = id.isEmpty() ? "secret:" + body.hashCode() : "secret:" + id;
+                return new AlertPayload(key, "需要安全凭据", body);
+            }
+
+            if ("request.done".equals(eventType)) {
+                JSONObject root = new JSONObject(rawJson);
+                JSONObject message = root.optJSONObject("message");
+                if (message == null) return null;
+                if (!"assistant".equals(message.optString("role", ""))) return null;
+                String text = message.optString("text", "").trim();
+                if (text.isEmpty()) return null;
+                String requestId = root.optString("requestId", "").trim();
+                if (requestId.isEmpty()) {
+                    requestId = message.optString("id", "").trim();
+                }
+                String body = truncateSummary(text, MAX_SUMMARY_CHARS);
+                String key = requestId.isEmpty() ? "reply:" + body.hashCode() : "reply:" + requestId;
+                return new AlertPayload(key, "Piko 已回复", body);
             }
         } catch (Exception ignored) {
             return null;
