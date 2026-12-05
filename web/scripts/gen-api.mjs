@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // 正式契约合并进 feat/三端联通 后优先使用；未合并期间用 web/ 里固定的官方快照。
-const official = path.resolve(webRoot, "../docs/api/three-client-v1.openapi.yaml");
+const official = path.resolve(webRoot, "../api/three-client-v1.openapi.yaml");
 const snapshot = path.resolve(webRoot, "openapi/three-client-v1.official.yaml");
 const draft = path.resolve(webRoot, "openapi/three-client-v1.draft.yaml");
 const output = path.resolve(webRoot, "src/api/schema.d.ts");

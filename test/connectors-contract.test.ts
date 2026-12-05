@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
-const CONTRACT = join(process.cwd(), "docs/api/three-client-v1.openapi.yaml");
+const CONTRACT = join(process.cwd(), "api/three-client-v1.openapi.yaml");
 
 function sliceBetween(text: string, start: string, end: string): string {
   const from = text.indexOf(start);
