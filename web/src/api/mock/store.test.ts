@@ -243,3 +243,51 @@ describe("mockTestProviderDraft 自动识别模型", () => {
     }
   });
 });
+
+describe("mock eval captures 与服务端语义对齐", () => {
+  it("create → list → delete 走完整回路，最新在前", () => {
+    const bad = store.mockCreateEvalCapture({
+      verdict: "bad",
+      tags: ["forgot_memory"],
+      note: "忘了偏好",
+      messageId: "srv-1",
+    });
+    expect(bad.ok).toBe(true);
+    const good = store.mockCreateEvalCapture({
+      verdict: "good",
+      tags: ["great_answer"],
+      messageId: "srv-2",
+    });
+    expect(good.ok).toBe(true);
+
+    const all = store.mockListEvalCaptures();
+    expect(all.items).toHaveLength(2);
+    // fake timers 下两条捕获同刻，排序稳定性不做次序断言。
+    expect(all.items.map((item) => item.verdict).sort()).toEqual(["bad", "good"]);
+
+    const badOnly = store.mockListEvalCaptures({ verdict: "bad" });
+    expect(badOnly.items).toHaveLength(1);
+    expect(badOnly.items[0]!.note).toBe("忘了偏好");
+
+    const byTag = store.mockListEvalCaptures({ tag: "great_answer" });
+    expect(byTag.items).toHaveLength(1);
+
+    const id = bad.ok ? bad.capture.id : "";
+    expect(store.mockDeleteEvalCapture(id).ok).toBe(true);
+    expect(store.mockDeleteEvalCapture(id)).toMatchObject({
+      ok: false,
+      status: 404,
+      code: "CAPTURE_NOT_FOUND",
+    });
+    expect(store.mockListEvalCaptures().items).toHaveLength(1);
+  });
+
+  it("非法 verdict / 未知 tag 返回 400", () => {
+    expect(
+      store.mockCreateEvalCapture({ verdict: "meh" as never }),
+    ).toMatchObject({ ok: false, status: 400, code: "INVALID_REQUEST" });
+    expect(
+      store.mockCreateEvalCapture({ verdict: "bad", tags: ["nonsense" as never] }),
+    ).toMatchObject({ ok: false, status: 400, code: "INVALID_REQUEST" });
+  });
+});

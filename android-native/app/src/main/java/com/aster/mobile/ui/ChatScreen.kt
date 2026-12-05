@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -44,6 +46,9 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Star
+import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material.icons.outlined.ThumbDownOffAlt
 import androidx.compose.material.icons.outlined.ViewSidebar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -84,6 +89,7 @@ import com.aster.mobile.net.ApprovalRequestView
 import com.aster.mobile.net.BrowserHandoffView
 import com.aster.mobile.net.LiveStreamSnapshot
 import com.aster.mobile.net.LiveStreamToolSlot
+import com.aster.mobile.net.EVAL_BAD_CASE_TAGS
 import com.aster.mobile.net.PikoSseClient
 import com.aster.mobile.net.QueuedRequest
 import com.aster.mobile.net.SecretInjectionRequestView
@@ -116,6 +122,10 @@ fun ChatScreen(
 
     val grouped = remember(ui.messages) {
         Conversation.groupMessagesWithTrailingTools(ui.messages)
+    }
+    // 助手回复 → 就近用户输入，供评测捕获的 userInput 快照。
+    val promptByAssistantId = remember(ui.messages) {
+        Conversation.assistantPrompts(ui.messages)
     }
 
     // Follow the stream: stay pinned to bottom when new content arrives.
@@ -164,7 +174,7 @@ fun ChatScreen(
                             }
                         }
                         items(grouped, key = { it.message.id }) { entry ->
-                            MessageRow(entry, vm)
+                            MessageRow(entry, vm, promptByAssistantId[entry.message.id])
                         }
                         val live = ui.live
                         if (live != null && (live.running || live.text.isNotBlank() || live.thinking.isNotBlank())) {
@@ -386,14 +396,14 @@ private fun WelcomeHint(modifier: Modifier = Modifier) {
 /* ============================ messages ============================ */
 
 @Composable
-private fun MessageRow(entry: Conversation.GroupedEntry, vm: PikoViewModel) {
+private fun MessageRow(entry: Conversation.GroupedEntry, vm: PikoViewModel, promptText: String?) {
     val item = entry.message
     when {
         // Standalone/orphan tool group → single collapsible capsule (PR #138).
         item.toolName != null -> ToolCallGroupCapsule(entry.trailingTools)
         item.role == "user" -> UserBubble(item, vm)
         item.role == "system" -> SystemCard(item)
-        else -> AssistantCard(item, entry.trailingTools)
+        else -> AssistantCard(item, entry.trailingTools, vm, promptText)
     }
 }
 
@@ -519,7 +529,17 @@ private fun SystemCard(item: ChatItem) {
 }
 
 @Composable
-private fun AssistantCard(item: ChatItem, trailingTools: List<Conversation.ToolCallEntry>) {
+private fun AssistantCard(
+    item: ChatItem,
+    trailingTools: List<Conversation.ToolCallEntry>,
+    vm: PikoViewModel,
+    promptText: String?,
+) {
+    var goldenDone by remember(item.id) { mutableStateOf(false) }
+    var badDone by remember(item.id) { mutableStateOf(false) }
+    var showBadSheet by remember { mutableStateOf(false) }
+    val captureMessageId = Conversation.serverMessageId(item.id)
+
     Column(Modifier.fillMaxWidth()) {
         Surface(
             shape = RoundedCornerShape(16.dp),
@@ -587,11 +607,136 @@ private fun AssistantCard(item: ChatItem, trailingTools: List<Conversation.ToolC
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                 )
+                if (item.status == "complete") {
+                    Spacer(Modifier.width(8.dp))
+                    Icon(
+                        if (goldenDone) Icons.Outlined.Star else Icons.Outlined.StarOutline,
+                        contentDescription = "收入 Golden",
+                        tint = if (goldenDone) Piko.foreground else Piko.textMuted,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                goldenDone = true
+                                vm.captureEval(
+                                    verdict = "good",
+                                    tags = listOf("great_answer"),
+                                    messageId = captureMessageId,
+                                    userInput = promptText,
+                                    assistantOutput = item.text,
+                                )
+                            }
+                            .padding(2.dp),
+                    )
+                    if (goldenDone) {
+                        Text("已收 Golden", color = Piko.textMuted, fontSize = 10.sp)
+                    }
+                    Spacer(Modifier.width(2.dp))
+                    Icon(
+                        Icons.Outlined.ThumbDownOffAlt,
+                        contentDescription = "标记 Bad Case",
+                        tint = if (badDone) Piko.foreground else Piko.textMuted,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .clickable { showBadSheet = true }
+                            .padding(2.dp),
+                    )
+                }
             }
             if (trailingTools.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
                 ToolCallGroupCapsule(trailingTools)
             }
+        }
+    }
+
+    if (showBadSheet) {
+        BadCaseSheet(
+            onDismiss = { showBadSheet = false },
+            onSave = { tags, note ->
+                vm.captureEval(
+                    verdict = "bad",
+                    tags = tags,
+                    note = note,
+                    messageId = captureMessageId,
+                    userInput = promptText,
+                    assistantOutput = item.text,
+                )
+                badDone = true
+                showBadSheet = false
+            },
+        )
+    }
+}
+
+/**
+ * 👎 Bad Case 标记底页：与 web 端同一组 8 个简短标签 chip + 可选一行备注 + 保存。
+ * 单色、无说教文案，保存即关页。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BadCaseSheet(
+    onDismiss: () -> Unit,
+    onSave: (tags: List<String>, note: String) -> Unit,
+) {
+    var selected by remember { mutableStateOf(setOf<String>()) }
+    var note by remember { mutableStateOf("") }
+
+    PikoBottomSheet(onDismissRequest = onDismiss) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            Text("标记 Bad Case", color = Piko.foreground, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(12.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                EVAL_BAD_CASE_TAGS.forEach { (id, label) ->
+                    val active = selected.contains(id)
+                    Surface(
+                        onClick = {
+                            selected = if (active) selected - id else selected + id
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (active) Piko.primary else Piko.chip,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Piko.chipBorder),
+                    ) {
+                        Text(
+                            label,
+                            color = if (active) Piko.primaryForeground else Piko.textSecondary,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(
+                value = note,
+                onValueChange = { note = it },
+                placeholder = {
+                    Text("一句话描述哪里不对（可选）", color = Piko.textMuted, fontSize = 12.sp)
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                textStyle = TextStyle(color = Piko.foreground, fontSize = 13.sp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = Piko.composer,
+                    unfocusedContainerColor = Piko.composer,
+                    focusedBorderColor = Piko.foreground.copy(alpha = 0.4f),
+                    unfocusedBorderColor = Piko.border,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                PikoPillButton("取消", PillStyle.Ghost, onClick = onDismiss)
+                Spacer(Modifier.width(8.dp))
+                PikoPillButton("保存", PillStyle.Primary) {
+                    onSave(selected.toList(), note)
+                }
+            }
+            Spacer(Modifier.height(24.dp))
         }
     }
 }

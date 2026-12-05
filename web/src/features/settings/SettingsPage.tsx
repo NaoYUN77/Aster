@@ -6,6 +6,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  FlaskConical,
   Link2,
   Menu,
   Play,
@@ -42,6 +43,7 @@ import {
 import { useNotificationStore } from "@/store/notifications";
 import { useSoundStore } from "@/store/sound";
 import { useThemeStore, type ThemeMode } from "@/store/theme";
+import { EvalCapturesCard } from "./EvalCapturesCard";
 import { ServerAddressForm } from "./ServerAddressForm";
 
 const SSE_LABEL = {
@@ -630,7 +632,12 @@ export function SettingsPage() {
               </div>
             </Section>
 
-            {/* Card 3: 连接器摘要 */}
+            {/* Card 3: 评测样本（一键 Bad Case / Golden 捕获的摘要与清理） */}
+            <Section icon={<FlaskConical className="size-4" />} title="评测样本">
+              <EvalCapturesCard />
+            </Section>
+
+            {/* Card 4: 连接器摘要 */}
             <Section icon={<Link2 className="size-4" />} title="外部连接器">
               <p className="text-xs leading-relaxed text-text-secondary">
                 {connectedConnectors.length > 0
@@ -648,7 +655,7 @@ export function SettingsPage() {
               </Button>
             </Section>
 
-            {/* Card 4: 工作区与客户端摘要 */}
+            {/* Card 5: 工作区与客户端摘要 */}
             <Section icon={<UserRound className="size-4" />} title="工作区与客户端">
               <dl className="divide-y divide-hairline text-xs">
                 <div className="flex items-center justify-between gap-3 py-2 first:pt-0">

@@ -50,6 +50,12 @@ import type {
   UsageSource,
   UsageSummaryResponse,
 } from "../usage";
+import type {
+  EvalCaptureInput,
+  EvalCaptureRecord,
+  EvalFeedbackTag,
+  EvalVerdict,
+} from "../evals";
 import {
   MOCK_FALLBACK,
   MOCK_OWNER_ID,
@@ -114,6 +120,8 @@ type MockState = {
   /** 多厂商模型配置：env（只读）+ dynamic（可增删改）。 */
   providers: ProviderRecordView[];
   routing: ModelRoutingConfig;
+  /** 一键 Bad Case / Golden 捕获；与服务端 eval-captures JSON 文件同形。 */
+  evalCaptures: EvalCaptureRecord[];
 };
 
 const CONNECTOR_DEFS = [
@@ -464,6 +472,7 @@ function freshState(): MockState {
     connectors: freshConnectors(),
     providers: freshProviders(),
     routing: freshRouting(),
+    evalCaptures: [],
   };
 }
 
@@ -501,6 +510,7 @@ function load(): MockState {
       ) as Record<string, MockConnectorConnection>,
       providers: sanitizeProviders(parsed.providers) ?? freshProviders(),
       routing: sanitizeRouting(parsed.routing) ?? freshRouting(),
+      evalCaptures: Array.isArray(parsed.evalCaptures) ? parsed.evalCaptures : [],
     };
     // 模拟后端重启恢复：未完成的请求置为失败，不自动重放。
     for (const request of state.requests) {
@@ -3198,6 +3208,67 @@ export function mockSetRouting(
     update: { routing: cloneRouting(input), resolved: resolveRouting(input) },
     effective: hasActiveRequest() ? "next_request" : "immediate",
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* 评测捕获（Bad Case / Golden）                                         */
+/* ------------------------------------------------------------------ */
+
+const MOCK_EVAL_TAGS = new Set([
+  "forgot_memory",
+  "wrong_tool",
+  "too_verbose",
+  "too_eager",
+  "looping",
+  "hallucinated",
+  "missed_approval",
+  "lost_after_compaction",
+  "slow_or_expensive",
+  "great_answer",
+  "other",
+]);
+
+export function mockListEvalCaptures(
+  filter: { verdict?: EvalVerdict; tag?: string } = {},
+): { items: EvalCaptureRecord[] } {
+  const items = state.evalCaptures
+    .filter((item) => filter.verdict === undefined || item.verdict === filter.verdict)
+    .filter((item) => filter.tag === undefined
+      || (item.tags ?? []).includes(filter.tag as EvalFeedbackTag))
+    // 与服务端一致：最新在前。
+    .sort((a, b) => b.capturedAt.localeCompare(a.capturedAt));
+  return { items };
+}
+
+export function mockCreateEvalCapture(
+  input: EvalCaptureInput,
+): { ok: true; capture: EvalCaptureRecord } | MockFailure {
+  if (input?.verdict !== "bad" && input?.verdict !== "good") {
+    return fail(400, "INVALID_REQUEST", "verdict must be bad or good");
+  }
+  const tags = input.tags ?? [];
+  if (tags.some((tag) => !MOCK_EVAL_TAGS.has(tag))) {
+    return fail(400, "INVALID_REQUEST", "tags must be known feedback tags");
+  }
+  const capture: EvalCaptureRecord = {
+    ...input,
+    ...(tags.length > 0 ? { tags } : {}),
+    id: `cap_${crypto.randomUUID().replace(/-/g, "")}`,
+    capturedAt: new Date().toISOString(),
+  };
+  state.evalCaptures = [...state.evalCaptures, capture];
+  persist();
+  return { ok: true, capture };
+}
+
+export function mockDeleteEvalCapture(id: string): { ok: true } | MockFailure {
+  const before = state.evalCaptures.length;
+  state.evalCaptures = state.evalCaptures.filter((item) => item.id !== id);
+  if (state.evalCaptures.length === before) {
+    return fail(404, "CAPTURE_NOT_FOUND", "没有找到该捕获");
+  }
+  persist();
+  return { ok: true };
 }
 
 export { MOCK_FALLBACK, MOCK_PRIMARY };

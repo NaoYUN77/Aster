@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,7 +19,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudDone
-import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.Storage
@@ -49,7 +49,6 @@ import com.aster.mobile.net.ModelRoutingResponse
 import com.aster.mobile.net.ProviderModelRef
 import com.aster.mobile.net.ProviderRecordView
 import com.aster.mobile.net.deriveProviderIdentity
-import com.aster.mobile.net.isSecondaryProviderApi
 import com.aster.mobile.net.providerApiLabel
 import com.aster.mobile.state.PikoViewModel
 import com.aster.mobile.ui.theme.Piko
@@ -60,9 +59,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 
-private val PRIMARY_API_IDS = listOf("openai-completions", "openai-responses")
-
-private val SECONDARY_API_IDS = listOf("anthropic-messages", "google-generative-ai")
+/** All four wire protocols — shown as an equal 2×2 grid, nothing behind a fold. */
+private val PROVIDER_API_IDS = listOf(
+    "openai-completions",
+    "openai-responses",
+    "anthropic-messages",
+    "google-generative-ai",
+)
 
 private val ROLE_ROWS = listOf(
     Triple("chat", "主对话", "日常回复"),
@@ -564,7 +567,6 @@ private fun ProviderEditSheet(
     var baseUrl by remember { mutableStateOf(existing?.baseUrl ?: "") }
     var api by remember { mutableStateOf(existing?.defaultApi ?: "openai-completions") }
     var apiKey by remember { mutableStateOf("") }
-    var showAltApis by remember { mutableStateOf(isSecondaryProviderApi(existing?.defaultApi ?: "")) }
     var busy by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<String?>(null) }
     var testOk by remember { mutableStateOf(false) }
@@ -622,50 +624,36 @@ private fun ProviderEditSheet(
 
             Text("接口格式", color = Piko.textMuted, fontSize = 11.5.sp)
             Spacer(Modifier.height(6.dp))
-            SegmentedCapsule(
-                options = PRIMARY_API_IDS.map { providerApiLabel(it) },
-                selected = PRIMARY_API_IDS.indexOf(api),
-                onSelect = { api = PRIMARY_API_IDS[it] },
-            )
-            Spacer(Modifier.height(6.dp))
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { showAltApis = !showAltApis }
-                    .padding(horizontal = 2.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("其他格式", color = Piko.textSecondary, fontSize = 12.sp)
-                if (isSecondaryProviderApi(api)) {
-                    Spacer(Modifier.width(6.dp))
-                    MiniChip(providerApiLabel(api))
-                }
-                Spacer(Modifier.weight(1f))
-                Icon(
-                    if (showAltApis) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                    null,
-                    tint = Piko.textMuted,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-            if (showAltApis) {
-                Spacer(Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SECONDARY_API_IDS.forEach { alt ->
-                        val selected = api == alt
-                        Surface(
-                            onClick = { api = alt },
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (selected) Piko.primary else Piko.chip,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Piko.chipBorder),
-                        ) {
-                            Text(
-                                providerApiLabel(alt),
-                                color = if (selected) Piko.primaryForeground else Piko.foreground,
-                                fontSize = 11.5.sp,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PROVIDER_API_IDS.chunked(2).forEach { row ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        row.forEach { apiId ->
+                            val selected = api == apiId
+                            Surface(
+                                onClick = { api = apiId },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) Piko.primary else Piko.chip,
+                                border = androidx.compose.foundation.BorderStroke(
+                                    1.dp,
+                                    if (selected) Piko.primary else Piko.chipBorder,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(vertical = 11.dp),
+                                ) {
+                                    Text(
+                                        providerApiLabel(apiId),
+                                        color = if (selected) Piko.primaryForeground else Piko.foreground,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
                         }
                     }
                 }

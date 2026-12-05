@@ -18,10 +18,6 @@ fun providerApiLabel(api: String): String = when (api) {
     else -> api
 }
 
-/** APIs that live behind the collapsed "其他格式" fold in the edit sheet. */
-fun isSecondaryProviderApi(api: String): Boolean =
-    api == "anthropic-messages" || api == "google-generative-ai"
-
 private const val PROVIDER_ID_MAX = 24
 
 /**

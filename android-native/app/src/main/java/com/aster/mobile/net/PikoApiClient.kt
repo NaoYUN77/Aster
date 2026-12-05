@@ -429,6 +429,30 @@ class PikoApiClient(
     suspend fun updateModelRouting(jsonBody: String): ModelRoutingResponse =
         decode(put("/api/v1/model-routing", jsonBody))
 
+    /* ---------------- eval captures ---------------- */
+
+    suspend fun listEvalCaptures(verdict: String? = null, tag: String? = null): EvalCapturesResponse {
+        val query = buildString {
+            var sep = "?"
+            if (!verdict.isNullOrBlank()) {
+                append(sep).append("verdict=").append(enc(verdict))
+                sep = "&"
+            }
+            if (!tag.isNullOrBlank()) {
+                append(sep).append("tag=").append(enc(tag))
+            }
+        }
+        return decode(get("/api/v1/evals/captures$query"))
+    }
+
+    /** Caller builds the JSON body ({verdict,tags,note,messageId,…}) — the wire is stable. */
+    suspend fun createEvalCapture(jsonBody: String): EvalCaptureCreateResponse =
+        decode(post("/api/v1/evals/captures", jsonBody))
+
+    suspend fun deleteEvalCapture(id: String) {
+        delete("/api/v1/evals/captures/${enc(id)}")
+    }
+
     /* ---------------- automations (workbench) ---------------- */
 
     suspend fun getAutomations(): AutomationsResponse = decode(get("/api/v1/automations"))

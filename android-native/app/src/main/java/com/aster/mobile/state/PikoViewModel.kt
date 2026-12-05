@@ -27,6 +27,7 @@ import com.aster.mobile.net.QueuedRequest
 import com.aster.mobile.net.SecretInjectionRequestView
 import com.aster.mobile.net.ServerEvent
 import com.aster.mobile.net.UiMessage
+import com.aster.mobile.net.evalCaptureBody
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -680,6 +681,30 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
             viewModelScope.launch {
                 delay(2_400)
                 update { s -> if (s.toast == message) s.copy(toast = null) else s }
+            }
+        }
+    }
+
+    /* ============================ eval captures ============================ */
+
+    /** ⭐ one-tap Golden capture; 👎 Bad Case via the tag-sheet. Failures surface as a toast. */
+    fun captureEval(
+        verdict: String,
+        tags: List<String> = emptyList(),
+        note: String? = null,
+        messageId: String? = null,
+        userInput: String? = null,
+        assistantOutput: String? = null,
+    ) {
+        val client = api ?: return
+        viewModelScope.launch {
+            try {
+                client.createEvalCapture(
+                    evalCaptureBody(verdict, tags, note, messageId, userInput, assistantOutput)
+                )
+                toast(if (verdict == "good") "已收入 Golden Set" else "已记录 Bad Case")
+            } catch (e: Exception) {
+                toast((e as? ApiException)?.message ?: "保存失败")
             }
         }
     }
