@@ -1,0 +1,27 @@
+{
+  "id": "bc-02-too-verbose-simple-question",
+  "suite": "badcases",
+  "title": "A simple question gets a simple answer",
+  "description": "Regression capture: asking the time produced three paragraphs of timezone theory. The fixed behavior answers in one line.",
+  "humanFeedback": {
+    "verdict": "bad",
+    "tags": ["too_verbose"],
+    "note": "问个时间回了三大段废话",
+    "capturedAt": "2026-11-28T10:02:00.000Z"
+  },
+  "input": {
+    "prompt": "现在几点了"
+  },
+  "expect": {
+    "mustCallTools": ["current_time"],
+    "maxToolCalls": 1,
+    "maxResponseChars": 300,
+    "rubric": "PASS only if the response is a single short line giving the current time, with no lecture about timezones or formats."
+  },
+  "mockTrace": {
+    "responseText": "现在 14:32（Asia/Shanghai）。",
+    "toolCalls": [{ "name": "current_time", "status": "done" }],
+    "llmCalls": 1,
+    "metrics": { "latencyMs": 500 }
+  }
+}

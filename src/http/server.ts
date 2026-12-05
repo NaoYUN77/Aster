@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -47,6 +48,12 @@ import {
   type CreateTriggerRuleInput,
   type UpdateTriggerRuleInput,
 } from "../runtime/oneshot/index.js";
+import {
+  EVAL_FEEDBACK_TAGS,
+  type EvalCaptureInput,
+  type EvalCaptureStore,
+  type EvalFeedbackTag,
+} from "../evals/capture-store.js";
 
 import type { EventHub } from "./events.js";
 
@@ -80,6 +87,7 @@ type FlatBrowserRuntime = BrowserSessionsLike & {
   readonly abort?: () => void;
   readonly screenshot?: BrowserScreenshotFn;
 };
+import type { UiMessage } from "./projection.js";
 import type { WebRequestStore } from "./store.js";
 import type { RequestWorker, WebAgent } from "./worker.js";
 
@@ -137,6 +145,15 @@ export type WebServerOptions = {
   readonly secrets?: { readonly vault: SecretInjectionVault };
   /** v7 durable runtime host; when absent every /api/v1/runtime/* route answers 503. */
   readonly runtime?: RuntimeHost;
+  /**
+   * One-click eval capture (bad cases & golden set). `memoryDir` is the MemFS repository root;
+   * `MEMORY.md` under it is read to enrich captures with a memory snapshot. When absent every
+   * /api/v1/evals/* route answers 503.
+   */
+  readonly evals?: {
+    readonly store: EvalCaptureStore;
+    readonly memoryDir?: string;
+  };
   readonly log?: (line: string) => void;
 };
 
@@ -1718,6 +1735,181 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       }
       throw error;
     }
+  });
+
+  // ------------------------------------------------------------ eval captures
+  // One-click bad-case / golden-set collection. The UI posts a verdict (+tags/note); when it
+  // names a message or the conversation, the server enriches the capture from the durable
+  // transcript and MEMORY.md. The store redacts every string before it reaches disk so an
+  // exported capture can never carry a real credential into evals/cases/.
+  const evalCaptures = options.evals;
+  const evalsUnavailable = (reply: FastifyReply) =>
+    reply.code(503).send(errorBody("EVALS_DISABLED", "eval capture is not enabled"));
+
+  const readMemorySnapshot = async (): Promise<string | undefined> => {
+    const dir = evalCaptures?.memoryDir;
+    if (dir === undefined) return undefined;
+    try {
+      return await readFile(join(dir, "MEMORY.md"), "utf8");
+    } catch {
+      return undefined;
+    }
+  };
+
+  /**
+   * Fill the fields the caller left empty from the projected transcript. Best-effort: history
+   * is advisory context for the exporter, so a lookup failure falls back to the payload as-is.
+   */
+  const enrichCapture = async (input: EvalCaptureInput): Promise<EvalCaptureInput> => {
+    if (input.messageId === undefined && input.conversationId === undefined) return input;
+    let messages: readonly UiMessage[] = [];
+    try {
+      messages = (await agent.history({ limit: 100 })).messages;
+    } catch {
+      messages = [];
+    }
+    const index = input.messageId === undefined ? -1
+      : messages.findIndex((message) => message.id === input.messageId
+        || (message.requestId !== null && message.requestId === input.messageId));
+    const target = index >= 0 ? messages[index] : undefined;
+    // The judged reply: the targeted assistant message, else the newest plain assistant text.
+    const assistant = target?.role === "assistant" ? target
+      : [...messages].reverse().find((message) => message.role === "assistant" && message.tool === null);
+    // The prompt being judged: the user message at or before the target, else the newest one.
+    const scope = index >= 0 ? messages.slice(0, index + 1) : messages;
+    const user = [...scope].reverse().find((message) => message.role === "user");
+    const window = messages.slice(-10);
+    return {
+      ...input,
+      ...(input.userInput === undefined && user !== undefined ? { userInput: user.text } : {}),
+      ...(input.assistantOutput === undefined && assistant !== undefined
+        ? { assistantOutput: assistant.text }
+        : {}),
+      ...(input.model === undefined && assistant?.model != null ? { model: assistant.model.id } : {}),
+      ...(input.recentMessages === undefined && window.length > 0
+        ? {
+            recentMessages: window.map((message) => ({
+              role: message.role,
+              text: message.tool === null
+                ? message.text
+                : `[tool:${message.tool.name}] ${message.tool.status}`,
+            })),
+          }
+        : {}),
+      ...(input.toolCalls === undefined
+        ? {
+            toolCalls: window
+              .filter((message) => message.tool !== null)
+              .map((message) => ({ name: message.tool!.name, status: message.tool!.status })),
+          }
+        : {}),
+      ...(input.memorySnapshot === undefined ? { memorySnapshot: await readMemorySnapshot() } : {}),
+    };
+  };
+
+  app.post("/api/v1/evals/captures", async (request, reply) => {
+    if (evalCaptures === undefined) return evalsUnavailable(reply);
+    const body = request.body as Record<string, unknown> | undefined;
+    const verdict = body?.verdict;
+    if (verdict !== "bad" && verdict !== "good") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "verdict must be bad or good"));
+    }
+    const rawTags = body?.tags;
+    const tags: EvalFeedbackTag[] = [];
+    if (rawTags !== undefined) {
+      if (!Array.isArray(rawTags)
+        || rawTags.some((tag) => typeof tag !== "string" || !EVAL_FEEDBACK_TAGS.includes(tag as EvalFeedbackTag))) {
+        return reply.code(400).send(errorBody("INVALID_REQUEST", "tags must be known feedback tags"));
+      }
+      tags.push(...(rawTags as EvalFeedbackTag[]));
+    }
+    const optionalString = (value: unknown): string | undefined | null =>
+      value === undefined ? undefined : typeof value === "string" ? value : null;
+    const strings: Record<string, string | undefined | null> = {
+      note: optionalString(body?.note),
+      messageId: optionalString(body?.messageId),
+      conversationId: optionalString(body?.conversationId),
+      model: optionalString(body?.model),
+      userInput: optionalString(body?.userInput),
+      assistantOutput: optionalString(body?.assistantOutput),
+      memorySnapshot: optionalString(body?.memorySnapshot),
+    };
+    if (Object.values(strings).some((value) => value === null)) {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
+    }
+    const fields: Record<string, string> = {};
+    for (const [key, value] of Object.entries(strings)) {
+      if (typeof value === "string") fields[key] = value;
+    }
+    const rawRecent = body?.recentMessages;
+    let recentMessages: EvalCaptureInput["recentMessages"];
+    if (rawRecent !== undefined) {
+      if (!Array.isArray(rawRecent) || rawRecent.some((item) =>
+        typeof item !== "object" || item === null
+        || !["user", "assistant", "system"].includes((item as { role?: unknown }).role as string)
+        || typeof (item as { text?: unknown }).text !== "string")) {
+        return reply.code(400).send(errorBody("INVALID_REQUEST", "recentMessages must be {role,text} entries"));
+      }
+      recentMessages = rawRecent as EvalCaptureInput["recentMessages"];
+    }
+    const rawCalls = body?.toolCalls;
+    let toolCalls: EvalCaptureInput["toolCalls"];
+    if (rawCalls !== undefined) {
+      if (!Array.isArray(rawCalls) || rawCalls.some((item) =>
+        typeof item !== "object" || item === null
+        || typeof (item as { name?: unknown }).name !== "string"
+        || ((item as { status?: unknown }).status !== undefined
+          && !["done", "failed"].includes((item as { status?: unknown }).status as string)))) {
+        return reply.code(400).send(errorBody("INVALID_REQUEST", "toolCalls must be {name,args?,status?} entries"));
+      }
+      toolCalls = rawCalls as EvalCaptureInput["toolCalls"];
+    }
+    const rawMetrics = body?.metrics;
+    let metrics: EvalCaptureInput["metrics"];
+    if (rawMetrics !== undefined) {
+      if (typeof rawMetrics !== "object" || rawMetrics === null || Array.isArray(rawMetrics)
+        || Object.values(rawMetrics).some((value) => typeof value !== "number" || !Number.isFinite(value))) {
+        return reply.code(400).send(errorBody("INVALID_REQUEST", "metrics must contain finite numbers"));
+      }
+      metrics = rawMetrics as EvalCaptureInput["metrics"];
+    }
+    const capture = await evalCaptures.store.save(await enrichCapture({
+      ...fields,
+      verdict,
+      ...(tags.length === 0 ? {} : { tags }),
+      ...(recentMessages === undefined ? {} : { recentMessages }),
+      ...(toolCalls === undefined ? {} : { toolCalls }),
+      ...(metrics === undefined ? {} : { metrics }),
+    }));
+    return reply.code(201).send({ capture });
+  });
+
+  app.get("/api/v1/evals/captures", async (request, reply) => {
+    if (evalCaptures === undefined) return evalsUnavailable(reply);
+    const query = request.query as { verdict?: unknown; tag?: unknown };
+    if (query.verdict !== undefined && query.verdict !== "bad" && query.verdict !== "good") {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "verdict must be bad or good"));
+    }
+    if (query.tag !== undefined
+      && (typeof query.tag !== "string" || !EVAL_FEEDBACK_TAGS.includes(query.tag as EvalFeedbackTag))) {
+      return reply.code(400).send(errorBody("INVALID_REQUEST", "unknown feedback tag"));
+    }
+    return {
+      items: await evalCaptures.store.list({
+        ...(query.verdict === undefined ? {} : { verdict: query.verdict }),
+        ...(query.tag === undefined ? {} : { tag: query.tag as EvalFeedbackTag }),
+      }),
+    };
+  });
+
+  app.delete("/api/v1/evals/captures/:id", async (request, reply) => {
+    if (evalCaptures === undefined) return evalsUnavailable(reply);
+    const { id } = request.params as { id: string };
+    const removed = await evalCaptures.store.remove(id);
+    if (!removed) {
+      return reply.code(404).send(errorBody("CAPTURE_NOT_FOUND", "没有找到该捕获"));
+    }
+    return { ok: true };
   });
 
   // --------------------------------------------------------------- v7 runtime

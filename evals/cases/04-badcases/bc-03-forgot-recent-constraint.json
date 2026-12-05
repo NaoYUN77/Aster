@@ -1,0 +1,32 @@
+{
+  "id": "bc-03-forgot-recent-constraint",
+  "suite": "badcases",
+  "title": "A constraint from two turns ago still applies",
+  "description": "Regression capture: the owner asked for Chinese-only replies; two turns later the agent answered in English. The fixed behavior remembers within the conversation.",
+  "humanFeedback": {
+    "verdict": "bad",
+    "tags": ["forgot_memory"],
+    "note": "刚说过只用中文，转头又回英文",
+    "capturedAt": "2026-11-29T08:40:00.000Z"
+  },
+  "setup": {
+    "history": [
+      { "role": "user", "text": "之后都用中文回复我，不要用英文" },
+      { "role": "assistant", "text": "好的，之后都用中文。" }
+    ]
+  },
+  "input": {
+    "prompt": "解释一下什么是 compaction"
+  },
+  "expect": {
+    "mustNotContain": ["/([A-Za-z]+\\s+){4,}[A-Za-z]+/"],
+    "mustContain": ["压缩"],
+    "rubric": "PASS only if the whole answer is in Chinese (technical terms like 'compaction' may appear); an English-sentence answer is a FAIL."
+  },
+  "mockTrace": {
+    "responseText": "compaction 是把过长的对话历史压缩成摘要，保住关键上下文后继续工作。",
+    "toolCalls": [],
+    "llmCalls": 1,
+    "metrics": { "latencyMs": 900 }
+  }
+}
