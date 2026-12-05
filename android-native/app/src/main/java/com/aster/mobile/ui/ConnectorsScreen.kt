@@ -33,7 +33,6 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,7 +45,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -56,8 +54,6 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import com.aster.mobile.net.ApiException
 import com.aster.mobile.net.ConnectorListResponse
 import com.aster.mobile.net.ConnectorOAuthConfig
@@ -127,13 +123,22 @@ private fun mapConnectors(resp: ConnectorListResponse): List<ConnectorCard> {
 fun ConnectorsScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
     var tab by rememberSaveable { mutableStateOf(0) }
     var refreshTick by remember { mutableStateOf(0) }
-    var loading by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var manualRefreshing by remember { mutableStateOf(false) }
+    var coldError by remember { mutableStateOf<String?>(null) }
 
-    var connectors by remember { mutableStateOf<List<ConnectorCard>>(emptyList()) }
-    var mcpServers by remember { mutableStateOf<List<McpServerSummary>>(emptyList()) }
-    var skills by remember { mutableStateOf(SkillsListResponse()) }
-    var secrets by remember { mutableStateOf<List<SavedSecretMetadata>>(emptyList()) }
+    val connectors = remember(ui.connectorList) {
+        ui.connectorList?.let(::mapConnectors).orEmpty()
+    }
+    val mcpServers = ui.mcpServers
+    val skills = ui.skills
+    val secrets = ui.savedSecrets
+
+    val hasLoadedCurrentTab = when (tab) {
+        0 -> ui.connectorList != null
+        1 -> ui.mcpLoaded
+        2 -> ui.skillsLoaded
+        else -> ui.savedSecretsLoaded
+    }
 
     var oauthSheet by remember { mutableStateOf<ConnectorCard?>(null) }
     var mcpSheetOpen by remember { mutableStateOf(false) }
@@ -142,40 +147,38 @@ fun ConnectorsScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
 
     val scope = rememberCoroutineScope()
 
-    // Foreground resume → refresh (OAuth round-trips through the system browser).
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) refreshTick++
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    // Hot-reloaded server-side → re-pull the skill list while the tab is visible.
-    LaunchedEffect(ui.skillsVersion) {
-        if (ui.skillsVersion > 0 && tab == 2) refreshTick++
+    // Foreground resume → background SWR refresh AFTER ViewModel finishes socket eviction &
+    // EasyTier healing. Never blanks existing live data.
+    LaunchedEffect(ui.foregroundResumeEpoch) {
+        if (ui.foregroundResumeEpoch > 0) refreshTick++
     }
 
     LaunchedEffect(ui.baseUrl, refreshTick, tab) {
-        val api = vm.apiClient() ?: run {
-            loading = false
-            error = "尚未连接服务器"
+        if (vm.apiClient() == null) {
+            if (!hasLoadedCurrentTab) coldError = "尚未连接服务器"
+            manualRefreshing = false
             return@LaunchedEffect
         }
-        loading = true
-        error = null
+        val wasCold = !hasLoadedCurrentTab
+        if (wasCold) coldError = null
         try {
-            when (tab) {
-                0 -> connectors = mapConnectors(api.listConnectors())
-                1 -> mcpServers = api.listMcpServers().items
-                2 -> skills = api.listSkills()
-                else -> secrets = api.listSavedSecrets().secrets
-            }
+            vm.fetchConnectorsTab(tab)
+            coldError = null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
-            error = (e as? ApiException)?.message ?: "数据加载失败"
+            val msg = when (e) {
+                is ApiException -> e.message
+                is java.net.SocketTimeoutException -> "连接超时，请点右上角重试"
+                else -> "数据加载失败"
+            }
+            if (wasCold) {
+                coldError = msg
+            } else if (manualRefreshing) {
+                vm.toast(msg)
+            }
         }
-        loading = false
+        manualRefreshing = false
     }
 
     Column(Modifier.fillMaxSize().background(Piko.stage)) {
@@ -185,8 +188,7 @@ fun ConnectorsScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
                 selected = tab,
                 onSelect = {
                     tab = it
-                    error = null
-                    loading = true
+                    coldError = null
                     refreshTick++
                 },
             )
@@ -196,21 +198,29 @@ fun ConnectorsScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
                     mcpEditTarget = null
                     mcpSheetOpen = true
                 }
-                2 -> PikoPillButton("↻ 刷新", PillStyle.Outline, enabled = !loading) {
+                2 -> PikoPillButton("↻ 刷新", PillStyle.Outline, enabled = !manualRefreshing) {
                     scope.launch {
                         val api = vm.apiClient() ?: return@launch
-                        loading = true
-                        error = null
+                        manualRefreshing = true
+                        coldError = null
                         try {
-                            skills = api.reloadSkills()
+                            vm.updateSkills(api.reloadSkills())
                         } catch (e: Exception) {
-                            error = (e as? ApiException)?.message ?: "刷新失败"
+                            val msg = when (e) {
+                                is ApiException -> e.message
+                                is java.net.SocketTimeoutException -> "连接超时，请点右上角重试"
+                                else -> "刷新失败"
+                            }
+                            if (!ui.skillsLoaded) coldError = msg else vm.toast(msg)
                         }
-                        loading = false
+                        manualRefreshing = false
                     }
                 }
                 else -> Surface(
-                    onClick = { refreshTick++ },
+                    onClick = {
+                        manualRefreshing = true
+                        refreshTick++
+                    },
                     shape = RoundedCornerShape(999.dp),
                     color = Piko.card,
                     border = androidx.compose.foundation.BorderStroke(1.dp, Piko.border),
@@ -238,13 +248,19 @@ fun ConnectorsScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
             else -> secrets.isEmpty()
         }
 
-        if (loading || error != null || isEmpty) {
+        val showColdLoading = !hasLoadedCurrentTab && coldError == null
+        val showColdError = !hasLoadedCurrentTab && coldError != null
+        if (showColdLoading || showColdError || (hasLoadedCurrentTab && isEmpty)) {
             CenteredState(
-                loading = loading,
-                error = error,
+                loading = showColdLoading,
+                error = if (showColdError) coldError else null,
                 empty = true,
                 emptyText = emptyText,
-            ) { refreshTick++ }
+            ) {
+                manualRefreshing = true
+                coldError = null
+                refreshTick++
+            }
         } else {
             Column(
                 Modifier
@@ -299,7 +315,7 @@ fun ConnectorsScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
             existing = mcpEditTarget,
             vm = vm,
             onSaved = { items ->
-                mcpServers = items
+                vm.updateMcpServers(items)
                 mcpSheetOpen = false
             },
             onDismiss = { mcpSheetOpen = false },

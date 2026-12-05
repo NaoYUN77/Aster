@@ -285,20 +285,36 @@ private fun AppearanceAndAlertsCard(vm: PikoViewModel, ui: PikoViewModel.UiState
             Column(Modifier.weight(1f)) {
                 Text("后台常驻保活", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 Text(
-                    "切后台后保持实时连接与通知送达",
+                    "保持 EasyTier 内网与 SSE 24/7 实时在线，提醒秒级送达",
                     color = Piko.textMuted, fontSize = 11.sp,
                 )
             }
             PikoSwitch(checked = ui.keepAliveEnabled, onToggle = { vm.setKeepAliveEnabled(!ui.keepAliveEnabled) })
         }
         Spacer(Modifier.height(12.dp))
+        val ignoringBatteryOpt = remember(ui.foregroundResumeEpoch) {
+            runCatching {
+                val pm = ctx.getSystemService(PowerManager::class.java)
+                pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+            }.getOrDefault(false)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                Text("系统通知权限", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.width(8.dp))
-                MiniChip(if (ui.notificationsGranted) "已开启" else "未授权")
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("忽略电池优化", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.width(8.dp))
+                    MiniChip(if (ignoringBatteryOpt) "已忽略" else "未开启")
+                }
+                Text(
+                    "防止系统休眠冻结 EasyTier 隧道与后台通知",
+                    color = Piko.textMuted, fontSize = 11.sp,
+                )
             }
-            PikoPillButton("电池白名单", PillStyle.Outline) {
+            Spacer(Modifier.width(8.dp))
+            PikoPillButton(
+                if (ignoringBatteryOpt) "已配置" else "去开启",
+                PillStyle.Outline,
+            ) {
                 runCatching {
                     val pm = ctx.getSystemService(PowerManager::class.java)
                     if (pm?.isIgnoringBatteryOptimizations(ctx.packageName) != true) {
@@ -312,6 +328,14 @@ private fun AppearanceAndAlertsCard(vm: PikoViewModel, ui: PikoViewModel.UiState
                         vm.toast("已在电池白名单中")
                     }
                 }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                Text("系统通知权限", color = Piko.foreground, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.width(8.dp))
+                MiniChip(if (ui.notificationsGranted) "已开启" else "未授权")
             }
         }
     }

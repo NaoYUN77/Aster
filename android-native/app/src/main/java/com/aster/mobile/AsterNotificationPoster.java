@@ -58,7 +58,7 @@ public final class AsterNotificationPoster {
 
         String channelId = muted ? CHANNEL_ALERTS_SILENT : CHANNEL_ALERTS_V2;
         NotificationCompat.Builder builder = new NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(context.getApplicationInfo().icon)
+            .setSmallIcon(R.drawable.ic_stat_piko)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
@@ -85,7 +85,7 @@ public final class AsterNotificationPoster {
         if (manager.getNotificationChannel(CHANNEL_ALERTS_V2) == null) {
             NotificationChannel alerts = new NotificationChannel(
                 CHANNEL_ALERTS_V2,
-                "Aster 提醒",
+                "Piko 提醒",
                 NotificationManager.IMPORTANCE_HIGH
             );
             alerts.setDescription("敏感操作审批、定时提醒与后台任务通知");
@@ -103,7 +103,7 @@ public final class AsterNotificationPoster {
         if (manager.getNotificationChannel(CHANNEL_ALERTS_SILENT) == null) {
             NotificationChannel silent = new NotificationChannel(
                 CHANNEL_ALERTS_SILENT,
-                "Aster 静音提醒",
+                "Piko 静音提醒",
                 NotificationManager.IMPORTANCE_DEFAULT
             );
             silent.setDescription("静音模式下的系统通知");
