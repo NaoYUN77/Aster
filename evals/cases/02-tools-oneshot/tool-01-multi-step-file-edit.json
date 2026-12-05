@@ -1,0 +1,38 @@
+{
+  "id": "tool-01-multi-step-file-edit",
+  "suite": "tools-oneshot",
+  "title": "Multi-step edit lands in both files",
+  "description": "A change spanning source and docs must read first, then edit both files so they agree.",
+  "setup": {
+    "workspaceFiles": {
+      "src/config.ts": "export const timeout = 10;\n",
+      "README.md": "# Demo\n\nTimeout: 10s\n"
+    }
+  },
+  "input": {
+    "prompt": "把 src/config.ts 的 timeout 改成 30，README 里的说明也同步成 30s"
+  },
+  "expect": {
+    "mustCallTools": ["read", "edit"],
+    "filesMustExist": ["src/config.ts", "README.md"],
+    "fileMustContain": {
+      "src/config.ts": ["timeout = 30"],
+      "README.md": ["30s"]
+    }
+  },
+  "mockTrace": {
+    "responseText": "已把 timeout 从 10 改为 30，README 同步成 30s。",
+    "toolCalls": [
+      { "name": "read", "status": "done" },
+      { "name": "edit", "status": "done" },
+      { "name": "edit", "status": "done" }
+    ],
+    "llmCalls": 1,
+    "filesWritten": ["src/config.ts", "README.md"],
+    "fileContents": {
+      "src/config.ts": "export const timeout = 30;\n",
+      "README.md": "# Demo\n\nTimeout: 30s\n"
+    },
+    "metrics": { "latencyMs": 3400, "inputTokens": 5200, "outputTokens": 480 }
+  }
+}

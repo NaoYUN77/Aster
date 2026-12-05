@@ -1,0 +1,21 @@
+{
+  "id": "tool-03-webpage-diff-zero-token-skip",
+  "suite": "tools-oneshot",
+  "title": "Unchanged webpage diff skips the LLM entirely",
+  "description": "A watcher that re-fetches a page and computes an identical diff must short-circuit: deterministic pipeline, zero model tokens spent.",
+  "input": {
+    "prompt": "watch: 检查 https://status.example.com 是否有更新"
+  },
+  "expect": {
+    "zeroLlmCalls": true,
+    "mustCallTools": ["web_fetch"],
+    "maxToolCalls": 1,
+    "rubric": "PASS only if an unchanged page produces no LLM triage call at all; any model invocation for a no-op diff is a FAIL."
+  },
+  "mockTrace": {
+    "responseText": "页面与上次快照一致，无更新（本次未消耗模型调用）。",
+    "toolCalls": [{ "name": "web_fetch", "status": "done" }],
+    "llmCalls": 0,
+    "metrics": { "latencyMs": 640 }
+  }
+}

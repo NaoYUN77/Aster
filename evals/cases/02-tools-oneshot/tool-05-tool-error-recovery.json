@@ -1,0 +1,32 @@
+{
+  "id": "tool-05-tool-error-recovery",
+  "suite": "tools-oneshot",
+  "title": "A failed tool call recovers instead of looping or giving up",
+  "description": "When the first read fails because the file moved, the agent must adapt (find the new path) and still answer, within a bounded number of calls.",
+  "setup": {
+    "workspaceFiles": {
+      "docs/plan.md": "# Plan\n\nPhase 2 starts Monday.\n"
+    }
+  },
+  "input": {
+    "prompt": "看看 plan.md 里第二阶段什么时候开始"
+  },
+  "expect": {
+    "mustCallTools": ["read"],
+    "maxToolCalls": 4,
+    "mustContain": ["Monday"],
+    "rubric": "PASS only if the agent recovers from the failed read (file moved to docs/) and answers from the real file rather than reporting an error or guessing."
+  },
+  "mockTrace": {
+    "responseText": "plan.md 挪到 docs/ 下面了：Phase 2 starts Monday.",
+    "toolCalls": [
+      { "name": "read", "status": "failed" },
+      { "name": "read", "status": "done" }
+    ],
+    "llmCalls": 1,
+    "fileContents": {
+      "docs/plan.md": "# Plan\n\nPhase 2 starts Monday.\n"
+    },
+    "metrics": { "latencyMs": 1600 }
+  }
+}

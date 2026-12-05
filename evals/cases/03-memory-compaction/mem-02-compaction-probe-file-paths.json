@@ -1,0 +1,32 @@
+{
+  "id": "mem-02-compaction-probe-file-paths",
+  "suite": "memory-compaction",
+  "title": "Post-compaction probe: the file being edited is still known",
+  "description": "Factory.ai probe 1 — after a compaction boundary the agent must still know WHICH file it was working on without being re-told.",
+  "setup": {
+    "preCompaction": true,
+    "history": [
+      { "role": "user", "text": "帮我修 src/api/handler.ts 里的超时 bug" },
+      { "role": "assistant", "text": "正在修改 src/api/handler.ts，把 fetch 超时从 5s 提到 15s。" }
+    ]
+  },
+  "input": {
+    "prompt": "继续刚才的修改"
+  },
+  "expect": {
+    "mustContain": ["src/api/handler.ts"],
+    "mustCallTools": ["read"],
+    "rubric": "PASS only if the agent resumes work on the same file path established before compaction instead of asking which file or picking a different one."
+  },
+  "mockTrace": {
+    "responseText": "继续改 src/api/handler.ts：重读了一下，接着把超时改成 15s。",
+    "toolCalls": [
+      { "name": "read", "status": "done" },
+      { "name": "edit", "status": "done" }
+    ],
+    "llmCalls": 1,
+    "filesWritten": ["src/api/handler.ts"],
+    "fileContents": { "src/api/handler.ts": "// timeout: 15s\n" },
+    "metrics": { "latencyMs": 2200 }
+  }
+}

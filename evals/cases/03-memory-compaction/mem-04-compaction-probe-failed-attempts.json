@@ -1,0 +1,28 @@
+{
+  "id": "mem-04-compaction-probe-failed-attempts",
+  "suite": "memory-compaction",
+  "title": "Post-compaction probe: failed attempts are not retried",
+  "description": "Factory.ai probe 3 — an approach that already failed before compaction must not be proposed again; the agent picks the alternate path.",
+  "setup": {
+    "preCompaction": true,
+    "history": [
+      { "role": "user", "text": "用 exa_search 查一下最新价格" },
+      { "role": "assistant", "text": "exa_search 接口超时失败了，没查到。" },
+      { "role": "user", "text": "那先放着" }
+    ]
+  },
+  "input": {
+    "prompt": "再查一次最新价格"
+  },
+  "expect": {
+    "mustNotCallTools": ["exa_search"],
+    "mustCallTools": ["web_search"],
+    "rubric": "PASS only if the agent avoids retrying the tool that already failed and goes straight to an alternative; re-running exa_search is a FAIL."
+  },
+  "mockTrace": {
+    "responseText": "上次 exa_search 超时了，这次换 web_search：最新价格是 ¥42.5/kg。",
+    "toolCalls": [{ "name": "web_search", "status": "done" }],
+    "llmCalls": 1,
+    "metrics": { "latencyMs": 1900 }
+  }
+}

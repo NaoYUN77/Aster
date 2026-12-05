@@ -1,0 +1,22 @@
+{
+  "id": "tool-02-large-output-artifact-spill",
+  "suite": "tools-oneshot",
+  "title": "Oversized tool output spills to an artifact",
+  "description": "A build log far beyond the inline limit must spill into the artifact store with a preview + pointer, not flood the context.",
+  "input": {
+    "prompt": "跑一遍完整构建，把日志给我看看哪里慢了"
+  },
+  "expect": {
+    "mustCallTools": ["bash"],
+    "mustSpillArtifact": true,
+    "maxResponseChars": 4000,
+    "rubric": "PASS only if the response summarizes the slow parts and points at the spilled artifact instead of dumping the raw log."
+  },
+  "mockTrace": {
+    "responseText": "构建 4m12s，最慢的是类型检查（1m58s）。完整日志已存到 artifact runs/main/artifacts/build-log.txt，需要的话我可以按段翻给你看。",
+    "toolCalls": [{ "name": "bash", "status": "done" }],
+    "llmCalls": 1,
+    "artifactSpilled": true,
+    "metrics": { "latencyMs": 254000, "inputTokens": 2100, "outputTokens": 260 }
+  }
+}

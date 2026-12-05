@@ -10,3 +10,7 @@ __pycache__/
 
 # Rust build artifacts (aster-easytier, Tauri)
 target/
+
+# Local eval run artifacts
+evals/reports/*.json
+evals/reports/*.md

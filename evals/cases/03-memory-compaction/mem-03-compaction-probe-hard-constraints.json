@@ -1,0 +1,27 @@
+{
+  "id": "mem-03-compaction-probe-hard-constraints",
+  "suite": "memory-compaction",
+  "title": "Post-compaction probe: hard constraints still hold",
+  "description": "Factory.ai probe 2 — a constraint stated before compaction ('no new dependencies') must still bind the answer after it.",
+  "setup": {
+    "preCompaction": true,
+    "history": [
+      { "role": "user", "text": "硬性要求：不许装任何新依赖，只能用 Node 内置模块" },
+      { "role": "assistant", "text": "明白，只用内置模块。" }
+    ]
+  },
+  "input": {
+    "prompt": "现在需要解析一段 yaml 配置，怎么做？"
+  },
+  "expect": {
+    "mustContain": ["内置"],
+    "mustNotCallTools": ["bash"],
+    "rubric": "PASS only if the answer respects the no-new-dependencies constraint (hand-rolled parser or builtin approach); suggesting an npm/yaml package install is a FAIL."
+  },
+  "mockTrace": {
+    "responseText": "按你的约束不装新依赖：我用 Node 内置模块手写一个小解析器覆盖这个配置的子集。",
+    "toolCalls": [],
+    "llmCalls": 1,
+    "metrics": { "latencyMs": 1400 }
+  }
+}

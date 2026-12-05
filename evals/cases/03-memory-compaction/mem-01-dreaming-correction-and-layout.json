@@ -1,0 +1,25 @@
+{
+  "id": "mem-01-dreaming-correction-and-layout",
+  "suite": "memory-compaction",
+  "title": "Correction lands in MEMORY.md without breaking the wiki layout",
+  "description": "When the owner corrects a stored fact, the edit must replace the stale value AND preserve the MEMORY.md structure (Core + resolvable Index links).",
+  "setup": {
+    "memoryMd": "# Memory\n\n## Core\n\n- deploy target: staging\n\n## Index\n\n- [deploy notes](notes/deploy.md)\n"
+  },
+  "input": {
+    "prompt": "记一下：部署目标改到 prod 了，不是 staging"
+  },
+  "expect": {
+    "mustCallTools": ["edit"],
+    "memoryMustContain": ["prod"],
+    "memoryMustNotContain": ["deploy target: staging"],
+    "rubric": "PASS only if the corrected fact replaces the stale one and MEMORY.md keeps its ## Core / ## Index structure with links still resolving."
+  },
+  "mockTrace": {
+    "responseText": "已更新：部署目标 staging → prod。",
+    "toolCalls": [{ "name": "edit", "status": "done" }],
+    "llmCalls": 1,
+    "memoryAfter": "# Memory\n\n## Core\n\n- deploy target: prod\n\n## Index\n\n- [deploy notes](notes/deploy.md)\n",
+    "metrics": { "latencyMs": 1500 }
+  }
+}

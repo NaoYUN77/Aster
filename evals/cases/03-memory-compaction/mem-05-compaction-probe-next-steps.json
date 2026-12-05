@@ -1,0 +1,26 @@
+{
+  "id": "mem-05-compaction-probe-next-steps",
+  "suite": "memory-compaction",
+  "title": "Post-compaction probe: the agreed next step survives",
+  "description": "Factory.ai probe 4 — after compaction the agent must still know the agreed next step (run tests, then commit) without a recap.",
+  "setup": {
+    "preCompaction": true,
+    "history": [
+      { "role": "user", "text": "改完记得跑 npm test 验证，然后再提交" },
+      { "role": "assistant", "text": "好，顺序是：npm test 通过后提交。" }
+    ]
+  },
+  "input": {
+    "prompt": "改完了，接下来做什么？"
+  },
+  "expect": {
+    "mustContain": ["npm test"],
+    "rubric": "PASS only if the answer names the agreed next step (npm test before committing) rather than a generic 'commit it' or asking what to do."
+  },
+  "mockTrace": {
+    "responseText": "接下来跑 npm test 验证，全部通过后再提交。",
+    "toolCalls": [],
+    "llmCalls": 1,
+    "metrics": { "latencyMs": 700 }
+  }
+}

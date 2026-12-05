@@ -31,6 +31,7 @@ import { WebHostDelivery } from "./host-delivery.js";
 import { SseEventStore } from "./event-store.js";
 import { EventHub } from "./events.js";
 import { loadOrCreatePairing, printPairingBanner, writeEasytierServerConfig } from "../pairing.js";
+import { EvalCaptureStore } from "../evals/capture-store.js";
 import { createWebServer } from "./server.js";
 import { WebRequestStore } from "./store.js";
 import { RequestWorker } from "./worker.js";
@@ -447,6 +448,10 @@ export async function runWebMode(
           }),
       ...(reminders === undefined ? {} : { reminders }),
       runtime: runtimeHost,
+      evals: {
+        store: new EvalCaptureStore(config.dataDir),
+        ...(memoryFs === undefined ? {} : { memoryDir: memoryFs.directory }),
+      },
     });
     await app.listen({ port: web.port, host: web.host });
     worker.start();
