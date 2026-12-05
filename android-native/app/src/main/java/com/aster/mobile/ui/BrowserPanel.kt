@@ -1,29 +1,34 @@
 package com.aster.mobile.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -42,7 +47,6 @@ import androidx.compose.material.icons.outlined.Mouse
 import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -104,6 +108,15 @@ internal fun browserPrimaryActionLabel(action: BrowserPrimaryAction): String = w
     BrowserPrimaryAction.HAND_BACK_TAKEOVER -> "交回 Agent 接管"
     BrowserPrimaryAction.TAKE_OVER -> "人工接管"
 }
+
+/**
+ * While a handoff is pending the inline handoff card alone owns the browser
+ * surface — showing the docked strip too would render a duplicated top bar
+ * with a duplicated 交回 Agent 接管 button. The strip returns once the handoff
+ * resolves. Pure and unit-tested.
+ */
+internal fun shouldShowDockedBrowserStrip(browserActive: Boolean, hasPendingHandoff: Boolean): Boolean =
+    browserActive && !hasPendingHandoff
 
 private fun modeLabel(connected: Boolean, mode: String): String =
     if (!connected) "启动中" else when (mode) {
@@ -474,10 +487,15 @@ fun LiveStage(
 }
 
 /**
- * `BrowserWindowModal` port — full-screen bottom sheet: drag cue, top control bar
- * (title + status pill + actions + ×), full-width live viewport below.
+ * `BrowserWindowModal` port — true full-screen in-window overlay, NOT a
+ * `ModalBottomSheet`: on Android 15 the Dialog-window sheet opened at a 55%
+ * half-detent, ignored the root Scaffold's `imePadding()` so Gboard buried the
+ * remote keyboard bar, and collapsed back to half-detent when the IME closed.
+ * Rendered inside ChatScreen's root Box it rides the scaffold's imePadding, so
+ * the outer Column shrinks cleanly above Gboard and [RemoteKeyboardBar] sits
+ * pixel-flush on top of it. System Back closes via [BackHandler].
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BrowserWindowSheet(
     vm: PikoViewModel,
@@ -495,12 +513,12 @@ fun BrowserWindowSheet(
     val interactive = pendingHandoff != null || mode == "awaiting_human" || mode == "human_takeover"
     val agentBusy = mode == "agent_running" || mode == "awaiting_human"
     val primaryAction = resolveBrowserPrimaryAction(mode, pendingHandoff != null)
+    val imeVisible = WindowInsets.isImeVisible
 
-    PikoBottomSheet(
-        onDismissRequest = onClose,
-        modifier = Modifier.heightIn(min = 400.dp),
-    ) {
-        Column(Modifier.fillMaxWidth().fillMaxHeight(0.94f)) {
+    BackHandler(onBack = onClose)
+
+    Surface(Modifier.fillMaxSize(), color = Piko.stage) {
+        Column(Modifier.fillMaxSize().background(Piko.stage).statusBarsPadding()) {
             // Minimalist top control bar.
             Row(
                 Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 8.dp),
@@ -557,9 +575,13 @@ fun BrowserWindowSheet(
                 }
             }
 
-            // Action row.
+            // Action row — horizontally scrollable so a pill can never wrap into
+            // a vertical 关/闭/浏/览/器 stack; every label is pinned to one line.
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -589,6 +611,8 @@ fun BrowserWindowSheet(
                             color = Piko.primaryForeground,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
@@ -607,6 +631,8 @@ fun BrowserWindowSheet(
                             color = Piko.destructive,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                     }
@@ -623,31 +649,44 @@ fun BrowserWindowSheet(
                     ) {
                         Icon(Icons.Outlined.CameraAlt, null, tint = Piko.foreground, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("截图", color = Piko.foreground, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            "截图",
+                            color = Piko.foreground,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable(enabled = connected && !agentBusy) {
-                            vm.browserReset()
-                        }
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                ) {
-                    Icon(
-                        Icons.Outlined.DeleteOutline,
-                        null,
-                        tint = if (connected && !agentBusy) Piko.textMuted else Piko.textMuted.copy(alpha = 0.4f),
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        "清空",
-                        color = if (connected && !agentBusy) Piko.textMuted else Piko.textMuted.copy(alpha = 0.4f),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
+                // 清空 is omitted while a handoff is pending — the agent owns the
+                // page then and a dead disabled button is pure clutter.
+                if (pendingHandoff == null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(enabled = connected && !agentBusy) {
+                                vm.browserReset()
+                            }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.DeleteOutline,
+                            null,
+                            tint = if (connected && !agentBusy) Piko.textMuted else Piko.textMuted.copy(alpha = 0.4f),
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "清空",
+                            color = if (connected && !agentBusy) Piko.textMuted else Piko.textMuted.copy(alpha = 0.4f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
                 Surface(
                     onClick = { vm.browserClose(); onClose() },
@@ -661,7 +700,14 @@ fun BrowserWindowSheet(
                     ) {
                         Icon(Icons.Outlined.PowerSettingsNew, null, tint = Piko.destructive, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("关闭浏览器", color = Piko.destructive, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            "关闭",
+                            color = Piko.destructive,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
@@ -715,13 +761,25 @@ fun BrowserWindowSheet(
             // Remote keyboard bar — type into the page / Backspace / Enter.
             if (interactive) {
                 RemoteKeyboardBar(vm)
+            } else {
+                Spacer(
+                    if (imeVisible) {
+                        Modifier.height(12.dp)
+                    } else {
+                        Modifier.navigationBarsPadding().height(12.dp)
+                    },
+                )
             }
-            Spacer(Modifier.height(12.dp))
         }
     }
 }
 
-/** Single-line remote keyboard row pinned above the IME inside the window sheet. */
+/**
+ * Single-line remote keyboard row pinned above the IME inside the window sheet.
+ * The root Scaffold already applies `imePadding()`, so the bar only clears the
+ * gesture-nav strip while the IME is hidden — no wasted gap above Gboard.
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RemoteKeyboardBar(vm: PikoViewModel) {
     var input by remember { mutableStateOf("") }
@@ -734,8 +792,7 @@ private fun RemoteKeyboardBar(vm: PikoViewModel) {
     Row(
         Modifier
             .fillMaxWidth()
-            .imePadding()
-            .navigationBarsPadding()
+            .then(if (WindowInsets.isImeVisible) Modifier else Modifier.navigationBarsPadding())
             .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),

@@ -112,6 +112,7 @@ fun ChatScreen(
     vm: PikoViewModel,
     ui: PikoViewModel.UiState,
     onRequestNotifications: () -> Unit = {},
+    onBrowserFullScreenChange: (Boolean) -> Unit = {},
 ) {
     var showBrowserSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
@@ -128,7 +129,16 @@ fun ChatScreen(
     LaunchedEffect(shouldStreamBrowser) {
         if (shouldStreamBrowser) vm.browserStream.start() else vm.browserStream.stop()
     }
-    DisposableEffect(Unit) { onDispose { vm.browserStream.stop() } }
+    // The browser window is an in-window overlay (not a Dialog sheet) so it can
+    // ride the scaffold's imePadding; while it's open the nav bar hides.
+    val browserOverlayVisible = showBrowserSheet && (browserActive || pendingHandoff != null)
+    LaunchedEffect(browserOverlayVisible) { onBrowserFullScreenChange(browserOverlayVisible) }
+    DisposableEffect(Unit) {
+        onDispose {
+            vm.browserStream.stop()
+            onBrowserFullScreenChange(false)
+        }
+    }
 
     val grouped = remember(ui.messages) {
         Conversation.groupMessagesWithTrailingTools(ui.messages)
@@ -154,96 +164,100 @@ fun ChatScreen(
 
     // imePadding lives on the PikoRoot Scaffold so the composer stays flush with
     // the keyboard without double-counting the bottom navigation bar.
-    Column(Modifier.fillMaxSize().background(Piko.stage)) {
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            Column(Modifier.fillMaxSize()) {
-                // Room for the floating header capsule above the strip/list.
-                Spacer(Modifier.height(50.dp))
-                val browser = ui.browser
-                if (browserActive && browser != null) {
-                    BrowserDockedStrip(
-                        vm = vm,
-                        status = browser,
-                        pendingHandoff = pendingHandoff,
-                        onExpand = { showBrowserSheet = true },
-                    )
-                }
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        if (ui.hasMore) {
-                            item(key = "load-more") {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                                    TextButton(onClick = { vm.loadOlder() }) {
-                                        Text("加载更早", color = Piko.textMuted, fontSize = 12.sp)
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().background(Piko.stage)) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                Column(Modifier.fillMaxSize()) {
+                    // Room for the floating header capsule above the strip/list.
+                    Spacer(Modifier.height(50.dp))
+                    val browser = ui.browser
+                    // While a handoff is pending the inline HandoffCard alone owns
+                    // the browser surface — no duplicated strip + 交回 button on top.
+                    if (browser != null && shouldShowDockedBrowserStrip(browserActive, pendingHandoff != null)) {
+                        BrowserDockedStrip(
+                            vm = vm,
+                            status = browser,
+                            pendingHandoff = pendingHandoff,
+                            onExpand = { showBrowserSheet = true },
+                        )
+                    }
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            if (ui.hasMore) {
+                                item(key = "load-more") {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                                        TextButton(onClick = { vm.loadOlder() }) {
+                                            Text("加载更早", color = Piko.textMuted, fontSize = 12.sp)
+                                        }
                                     }
                                 }
                             }
-                        }
-                        items(grouped, key = { it.message.id }) { entry ->
-                            MessageRow(entry, vm, promptByAssistantId[entry.message.id])
-                        }
-                        val live = ui.live
-                        if (live != null && (live.running || live.text.isNotBlank() || live.thinking.isNotBlank())) {
-                            item(key = "live") {
-                                LiveStreamCard(live, activeModelLabel = ui.models?.current?.label)
+                            items(grouped, key = { it.message.id }) { entry ->
+                                MessageRow(entry, vm, promptByAssistantId[entry.message.id])
+                            }
+                            val live = ui.live
+                            if (live != null && (live.running || live.text.isNotBlank() || live.thinking.isNotBlank())) {
+                                item(key = "live") {
+                                    LiveStreamCard(live, activeModelLabel = ui.models?.current?.label)
+                                }
                             }
                         }
-                    }
-                    if (ui.messages.isEmpty() && ui.live == null) {
-                        WelcomeHint(Modifier.align(Alignment.Center))
+                        if (ui.messages.isEmpty() && ui.live == null) {
+                            WelcomeHint(Modifier.align(Alignment.Center))
+                        }
                     }
                 }
+
+                ChatHeader(
+                    ui = ui,
+                    companionMode = companionMode,
+                    onOpenWorkbench = { showWorkbench = true },
+                )
             }
 
-            ChatHeader(
+            CapsuleSlot(
+                vm,
+                ui,
+                compactHandoff = imeVisible,
+                onExpandBrowser = { showBrowserSheet = true },
+            )
+
+            if (!ui.notificationsGranted && !ui.notifBannerDismissed) {
+                NotificationPromptBanner(
+                    onEnable = onRequestNotifications,
+                    onDismiss = { vm.dismissNotificationBanner() },
+                )
+            }
+
+            Composer(
                 ui = ui,
-                companionMode = companionMode,
-                onOpenWorkbench = { showWorkbench = true },
+                onSend = { text ->
+                    vm.send(text)
+                    focusManager.clearFocus()
+                },
+                onStop = { vm.abortActive() },
+                onModelClick = { showModelSheet = true },
             )
         }
 
-        CapsuleSlot(
-            vm,
-            ui,
-            compactHandoff = imeVisible,
-            onExpandBrowser = { showBrowserSheet = true },
-        )
-
-        if (!ui.notificationsGranted && !ui.notifBannerDismissed) {
-            NotificationPromptBanner(
-                onEnable = onRequestNotifications,
-                onDismiss = { vm.dismissNotificationBanner() },
+        val browserSnapshot = ui.browser
+        if (browserOverlayVisible) {
+            BrowserWindowSheet(
+                vm = vm,
+                status = browserSnapshot ?: BrowserStatusSnapshot(
+                    connected = true,
+                    mode = "awaiting_human",
+                    url = pendingHandoff?.url.orEmpty(),
+                ),
+                pendingHandoff = pendingHandoff,
+                onClose = { showBrowserSheet = false },
             )
         }
-
-        Composer(
-            ui = ui,
-            onSend = { text ->
-                vm.send(text)
-                focusManager.clearFocus()
-            },
-            onStop = { vm.abortActive() },
-            onModelClick = { showModelSheet = true },
-        )
-    }
-
-    val browserSnapshot = ui.browser
-    if (showBrowserSheet && (browserActive || pendingHandoff != null)) {
-        BrowserWindowSheet(
-            vm = vm,
-            status = browserSnapshot ?: BrowserStatusSnapshot(
-                connected = true,
-                mode = "awaiting_human",
-                url = pendingHandoff?.url.orEmpty(),
-            ),
-            pendingHandoff = pendingHandoff,
-            onClose = { showBrowserSheet = false },
-        )
     }
     if (showModelSheet) {
         ModelSheet(ui, onSelect = { vm.selectModel(it) }, onPrimary = { vm.selectPrimaryModel() }, onClose = { showModelSheet = false })
