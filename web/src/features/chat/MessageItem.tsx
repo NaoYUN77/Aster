@@ -7,6 +7,7 @@ import { errorText } from "@/api/errors";
 import { cn } from "@/lib/utils";
 import { formatTime } from "@/lib/time";
 import { DegradedNotice } from "@/features/models/DegradedNotice";
+import { CaptureActions } from "./CaptureActions";
 import { Markdown } from "./Markdown";
 import { ToolCallGroupCapsule, type ToolCallEntry } from "./ToolRow";
 import type { DisplayMessage } from "./use-display-messages";
@@ -64,11 +65,14 @@ export const MessageItem = memo(function MessageItem({
   message,
   onRetry,
   trailingTools,
+  promptText,
 }: {
   message: DisplayMessage;
   onRetry: (message: DisplayMessage) => void;
   /** 归属本轮回复的工具调用记录，统一收起为单个可展开胶囊展示在回复卡片下方。 */
   trailingTools?: DisplayMessage[];
+  /** 就近上溯的用户输入，仅助手回复用于评测捕获。 */
+  promptText?: string;
 }) {
   // 独立的工具消息组（例如工具已返回但尚无紧随的文本回复时）也收起为单个可展开胶囊。
   if (message.tool) {
@@ -193,6 +197,9 @@ export const MessageItem = memo(function MessageItem({
           )}
           {modelLabel && <span className="text-border">·</span>}
           <span className="font-mono tabular-nums">{formatTime(message.createdAt)}</span>
+          {message.status === "complete" && (
+            <CaptureActions message={message} promptText={promptText} />
+          )}
         </div>
 
         {tools.length > 0 && (

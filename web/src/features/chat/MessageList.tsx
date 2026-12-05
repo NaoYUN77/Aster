@@ -296,6 +296,7 @@ export function MessageList({
   }
 
   let previousDay = "";
+  let lastUserText: string | undefined;
   const showBrowserDock = browserActive || hasHandoff;
 
   return (
@@ -338,6 +339,10 @@ export function MessageList({
             const day = formatDayLabel(message.createdAt);
             const showDay = day !== previousDay;
             previousDay = day;
+            // 助手回复的评测捕获需要就近一条用户输入作为 userInput。
+            const isUser = message.role === "user" && !message.tool;
+            const promptText = message.role === "assistant" ? lastUserText : undefined;
+            if (isUser) lastUserText = message.text;
             return (
               <Fragment key={message.id}>
                 {showDay && (
@@ -351,6 +356,7 @@ export function MessageList({
                   message={message}
                   onRetry={onRetryMessage}
                   trailingTools={trailingTools}
+                  promptText={promptText}
                 />
               </Fragment>
             );

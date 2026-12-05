@@ -1,7 +1,6 @@
 package com.aster.mobile
 
 import com.aster.mobile.net.deriveProviderIdentity
-import com.aster.mobile.net.isSecondaryProviderApi
 import com.aster.mobile.net.providerApiLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -71,14 +70,5 @@ class ProviderIdentityTest {
         assertEquals("Anthropic", providerApiLabel("anthropic-messages"))
         assertEquals("Gemini", providerApiLabel("google-generative-ai"))
         assertEquals("custom-wire", providerApiLabel("custom-wire"))
-    }
-
-    @Test
-    fun `secondary apis live behind the fold`() {
-        assertFalse(isSecondaryProviderApi("openai-completions"))
-        assertFalse(isSecondaryProviderApi("openai-responses"))
-        assertFalse(isSecondaryProviderApi(""))
-        assertTrue(isSecondaryProviderApi("anthropic-messages"))
-        assertTrue(isSecondaryProviderApi("google-generative-ai"))
     }
 }

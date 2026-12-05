@@ -1,5 +1,6 @@
 import { HttpResponse, delay, http } from "msw";
 import type { BrowserHandoffResolveInput } from "../browser";
+import type { EvalCaptureInput, EvalVerdict } from "../evals";
 import type {
   ModelRoutingConfig,
   ProviderCreateInput,
@@ -26,13 +27,16 @@ import {
   mockCompleteMcpOAuth,
   mockConnectors,
   mockCreateConnector,
+  mockCreateEvalCapture,
   mockCreateProvider,
   mockDeleteConnector,
+  mockDeleteEvalCapture,
   mockDeleteProvider,
   mockDeleteRoutine,
   mockFlushWatchDigest,
   mockGetAutomations,
   mockGetModelRouting,
+  mockListEvalCaptures,
   mockListMcpServers,
   mockListPendingInjections,
   mockListProviders,
@@ -413,6 +417,40 @@ export const handlers = [
   http.post(`${API}/watchers/digest/flush`, async ({ request }) => {
     await delay(180);
     return HttpResponse.json(mockFlushWatchDigest());
+  }),
+
+  /* ------------------ 评测捕获 ------------------ */
+
+  http.get(`${API}/evals/captures`, async ({ request }) => {
+    await delay(120);
+    const url = new URL(request.url);
+    const verdict = url.searchParams.get("verdict") ?? undefined;
+    if (verdict !== undefined && verdict !== "bad" && verdict !== "good") {
+      return apiError("INVALID_REQUEST", "verdict must be bad or good", 400);
+    }
+    const tag = url.searchParams.get("tag") ?? undefined;
+    return HttpResponse.json(
+      mockListEvalCaptures({
+        ...(verdict === undefined ? {} : { verdict: verdict as EvalVerdict }),
+        ...(tag === undefined ? {} : { tag }),
+      }),
+    );
+  }),
+
+  http.post(`${API}/evals/captures`, async ({ request }) => {
+    await delay(160);
+    const body = (await request.json().catch(() => null)) as EvalCaptureInput | null;
+    if (!body) return apiError("INVALID_REQUEST", "请求不合法", 400);
+    const result = mockCreateEvalCapture(body);
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json({ capture: result.capture }, { status: 201 });
+  }),
+
+  http.delete(`${API}/evals/captures/:id`, async ({ params }) => {
+    await delay(140);
+    const result = mockDeleteEvalCapture(String(params.id));
+    if (!result.ok) return apiError(result.code, result.message, result.status);
+    return HttpResponse.json({ ok: true });
   }),
 
   http.post(`${API}/reminders/:id/cancel`, async ({ request, params }) => {

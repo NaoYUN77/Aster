@@ -217,6 +217,26 @@ object Conversation {
     private fun ChatItem.toToolCallEntry(): ToolCallEntry =
         ToolCallEntry(id = id, name = toolName ?: "", failed = toolFailed)
 
+    /**
+     * assistant ChatItem.id → 就近上溯的 user 文本，作为评测捕获的 userInput；
+     * 服务端也会按 messageId 自行补齐，这只是顺带的一份快照。
+     */
+    fun assistantPrompts(messages: List<ChatItem>): Map<String, String> {
+        val map = HashMap<String, String>()
+        var lastUser: String? = null
+        for (m in messages) {
+            when {
+                m.toolName != null -> Unit
+                m.role == "user" -> lastUser = m.text
+                m.role == "assistant" -> map[m.id] = lastUser.orEmpty()
+            }
+        }
+        return map
+    }
+
+    /** Server history rows are keyed `srv:<id>`; capture payloads want the bare id. */
+    fun serverMessageId(itemId: String): String = itemId.removePrefix("srv:")
+
     /** `formatTime` port (`web/src/lib/time.ts`): HH:mm, empty for invalid stamps. */
     fun formatTime(timestamp: Long): String {
         if (timestamp <= 0) return ""

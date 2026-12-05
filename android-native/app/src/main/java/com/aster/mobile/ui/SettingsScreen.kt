@@ -25,7 +25,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -33,9 +35,11 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,9 +52,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.aster.mobile.net.ApiException
+import com.aster.mobile.net.EvalCaptureRecord
+import com.aster.mobile.net.evalTagLabel
 import com.aster.mobile.state.PikoViewModel
 import com.aster.mobile.state.ThemeMode
 import com.aster.mobile.ui.theme.Piko
+import kotlinx.coroutines.launch
 
 /**
  * SettingsPage.tsx port — segmented `[常规设置 | 模型与厂商]` capsule in the
@@ -98,6 +106,7 @@ fun SettingsScreen(vm: PikoViewModel, ui: PikoViewModel.UiState) {
         ) {
             PairingCard(vm, ui)
             AppearanceAndAlertsCard(vm, ui)
+            EvalCapturesCard(vm, ui)
             Spacer(Modifier.height(20.dp))
         }
     }
@@ -555,5 +564,128 @@ private fun PikoSwitch(checked: Boolean, onToggle: () -> Unit) {
                 .clip(CircleShape)
                 .background(if (checked) Piko.primaryForeground else Piko.card),
         )
+    }
+}
+
+/* ---------------- eval captures ---------------- */
+
+/**
+ * 「评测样本」card — collapsed one-liner `Bad Case X · Golden Y`, 「查看」expands
+ * a deletable recent-capture list. Mirrors web's EvalCapturesCard.
+ */
+@Composable
+private fun EvalCapturesCard(vm: PikoViewModel, ui: PikoViewModel.UiState) {
+    var items by remember { mutableStateOf<List<EvalCaptureRecord>?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var expanded by remember { mutableStateOf(false) }
+    var busyId by remember { mutableStateOf<String?>(null) }
+    var tick by remember { mutableStateOf(0) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(ui.baseUrl, tick) {
+        val api = vm.apiClient()
+        if (api == null) {
+            items = emptyList()
+            return@LaunchedEffect
+        }
+        try {
+            items = api.listEvalCaptures().items
+            error = null
+        } catch (e: Exception) {
+            error = (e as? ApiException)?.message ?: "加载失败"
+            items = emptyList()
+        }
+    }
+
+    val list = items.orEmpty()
+    val bad = list.count { it.verdict == "bad" }
+    val good = list.count { it.verdict == "good" }
+
+    SectionCard(icon = Icons.Outlined.Science, title = "评测样本") {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Bad Case $bad · Golden $good",
+                color = Piko.textSecondary,
+                fontSize = 12.5.sp,
+                modifier = Modifier.weight(1f),
+            )
+            PikoPillButton(
+                if (expanded) "收起" else "查看",
+                PillStyle.Ghost,
+                enabled = items != null,
+            ) { expanded = !expanded }
+        }
+        if (error != null) {
+            Spacer(Modifier.height(6.dp))
+            Text(error.orEmpty(), color = Piko.textMuted, fontSize = 11.sp)
+        }
+        if (expanded) {
+            Spacer(Modifier.height(10.dp))
+            if (list.isEmpty() && error == null) {
+                Text(
+                    if (items == null) "加载中…" else "还没有样本——聊天里点 👎 或 ⭐",
+                    color = Piko.textMuted,
+                    fontSize = 11.5.sp,
+                )
+            }
+            list.take(20).forEach { cap ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(vertical = 5.dp),
+                ) {
+                    MiniChip(
+                        if (cap.verdict == "good") "Golden" else "Bad",
+                        color = if (cap.verdict == "good") Piko.foreground else Piko.textSecondary,
+                    )
+                    Column(
+                        Modifier.weight(1f).padding(horizontal = 8.dp),
+                    ) {
+                        val label = cap.tags.joinToString(" ") { evalTagLabel(it) }
+                        val note = cap.note.orEmpty()
+                        val preview = note.ifBlank {
+                            label.ifBlank { cap.assistantOutput.orEmpty().take(40) }
+                        }
+                        Text(
+                            preview,
+                            color = Piko.foreground,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (note.isNotBlank() && label.isNotBlank()) {
+                            Text(
+                                label,
+                                color = Piko.textMuted,
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Icon(
+                        Icons.Outlined.Delete,
+                        contentDescription = "删除",
+                        tint = Piko.textMuted,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = busyId != cap.id) {
+                                val api = vm.apiClient() ?: return@clickable
+                                busyId = cap.id
+                                scope.launch {
+                                    try {
+                                        api.deleteEvalCapture(cap.id)
+                                        items = items.orEmpty().filterNot { it.id == cap.id }
+                                    } catch (e: Exception) {
+                                        vm.toast((e as? ApiException)?.message ?: "删除失败")
+                                    }
+                                    busyId = null
+                                }
+                            }
+                            .padding(4.dp),
+                    )
+                }
+            }
+        }
     }
 }

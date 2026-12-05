@@ -925,3 +925,29 @@ data class AutomationsResponse(
     val watchers: WatchersSection = WatchersSection(),
     val reminders: RemindersSection = RemindersSection(),
 )
+
+/* ============================ eval captures ============================ */
+
+/**
+ * One-click Bad Case / Golden snapshot — mirrors the server's
+ * `eval-captures` JSON records (see src/evals/capture-store.ts).
+ */
+@Serializable
+data class EvalCaptureRecord(
+    val id: String = "",
+    val verdict: String = "",
+    val tags: List<String> = emptyList(),
+    val note: String? = null,
+    val messageId: String? = null,
+    val conversationId: String? = null,
+    val model: String? = null,
+    val userInput: String? = null,
+    val assistantOutput: String? = null,
+    val capturedAt: String = "",
+)
+
+@Serializable
+data class EvalCapturesResponse(val items: List<EvalCaptureRecord> = emptyList())
+
+@Serializable
+data class EvalCaptureCreateResponse(val capture: EvalCaptureRecord = EvalCaptureRecord())
