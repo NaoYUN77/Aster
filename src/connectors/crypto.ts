@@ -1,13 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { ConnectorError } from "./errors.js";
 
-/**
- * Credential encryption at rest: AES-256-GCM with a random 96-bit IV per value. The additional
- * authenticated data binds a ciphertext to its connection, so copying a blob to another row fails
- * authentication instead of decrypting.
- *
- * Stored format: `v1.<iv>.<tag>.<ciphertext>` with base64url segments.
- */
 const VERSION = "v1";
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
@@ -40,7 +33,6 @@ export function decryptCredential(key: Buffer, stored: string, aad: string): str
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
   } catch {
-    // Wrong key, wrong AAD or tampering all look the same from here, and none may reveal details.
     throw new ConnectorError("CONNECTOR_CREDENTIAL_UNREADABLE", "stored connector credential cannot be decrypted");
   }
 }

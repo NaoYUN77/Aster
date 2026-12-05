@@ -2,16 +2,6 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve, sep } from "node:path";
 
-/**
- * Per-run artifact storage for one-shot workers.
- *
- * Everything a worker produces lives under `<workspaceDir>/runs/<runId>/`. Artifacts are regular
- * files addressed by a lightweight pointer (path + sha256 + size), never by inlining their bytes,
- * so a caller that only needs a paragraph pays for a paragraph. Both the run id and the artifact
- * name are validated path segments: a pointer that escapes the runs root is rejected rather than
- * resolved, because these values cross agent boundaries where strings are untrusted input.
- */
-
 export type ArtifactKind =
   | "tool_output"
   | "report"
@@ -21,14 +11,11 @@ export type ArtifactKind =
   | "generic";
 
 export type ArtifactPointer = {
-  /** Absolute path on the local filesystem. */
   readonly path: string;
-  /** Path relative to the workspace dir, always with `/` separators. */
   readonly relativePath: string;
   readonly kind: ArtifactKind;
   readonly bytes: number;
   readonly sha256: string;
-  /** One short human-facing line describing what the artifact holds. */
   readonly hint: string;
 };
 
@@ -44,9 +31,7 @@ export type ArtifactSlice = {
 };
 
 export type SpillOptions = {
-  /** Outputs at or below this many chars stay inline. Default 8192. */
   readonly maxInlineChars?: number;
-  /** Preview length returned to the caller once spilled. Default 2048. */
   readonly previewChars?: number;
 };
 
@@ -82,7 +67,6 @@ const SLICE_MAX_LINES = 2_000;
 const SLICE_MAX_CHARS = 64_000;
 const READ_MAX_BYTES = 8 * 1024 * 1024;
 
-/** A run id or artifact name is a single safe filename component — never a path. */
 export function assertSafeSegment(value: string, field: string): string {
   if (typeof value !== "string" || !SAFE_SEGMENT.test(value) || value === ".." || value.includes("..")) {
     throw new ArtifactError("ARTIFACT_PATH_INVALID", `${field} is not a safe path segment`);
@@ -101,11 +85,6 @@ function atomicWrite(path: string, content: string | Buffer, mode?: number): voi
   renameSync(tmp, path);
 }
 
-/**
- * Owns the `<workspaceDir>/runs/` tree. Synchronous on purpose: artifacts are written at tool-call
- * time and at envelope-build time where an async hop would complicate the caller without buying
- * anything — payloads are small files on a local disk.
- */
 export class ArtifactStore {
   readonly #workspaceDir: string;
   readonly #runsRoot: string;
@@ -120,17 +99,14 @@ export class ArtifactStore {
     return this.#workspaceDir;
   }
 
-  /** Absolute path of `<workspaceDir>/runs/`. */
   get runsRoot(): string {
     return this.#runsRoot;
   }
 
-  /** Absolute path of one run's directory; the run id is validated before it touches the FS. */
   runDir(runId: string): string {
     return join(this.#runsRoot, assertSafeSegment(runId, "runId"));
   }
 
-  /** True when `absolute` resolves inside the runs root (case-insensitive on Windows). */
   isInsideRuns(absolute: string): boolean {
     const root = resolve(this.#runsRoot);
     const target = resolve(absolute);
@@ -139,10 +115,6 @@ export class ArtifactStore {
     return lhs === rhs || lhs.startsWith(rhs + sep);
   }
 
-  /**
-   * Write `content` as `runs/<runId>/artifacts/<name>` and return its pointer.
-   * The name is a filename, not a path: separators and `..` are refused.
-   */
   writeArtifact(runId: string, name: string, content: string | Buffer, kind: ArtifactKind = "generic", hint?: string): ArtifactPointer {
     const safeName = assertSafeSegment(name, "name");
     const dir = join(this.runDir(runId), "artifacts");
@@ -164,11 +136,6 @@ export class ArtifactStore {
     });
   }
 
-  /**
-   * Read a bounded line slice of an artifact. `artifactPath` may be the absolute path from a
-   * pointer or a workspace-relative `runs/...` path; anything outside the runs root is refused.
-   * The whole file is capped at READ_MAX_BYTES so a hostile pointer cannot exhaust memory.
-   */
   readArtifactSlice(
     artifactPath: string,
     options: { offsetLines?: number; maxLines?: number; maxChars?: number } = {},
@@ -216,10 +183,6 @@ export class ArtifactStore {
     });
   }
 
-  /**
-   * The token interceptor: oversized tool output is persisted whole and the caller gets a small
-   * preview plus the pointer. At or below `maxInlineChars` the text passes through untouched.
-   */
   spillOversizedToolOutput(runId: string, toolName: string, rawText: string, options: SpillOptions = {}): SpillResult {
     const maxInline = options.maxInlineChars ?? 8_192;
     if (rawText.length <= maxInline) return { spilled: false, text: rawText };
@@ -244,10 +207,6 @@ export class ArtifactStore {
     };
   }
 
-  /**
-   * Bound disk growth: drop run directories older than `maxAgeDays`, and keep at most `maxRuns`
-   * directories overall (newest first, by mtime). Returns the removed run ids.
-   */
   pruneExpiredRuns(maxAgeDays: number, maxRuns: number, nowMs = Date.now()): PruneResult {
     let entries;
     try {
@@ -264,7 +223,6 @@ export class ArtifactStore {
         try {
           mtime = statSync(dir).mtimeMs;
         } catch {
-          /* unreadable dirs are pruned candidates too */
         }
         return { id: entry.name, dir, mtime };
       })
@@ -277,7 +235,6 @@ export class ArtifactStore {
           rmSync(run.dir, { recursive: true, force: true });
           pruned.push(run.id);
         } catch {
-          /* leave undeletable runs for the next sweep */
         }
       }
     });

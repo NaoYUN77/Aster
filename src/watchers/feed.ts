@@ -3,16 +3,6 @@ import type { SourceCheck, SourceCheckResult, SourceRow, SourceState, WatchEvent
 import { boundedFacts, eventText, oneLine } from "./normalize.js";
 import type { SourceCheckOutcome } from "./poll.js";
 
-/**
- * RSS/Atom adapter.
- *
- * Feeds are untrusted text: nothing here executes markup, resolves entities beyond the five XML
- * built-ins and numeric references, or follows a link. The adapter returns *every* current entry on
- * each successful check; the store's `(source_id, dedup_key)` uniqueness is what turns that into a
- * change feed. Conditional GET is the only optimisation — a 304 carries no entries and must not
- * disturb the schedule beyond proving the source reachable.
- */
-
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_ENTRIES = 50;
 const MAX_ID_CHARS = 512;
@@ -49,13 +39,11 @@ function decodeXml(value: string): string {
 function elementText(block: string, tag: string): string {
   const match = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`, "i").exec(block);
   if (match === null || match[1] === undefined) return "";
-  // CDATA has to be unwrapped before markup is stripped, or its `<...>` markers survive.
   const cdata = /<!\[CDATA\[([\s\S]*?)\]\]>/.exec(match[1]);
   const text = cdata === null ? match[1] : cdata[1] ?? "";
   return oneLine(decodeXml(text.replace(/<[^>]*>/g, " ")), 2_000);
 }
 
-/** Prefer an Atom `rel="alternate"` link, then any `href`, then RSS element text. */
 function entryLink(block: string): string {
   const links = /<link\b[^>]*>/gi;
   let fallback = "";
@@ -73,7 +61,6 @@ function entryLink(block: string): string {
   return elementText(block, "link");
 }
 
-/** Resolve relative links against the feed's own URL and drop anything that is not public HTTP(S). */
 function resolveLink(value: string, base: string): string | undefined {
   const raw = value.trim();
   if (raw === "") return undefined;

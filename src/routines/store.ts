@@ -109,10 +109,6 @@ function run(row: RunDbRow): RunRow {
   };
 }
 
-/**
- * The routine ledger. It stores what the host decided and what happened; no message text beyond the
- * final reply, so the file stays auditable without duplicating the agent's transcript.
- */
 export class SqliteRoutineStore {
   readonly #db: DatabaseSync;
   readonly #now: () => Date;
@@ -183,7 +179,6 @@ export class SqliteRoutineStore {
     return view;
   }
 
-  /** The chat-level kill switch: pause or resume every routine the owner can see. */
   setStatusAll(chatId: string, from: readonly RoutineStatus[], to: RoutineStatus): number {
     const stamp = this.now().toISOString();
     let changed = 0;
@@ -206,13 +201,6 @@ export class SqliteRoutineStore {
       .run(conversationId, this.now().toISOString(), id);
   }
 
-  /**
-   * Moves every active schedule that is due into the run ledger.
-   *
-   * The schedule is advanced first, inside the same transaction, so a crash after this point loses
-   * no slot and a restart cannot run it twice. A slot missed by more than `graceHours` becomes a
-   * `skipped` row instead of a run: five days of downtime must not replay five breakfasts.
-   */
   claimDue(now: Date, graceHours: number, limit = 20): readonly { readonly run: RunRow; readonly routine: RoutineRow }[] {
     const nowIso = now.toISOString();
     const due = this.#db.prepare(`SELECT r.*, s.kind AS s_kind, s.spec AS s_spec,
@@ -252,7 +240,6 @@ export class SqliteRoutineStore {
     return claimed;
   }
 
-  /** The oldest claimable run becomes this process's; a second caller gets nothing. */
   claimRun(now: Date, leaseMs: number): RunRow | undefined {
     const nowIso = now.toISOString();
     const id = withTransaction(this.#db, () => {
@@ -280,7 +267,6 @@ export class SqliteRoutineStore {
     );
   }
 
-  /** Puts the same run back in the queue after a recoverable failure. */
   retry(runId: number, notBefore: Date): void {
     this.#db.prepare(`UPDATE routine_runs SET status = 'queued', not_before = ?, started_at = NULL,
       finished_at = NULL, lease_until = NULL, error_code = NULL WHERE id = ?`)
@@ -300,7 +286,6 @@ export class SqliteRoutineStore {
     return row === undefined ? 0 : Number(row.consecutive_failures);
   }
 
-  /** Startup: a run left `running` belongs to a dead process. It is failed, never replayed. */
   recover(): number {
     const nowIso = this.now().toISOString();
     let recovered = 0;
@@ -382,7 +367,6 @@ export class SqliteRoutineStore {
     return Number(row.n);
   }
 
-  /** Old run rows are evidence, not state: a retention window keeps the daily counters cheap. */
   prune(cutoffIso: string): number {
     return Number(this.#db.prepare("DELETE FROM routine_runs WHERE finished_at IS NOT NULL AND finished_at < ?")
       .run(cutoffIso).changes);
@@ -418,7 +402,6 @@ export class SqliteRoutineStore {
   }
 }
 
-/** Exported for the runtime and tests: the sentinel is part of the contract, not a magic string. */
 export function isNoReport(text: string): boolean {
   const trimmed = text.trim();
   return trimmed === NO_REPORT || trimmed === `[${NO_REPORT}]`;

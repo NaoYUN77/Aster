@@ -3,15 +3,6 @@ import { eventsForSource, normalizeWebhook } from "./github.js";
 import { WatchError } from "./store.js";
 import { abortableSleep } from "../sleep.js";
 
-/**
- * Long-poll client for the public relay.
- *
- * The cursor is the only position the client keeps, and it lives in the source rows so a restart
- * resumes instead of replaying. A missing sequence is not retried message-by-message: it resets the
- * cursor and lets reconciliation fill the hole from GitHub's terminal state. The relay loop is
- * independent of the poll loop, so a relay outage delays only push deliveries, never RSS checks.
- */
-
 const MAX_PULL_EVENTS = 500;
 const DEFAULT_LONG_POLL_SECONDS = 50;
 const MAX_BACKOFF_MS = 60_000;
@@ -49,7 +40,6 @@ function safeSequence(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-/** The one operation the loop needs, so tests can supply a deterministic puller. */
 export interface RelayPuller {
   pull(after: string | null, signal: AbortSignal): Promise<RelayPull>;
 }
@@ -160,10 +150,6 @@ export type RelayTickResult = {
   readonly code?: string;
 };
 
-/**
- * One pull. On a sequence gap the cursor is discarded; the next pull starts from the relay tail and
- * reconciliation is what actually recovers the missing terminal states.
- */
 export async function runRelayOnce(options: RelayTickOptions): Promise<RelayTickResult> {
   const log = options.log ?? ((line: string) => console.error(line));
   const at = options.now().toISOString();
@@ -183,7 +169,6 @@ export async function runRelayOnce(options: RelayTickOptions): Promise<RelayTick
     const first = pull.events[0];
     const outOfOrder = (first !== undefined && first.seq !== expected + 1)
       || (pull.seq !== null && pull.seq < expected)
-      // An advanced tail with nothing to hand over means rows in between were unusable.
       || (first === undefined && pull.seq !== null && pull.seq > expected);
     if (outOfOrder) {
       options.store.resetRelayCursor();
@@ -220,11 +205,6 @@ export type RelayLoopOptions = RelayTickOptions & {
 
 const defaultSleep = (ms: number, signal: AbortSignal): Promise<void> => abortableSleep(ms, signal).promise;
 
-/**
- * The relay's own loop. A long poll that returns immediately (baseline pull) is followed by no
- * artificial delay, while failures back off exponentially up to a minute. Nothing here is shared
- * with the poll timer except the SQLite connection.
- */
 export async function runRelayLoop(options: RelayLoopOptions): Promise<void> {
   const signal = options.signal ?? new AbortController().signal;
   const sleep = options.sleep ?? defaultSleep;

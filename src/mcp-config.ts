@@ -13,8 +13,6 @@ const MAX_CONNECT_TIMEOUT_MS = 120_000;
 const SERVER_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$/;
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-// Fetch rejects a header value outside ByteString (and any control character); catch it here instead of
-// failing the connection later, where the error would only surface as a generic connect failure.
 const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
 const ENV_REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
@@ -61,7 +59,6 @@ export type McpServerConfig = McpStdioServerConfig | McpHttpServerConfig;
 export const DEFAULT_RESIDENT_TOOL_BUDGET_TOKENS = 8_192;
 export type McpFileConfig = {
   readonly servers: readonly McpServerConfig[];
-  /** Host-owned options by registered name; remote annotations never grant access. */
   readonly tools?: Readonly<Record<string, { readonly pin?: boolean; readonly authz?: "read" | "write" }>>;
   readonly residentToolBudgetTokens?: number;
 };
@@ -71,10 +68,6 @@ export type McpConfigReadResult = {
   readonly error?: string;
 };
 
-/**
- * Read and validate the optional MCP configuration. A missing default file means the feature is
- * off; an explicitly configured path must exist. `${NAME}` reads configuration from the environment.
- */
 export async function readMcpConfig(
   path: string,
   explicit: boolean,
@@ -89,7 +82,6 @@ export async function readMcpConfig(
   }
   let raw: unknown;
   try {
-    // Editors on Windows write a UTF-8 BOM; JSON.parse rejects it even though the text is valid JSON.
     raw = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
   } catch {
     return { warnings: [], error: `MCP config is not valid JSON: ${path}` };
@@ -97,7 +89,6 @@ export async function readMcpConfig(
   return validateMcpConfig(raw, env);
 }
 
-/** Validate already-parsed JSON. Per-server problems become warnings; a file-level problem is the `error`. */
 export function validateMcpConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env): McpConfigReadResult {
   try {
     return collectServers(raw, env);
@@ -124,8 +115,6 @@ function collectServers(raw: unknown, env: NodeJS.ProcessEnv): McpConfigReadResu
   const servers: McpServerConfig[] = [];
   const names = new Set<string>();
   let stdioCount = 0;
-  // Over-count is a per-entry problem: skipping the extra servers keeps the rest usable, as the
-  // per-entry errors below do. Only the runtime's resources are bounded, not the file.
   const limit = Math.min(raw.servers.length, MAX_SERVERS);
   if (raw.servers.length > MAX_SERVERS) {
     const ignored = raw.servers.length - MAX_SERVERS;
@@ -240,7 +229,6 @@ function parseServer(value: unknown, env: NodeJS.ProcessEnv): McpServerConfig {
   const resolvedHeaders: Record<string, string> = {};
   for (const [key, entry] of Object.entries(headers)) {
     if (!HEADER_NAME.test(key)) throw new McpConfigError(`${name}: invalid header name ${key}`);
-    // Validate the resolved value: an environment variable can carry the newline or non-Latin-1 character.
     const resolved = resolveReferences(entry, env, `${name}.headers.${key}`);
     if (!HEADER_VALUE.test(resolved)) throw new McpConfigError(`${name}: header ${key} contains a character not allowed in an HTTP header`);
     resolvedHeaders[key] = resolved;
@@ -289,7 +277,6 @@ function parseAuth(value: unknown, serverName: string, env: NodeJS.ProcessEnv): 
   };
 }
 
-/** Expand `${NAME}` references from the environment; a missing variable is a configuration error. */
 export function resolveReferences(value: string, env: NodeJS.ProcessEnv, field: string): string {
   return value.replace(ENV_REFERENCE, (_match, name: string) => {
     const resolved = env[name];
@@ -351,4 +338,3 @@ function isDirectory(path: string): boolean {
     return false;
   }
 }
-

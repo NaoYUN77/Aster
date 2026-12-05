@@ -13,15 +13,12 @@ export type ToolLoad = {
   readonly name: string;
   readonly loadSequence: number;
   readonly epoch: number;
-  /** Registration as observed when loaded; null means it was absent during legacy migration. */
   readonly registration: ToolRecord | null;
 };
 type Ledger = {
   sequence: number;
   epoch: number;
-  /** Startup resident MCP selection; absent in TOOL-01/02 records, meaning no pins. */
   resident?: string[];
-  /** Metadata for the most recent load of each name; membership remains owned by pi.agent. */
   loads: Record<string, ToolLoad>;
 };
 
@@ -40,7 +37,6 @@ function value<T>(document: StoredDocument): T {
   return document.value as unknown as T;
 }
 
-/** Stored selections, including tools temporarily absent from the registry. No resolved-agent filtering. */
 function loadedNames(agent: AgentState): string[] {
   const selection = agent.modelTools;
   return [...new Set(Array.isArray(selection) ? selection : selection?.add ?? [])];
@@ -59,7 +55,6 @@ function append(ledger: Ledger, names: readonly string[], registry: Pick<ToolReg
 
 function baseline(agent: AgentState, registry: Pick<ToolRegistry, "lookup">): Ledger {
   const ledger: Ledger = { sequence: 0, epoch: 0, loads: {} };
-  // Legacy records know ordering, but not the historical append batches. One baseline epoch.
   append(ledger, loadedNames(agent), registry);
   return ledger;
 }
@@ -80,13 +75,11 @@ async function ledgerWrite(
     : { type: "document.change", id: existing.record.id, content };
 }
 
-/** Settled resident selection; a restart with live work must preserve it. */
 export async function readResidentTools(storage: Storage, conversationId: ConversationId, context: Context): Promise<readonly string[]> {
   const document = await find(storage, ledgerAddress(conversationId), context);
   return document === undefined ? [] : value<Ledger>(document).resident ?? [];
 }
 
-/** Storage-owned diagnostics: use these readers, never Session doc/snapshot/watch APIs. */
 export async function readToolCatalog(storage: Storage, context: Context): Promise<readonly ToolRecord[]> {
   const document = await find(storage, catalogAddress, context);
   return document === undefined ? [] : value<{ records: ToolRecord[] }>(document).records;
@@ -109,22 +102,14 @@ export async function readToolLedger(storage: Storage, conversationId: Conversat
   };
 }
 
-
 export type ToolLedgerOptions = {
-  /** Hold the old catalog until the host has checked paused recovery and settled idle boundaries. */
   readonly catalogSync?: () => boolean;
 };
 
-/**
- * Native 1.3.0 checkpoints pi.agent as a base. Add metadata to that same atomic Storage commit,
- * without changing agent state or search/control semantics. These sidecars are intentionally
- * storage-owned: Session cannot adopt writes it did not plan, so it must never cache them.
- */
 export async function withToolLedger(storage: Storage, registry: ToolRegistry, context: Context, options: ToolLedgerOptions = {}): Promise<Storage> {
   let revision = 0;
   let persistedRevision = -1;
   const unsubscribe = registry.subscribe(() => { revision++; });
-  // Bound record classification memory; a miss costs one raw storage read, never a Session call.
   const records = new Map<DocumentId, { kind: string; scope: DocumentAddress["scope"] }>();
   const remember = (id: DocumentId, record: { kind: string; scope: DocumentAddress["scope"] }) => {
     records.set(id, record);
@@ -163,7 +148,7 @@ export async function withToolLedger(storage: Storage, registry: ToolRegistry, c
       const record = write.type === "document.change"
         ? records.get(write.id) ?? (await storage.document(write.id, "current", context))?.record
         : write.record;
-      if (record === undefined) continue; // Let the backend report an invalid native write.
+      if (record === undefined) continue;
       remember(write.type === "document.change" ? write.id : write.record.id, record);
       if (record.kind !== "pi.agent" || record.scope.kind !== "conversation") continue;
       let next: AgentState;
@@ -196,13 +181,11 @@ export async function withToolLedger(storage: Storage, registry: ToolRegistry, c
       const ledger = existing === undefined ? baseline(before, registry) : value<Ledger>(existing);
       const oldNames = new Set(loadedNames(before));
       const additions = loadedNames(next).filter((name) => !oldNames.has(name));
-      // A native fork already copies both documents at the same historical point.
       if (copied !== undefined && write.type === "document.copy") continue;
       append(ledger, additions, registry);
       if (existing !== undefined && additions.length === 0) continue;
       changes.set(conversationId, { ledger, existing });
     }
-    // Pin changes settle with an explicit context head, never with an ordinary model/tool commit.
     const boundaries = new Set(writes.flatMap((write) =>
       write.type === "entry" && write.value.kind === "pi.reset" ? [write.value.conversationId] : []
     ));
@@ -234,7 +217,6 @@ export async function withToolLedger(storage: Storage, registry: ToolRegistry, c
       if (copied === undefined) {
         sidecars.push(await ledgerWrite(storage, conversationId, ledger, existing, context));
       } else {
-        // Preserve the historical high water mark and identity staged by the native fork.
         const replacement: StorageWrite = {
           type: "document.create", record: copied.record,
           content: { version: VERSION, kind: "base", value: ledger as unknown as JsonObject },
@@ -244,7 +226,6 @@ export async function withToolLedger(storage: Storage, registry: ToolRegistry, c
         else owner[owner.indexOf(copied)] = replacement;
       }
     }
-    // Sidecars ride in the last batch, keeping the common single-batch commit atomic as before.
     if (sidecars.length > 0) {
       const last = augmented.at(-1);
       if (last === undefined) augmented.push(sidecars);
@@ -256,7 +237,6 @@ export async function withToolLedger(storage: Storage, registry: ToolRegistry, c
   }
 
   try {
-    // Migrate every existing conversation before Session opens; no task is started by migration.
     const initial: StorageWrite[] = [];
     let cursor: Cursor | undefined;
     do {
@@ -268,7 +248,6 @@ export async function withToolLedger(storage: Storage, registry: ToolRegistry, c
         if (agent !== undefined) initial.push(await ledgerWrite(storage, conversation.id, baseline(agent.value as AgentState, registry), undefined, context));
       }
       cursor = page.next;
-      // Keep migration writes bounded on a host with a long conversation history.
       if (initial.length > 0) await storage.commit([initial.splice(0)], () => {}, context);
     } while (cursor !== undefined);
     if (options.catalogSync?.() ?? true) {

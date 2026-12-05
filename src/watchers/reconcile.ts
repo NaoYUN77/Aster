@@ -4,16 +4,6 @@ import { backoffSeconds } from "./poll.js";
 import { watchReasonCode, type WatchRuntimeStore } from "./store.js";
 import { addSeconds } from "./protocol.js";
 
-/**
- * Reconciliation for push sources.
- *
- * Webhooks are the fast path, not the authority. Every `githubReconcileMin` minutes the due sources
- * are read from GitHub itself and the store is handed the complete terminal set it can see; the
- * `(source_id, dedup_key)` constraint keeps this from duplicating what the relay already delivered,
- * and the complementary gap — a terminal state that never produced an event — is inserted exactly
- * once. This path shares no state with the relay, so it works when the relay is down.
- */
-
 const RECONCILE_CLAIM_LIMIT = 2;
 
 export type ReconcileTickOptions = {
@@ -25,7 +15,6 @@ export type ReconcileTickOptions = {
   readonly log?: (line: string) => void;
   readonly baseUrl?: string;
 };
-
 
 export async function runReconcileTick(options: ReconcileTickOptions): Promise<number> {
   const now = (options.now ?? (() => new Date()))();

@@ -31,10 +31,6 @@ export type ProviderTestEndpointOptions = {
   readonly signal?: AbortSignal;
 };
 
-/**
- * The credential header the wire protocol actually reads. `anthropic-version` is protocol
- * metadata, not a credential, so it is sent even when the provider needs no key.
- */
 function probeHeaders(input: ProviderTestEndpointInput): Record<string, string> {
   const headers: Record<string, string> = { accept: "application/json" };
   switch (input.defaultApi) {
@@ -51,10 +47,6 @@ function probeHeaders(input: ProviderTestEndpointInput): Record<string, string> 
   }
 }
 
-/**
- * The listing shape each protocol answers with. OpenAI-compatible and Anthropic endpoints
- * return `{data:[...]}`; the Gemini listing is `{models:[...]}`.
- */
 function listEntries(body: unknown, api: SupportedApi): unknown[] | undefined {
   const list = api === "google-generative-ai"
     ? (body as { models?: unknown }).models
@@ -62,7 +54,6 @@ function listEntries(body: unknown, api: SupportedApi): unknown[] | undefined {
   return Array.isArray(list) ? list : undefined;
 }
 
-/** Model identity inside the listing: `id` for {data:[...]}, `name` ("models/<id>") for Gemini. */
 function entryListsModel(entry: unknown, api: SupportedApi, testModelId: string): boolean {
   if (typeof entry !== "object" || entry === null) return false;
   if (api === "google-generative-ai") {
@@ -72,7 +63,6 @@ function entryListsModel(entry: unknown, api: SupportedApi, testModelId: string)
   }
   return (entry as { id?: unknown }).id === testModelId;
 }
-
 
 function readPositiveInteger(...candidates: unknown[]): number | undefined {
   for (const value of candidates) {
@@ -94,11 +84,6 @@ function readModalities(value: unknown): ModelModality[] | undefined {
   return allowed.length === 0 ? undefined : [...new Set(allowed)];
 }
 
-/**
- * Extract structured model metadata from a provider's model-listing payload.
- * Bounded to `MAX_DISCOVERED_MODELS` entries so oversized gateways cannot bloat the UI or exceed
- * the persisted provider model cap.
- */
 export function extractDynamicModels(
   entries: readonly unknown[],
   api: SupportedApi,
@@ -112,7 +97,6 @@ export function extractDynamicModels(
 
     let rawId: string | undefined;
     if (api === "google-generative-ai") {
-      // Skip non-chat Gemini models (e.g. embedding/aqa) when the endpoint advertises methods.
       if (
         Array.isArray(rawEntry.supportedGenerationMethods)
         && !rawEntry.supportedGenerationMethods.includes("generateContent")
@@ -173,17 +157,6 @@ export function extractDynamicModels(
   return models;
 }
 
-/**
- * Dry-run connectivity probe against a provider's model-listing endpoint — the same route the
- * catalog refresh and the API traffic use, so a reachable listing is a meaningful health signal.
- * Nothing is persisted and the request carries only the protocol's own credential header.
- *
- * `catalogPath` is validated before the join and the resolved URL is pinned to `baseUrl`'s
- * origin: a crafted path must never redirect the probe to a different host.
- *
- * Every failure message is deliberately generic: no URL, header or credential may reach a log or
- * a chat surface through this path.
- */
 export async function testProviderEndpoint(
   input: ProviderTestEndpointInput,
   options: ProviderTestEndpointOptions = {},
@@ -198,8 +171,6 @@ export async function testProviderEndpoint(
   const path = input.catalogPath === undefined
     ? DEFAULT_TEST_PATH
     : checkedCatalogPath(input.catalogPath, "catalogPath");
-  // Defense in depth: checkedCatalogPath already rejects every character that could move the
-  // URL off baseUrl's origin; assert it anyway so a future relaxation cannot reopen SSRF.
   const target = new URL(`${baseUrl}${path}`);
   if (target.origin !== new URL(baseUrl).origin) {
     throw new ModelConfigError("INVALID_BASE_URL", "catalogPath must resolve on the provider's own origin");
@@ -212,8 +183,6 @@ export async function testProviderEndpoint(
   try {
     response = await (options.fetch ?? fetch)(target, {
       method: "GET",
-      // Inspect redirects instead of following them: the credential header must not leak to
-      // another origin, and a moved endpoint is a configuration problem to fix by hand.
       redirect: "manual",
       headers: probeHeaders(input),
       signal,

@@ -2,11 +2,9 @@ import { ConnectorError } from "./errors.js";
 import { isRecord } from "./http.js";
 import { isOAuthProvider, type ConnectorProvider, type OAuthProvider } from "./store.js";
 
-/** The provider-independent token shape used by both vaults. Never logged. */
 export type OAuthToken = {
   readonly access_token: string;
   readonly refresh_token?: string;
-  /** Unix epoch milliseconds. Absent means the provider did not tell us. */
   readonly expires_at?: number;
   readonly token_type?: string;
   readonly scope?: string;
@@ -17,53 +15,18 @@ export type ProviderSpec = {
   readonly tokenUrl: string;
   readonly clientIdSecret: string;
   readonly clientSecretSecret: string;
-  /**
-   * Send PKCE (S256) on the authorization and token requests. Documented as supported by every
-   * provider below; providers that do not support it must set this to false.
-   */
   readonly pkce: boolean;
-  /** Extra authorization-request parameters (Gmail's offline access, for example). */
   readonly authorizeParams?: Readonly<Record<string, string>>;
-  /** Send the connection's scopes as `scope` on the authorization request (default true). */
   readonly sendScope?: boolean;
-  /**
-   * The parameter name that carries scopes on the authorization request. Slack's v2 flow asks for
-   * `user_scope` when a user token (not a bot token) is wanted; everything else uses `scope`.
-   */
   readonly scopeParam?: string;
-  /**
-   * How the token request is authenticated and encoded. `form` is the RFC 6749 default;
-   * `basic-json` sends HTTP Basic client credentials with a JSON body (Notion); `json` sends the
-   * client credentials inside the JSON body (Feishu).
-   */
   readonly tokenRequest?: "form" | "basic-json" | "json";
-  /** A PKCE provider that completes the exchange without a client secret (Spotify). */
   readonly secretOptional?: boolean;
-  /**
-   * Custom token extraction when the access token is not at the top level of the response
-   * (Slack answers the user token under `authed_user`). Defaults to `tokenFromJson`.
-   */
   readonly extractToken?: (body: Record<string, unknown>, nowMs: number) => Promise<OAuthToken> | OAuthToken;
-  /**
-   * `scope` sent on the token request. Microsoft requires it, and `offline_access` must be part of
-   * it or no refresh token is issued; other providers reject or ignore unknown fields.
-   */
   readonly tokenScope?: string;
-  /**
-   * `scope` sent on a refresh. Google and Microsoft only return a token covering what is requested,
-   * so this must stay in step with the connection scopes in `DEFINITIONS`. A token granted an older,
-   * narrower scope set fails to refresh and asks the user to reauthorize.
-   */
   readonly refreshScope?: string;
   readonly profile: (token: string, fetchImpl: typeof fetch, signal: AbortSignal) => Promise<string>;
 };
 
-
-/**
- * One profile request, one label. Each provider fetches a "who am I" document and picks the
- * first non-empty candidate field for the connection's display label; a bad response or a
- * missing label is an upstream failure either way.
- */
 function profileFrom(
   name: string,
   url: string,
@@ -125,8 +88,6 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     clientIdSecret: "outlook_client_id",
     clientSecretSecret: "outlook_client_secret",
     pkce: true,
-    // With the `common` endpoint the token request must repeat the scope, including offline_access,
-    // or Microsoft returns no refresh token.
     tokenScope: "offline_access User.Read Mail.ReadWrite Mail.Send",
     refreshScope: "offline_access User.Read Mail.ReadWrite Mail.Send",
     profile: profileFrom("Microsoft Graph", "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName",
@@ -137,7 +98,6 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     tokenUrl: "https://api.linear.app/oauth/token",
     clientIdSecret: "linear_client_id",
     clientSecretSecret: "linear_client_secret",
-    // Linear documents code_challenge + code_challenge_method=S256 (and code_verifier on exchange).
     pkce: true,
     profile: profileFrom("Linear", "https://api.linear.app/graphql", (body) => {
       const viewer = child(child(body.data)?.viewer);
@@ -153,7 +113,6 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     tokenUrl: "https://api.notion.com/v1/oauth/token",
     clientIdSecret: "notion_client_id",
     clientSecretSecret: "notion_client_secret",
-    // Notion has no PKCE, no scope parameter and no refresh token; the token is long-lived.
     pkce: false,
     sendScope: false,
     authorizeParams: { owner: "user" },
@@ -195,8 +154,6 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     tokenUrl: "https://open.feishu.cn/open-apis/authen/v2/oauth/token",
     clientIdSecret: "feishu_client_id",
     clientSecretSecret: "feishu_client_secret",
-    // Feishu v2 documents code_challenge; the token endpoint takes a JSON body with the client
-    // credentials inside rather than a form post.
     pkce: true,
     tokenRequest: "json",
     profile: profileFrom("Feishu", "https://open.feishu.cn/open-apis/authen/v1/user_info", (body) => {
@@ -209,8 +166,6 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     tokenUrl: "https://slack.com/api/oauth.v2.access",
     clientIdSecret: "slack_client_id",
     clientSecretSecret: "slack_client_secret",
-    // Slack has no PKCE. `user_scope` asks for a user token; the v2 exchange then answers it under
-    // `authed_user.access_token` instead of the top-level bot token.
     pkce: false,
     scopeParam: "user_scope",
     extractToken: (body, nowMs) => {
@@ -238,14 +193,12 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     tokenUrl: "https://accounts.spotify.com/api/token",
     clientIdSecret: "spotify_client_id",
     clientSecretSecret: "spotify_client_secret",
-    // Spotify documents S256 PKCE and accepts a secretless exchange for public clients.
     pkce: true,
     secretOptional: true,
     profile: profileFrom("Spotify", "https://api.spotify.com/v1/me", (body) => firstOf(body.display_name, body.id, body.email)),
   },
 };
 
-/** The Google providers share the OIDC userinfo endpoint for their account label. */
 async function googleProfile(token: string, fetchImpl: typeof fetch, signal: AbortSignal): Promise<string> {
   const response = await fetchImpl("https://openidconnect.googleapis.com/v1/userinfo", {
     headers: { authorization: `Bearer ${token}`, accept: "application/json" },
@@ -265,7 +218,6 @@ export function specFor(provider: ConnectorProvider): ProviderSpec {
   return PROVIDERS[provider];
 }
 
-/** AAD for the local ciphertext store; the broker uses the slug with its own prefix. */
 export function credentialAad(connectionId: string): string {
   return `connection:${connectionId}:oauth`;
 }
@@ -281,8 +233,6 @@ export async function boundedJson(response: Response): Promise<Record<string, un
   try {
     value = JSON.parse(text);
   } catch {
-    // GitHub can answer with form encoding; the accept header normally prevents it, but a malformed
-    // acknowledgement is still only a safe exchange failure.
     throw new ConnectorError("CONNECTOR_OAUTH_EXCHANGE_FAILED", "OAuth token response was not JSON");
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) {

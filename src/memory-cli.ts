@@ -1,10 +1,3 @@
-// The owner's view of memory snapshots: list them, restore one.
-//
-// Snapshots replace `git log` as the undo path. The CLI is deliberately read-write-minimal:
-// `history` prints only snapshot metadata (id, actor, reason, time, file count, digest — never
-// memory text), and `restore <id>` swaps the live tree for a snapshot's files after keeping the
-// replaced tree as a `pre-restore` snapshot. An invalid id is refused, not guessed at.
-
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { memoryDirectory } from "./dreaming-cli.js";
@@ -61,6 +54,5 @@ async function main(): Promise<void> {
   process.exitCode = 1;
 }
 
-// Only the built entry point runs; importing this module (tests) defines the functions alone.
 const entry = process.argv[1];
 if (entry !== undefined && import.meta.url === pathToFileURL(entry).href) await main();

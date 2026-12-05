@@ -16,27 +16,16 @@ import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import { isSelectableModel } from "./model-policy.js";
 import { isRecord } from "./records.js";
 
-/**
- * The message the whole chain ends with. It is deliberately stable and free of provider text: the
- * chat surface shows it verbatim, while the per-model reasons stay in the process log.
- */
 export const MODEL_UNAVAILABLE_MESSAGE = "模型暂时不可用";
 
-/**
- * A manually selected model cannot receive a request it does not support (for example a text-only
- * model with an image in the transcript). The session must say so instead of silently using another
- * model, because the user explicitly chose this one.
- */
 export const MODEL_INCOMPATIBLE_MESSAGE = "所选模型不支持本次请求（例如包含图片），请先切换模型";
 
-/** One configured member of the model chain. Kept structural so config parsing needs no pi-ai types. */
 export type ModelRef = {
   readonly provider: string;
   readonly modelId: string;
 };
 
 export const MODEL_FAILOVER_DEFAULTS = {
-  /** No single model request may occupy the run longer than this; the next model takes over. */
   requestTimeoutMs: 90_000,
 } as const;
 
@@ -48,38 +37,23 @@ export function sameModel(model: Model<Api>, ref: ModelRef): boolean {
   return model.provider === ref.provider && model.id === ref.modelId;
 }
 
-/** Whether two resolved models are the same chain member. */
 export function sameModelInstance(left: Model<Api>, right: Model<Api>): boolean {
   return left.provider === right.provider && left.id === right.id;
 }
 
-/** Why the session is on this model: a chat command, or a failover that succeeded. */
 export type ModelSwitchKind = "manual" | "auto";
 
-/**
- * The model the session is stuck on. It lives outside the model chain because a switch is a session
- * decision, not a request decision: every later request starts at this model until somebody clears
- * it. A manual selection may name a model outside the configured chain.
- */
 export type ModelSelection = ModelRef & {
   readonly kind: ModelSwitchKind;
 };
 
-/**
- * The persisted selection. `active()` re-reads the file, so a manual switch through another store
- * instance (or the file itself) takes effect on the next model call. A manual switch back calls
- * `clear()`; removing the file has the same effect.
- */
 export type ModelSwitchState = {
   active(): ModelSelection | undefined;
-  /** Persist a selection. Returns false when the file could not be written; the state is unchanged then. */
   set(selection: ModelSelection): boolean;
-  /** Drop the stored selection. Returns false when the file could not be removed. */
   clear(): boolean;
 };
 
 const MODEL_SELECTION_VERSION = 1;
-
 
 function parseSwitchState(raw: string, log: (line: string) => void): ModelSelection | undefined {
   try {
@@ -92,7 +66,6 @@ function parseSwitchState(raw: string, log: (line: string) => void): ModelSelect
     if (typeof provider !== "string" || provider === "" || typeof modelId !== "string" || modelId === "") {
       throw new Error("unexpected shape");
     }
-    // Files written before the chat command existed have no `kind`: they are failover selections.
     const kind: ModelSwitchKind = parsed.kind === "manual" ? "manual" : "auto";
     return { provider, modelId, kind };
   } catch {
@@ -101,21 +74,10 @@ function parseSwitchState(raw: string, log: (line: string) => void): ModelSelect
   }
 }
 
-/**
- * One tiny JSON file in the data directory. Writes are rename-atomic, so a crash leaves either the
- * previous selection or the new one, never a half-written file. `active()` re-reads the file, so a
- * manual switch that uses another store instance (or edits the file directly) takes effect on the
- * next model call, not only after a restart.
- */
 export function createModelSwitchStore(
   path: string,
   options: {
     log?: (line: string) => void;
-    /**
-     * Called after a selection was successfully persisted or cleared. The web adapter uses it to
-     * broadcast `model.changed` for a `$model` switch, an HTTP switch and an automatic sticky
-     * fallback alike, without any of them writing the file themselves.
-     */
     onChange?: (selection: ModelSelection | undefined) => void;
   } = {},
 ): ModelSwitchState {
@@ -135,8 +97,6 @@ export function createModelSwitchStore(
         readFailureLogged = false;
         return undefined;
       }
-      // A missing file is the ordinary "no switch yet" state; any other read failure is
-      // recoverable by starting from the primary, but the operator should hear about it once.
       if (!readFailureLogged) {
         log(`Model failover: the stored model selection could not be read: ${error instanceof Error ? error.message : String(error)}`);
         readFailureLogged = true;
@@ -154,8 +114,6 @@ export function createModelSwitchStore(
     active,
     set(ref) {
       const selection: ModelSelection = { provider: ref.provider, modelId: ref.modelId, kind: ref.kind };
-      // Write first. A failed write must not leave the process believing the switch happened: the
-      // HTTP contract reports SELECTION_WRITE_FAILED and the previous selection stays in effect.
       try {
         mkdirSync(dirname(path), { recursive: true });
         const temporary = `${path}.${process.pid}.tmp`;
@@ -215,18 +173,6 @@ function errorAssistant(model: Model<Api>, message: string, stopReason: "error" 
   };
 }
 
-/**
- * Error text patterns. The order in `classifyModelFailure` is the policy:
- *
- * - the caller's abort and a context overflow are never followed by another model;
- * - a content/safety refusal is a property of the request, not of the provider;
- * - an exhausted quota or a 429 moves on immediately (Jay's rule), without asking the durable
- *   retry loop to treat it as ordinary rate limiting;
- * - an inaccessible model (auth, missing model, region) moves on;
- * - a malformed request or an unsupported parameter stops the chain;
- * - transport, timeout and 5xx failures move on;
- * - anything unrecognised stops the chain rather than spending another provider's quota.
- */
 const CONTENT_POLICY = /content.?(?:filter|policy)|safety.?(?:system|filter)|moderation|flagged/i;
 const QUOTA_OR_RATE_LIMIT = new RegExp(
   [
@@ -313,16 +259,10 @@ export type ModelFailureVerdict =
   | { readonly action: "switch"; readonly reason: string }
   | { readonly action: "stop"; readonly reason: string };
 
-/**
- * Decide what one failed model call means. `message.errorMessage` is the only provider text
- * available downstream, so this is intentionally conservative: an unrecognised failure stops the
- * chain and leaves the original error visible instead of silently trying another account.
- */
 export function classifyModelFailure(message: AssistantMessage, model: Model<Api>): ModelFailureVerdict {
   if (message.stopReason === "aborted") return { action: "stop", reason: "aborted" };
   const text = message.errorMessage?.trim() ?? "";
   if (text === "") return { action: "stop", reason: "unknown" };
-  // Compaction owns overflow: another model would only hide a request that does not fit.
   if (isContextOverflow(message, model.contextWindow)) return { action: "stop", reason: "context-overflow" };
   if (CONTENT_POLICY.test(text)) return { action: "stop", reason: "content-policy" };
   if (QUOTA_OR_RATE_LIMIT.test(text)) return { action: "switch", reason: "quota-or-rate-limit" };
@@ -332,7 +272,6 @@ export function classifyModelFailure(message: AssistantMessage, model: Model<Api
   return { action: "stop", reason: "unknown" };
 }
 
-/** Image blocks can appear in a user turn or in a tool result. */
 function hasImageContent(context: Context): boolean {
   return context.messages.some((message) => {
     if (message.role === "system") return false;
@@ -340,11 +279,6 @@ function hasImageContent(context: Context): boolean {
   });
 }
 
-/**
- * A response produced by one provider/model can carry signatures and reasoning blocks that only
- * that upstream understands. Before another model sees the transcript, drop the provider-private
- * parts; the visible text, tool calls and tool results stay exactly as they are.
- */
 export function contextForModel(context: Context, model: Model<Api>): Context {
   let changed = false;
   const messages = context.messages.map((message): Message => {
@@ -375,7 +309,6 @@ export function contextForModel(context: Context, model: Model<Api>): Context {
   return changed ? { ...context, messages } : context;
 }
 
-/** Options for a fallback attempt: keep what the model supports, clamp the output budget. */
 function optionsForModel(
   options: ModelsSimpleStreamOptions | undefined,
   model: Model<Api>,
@@ -398,42 +331,22 @@ function optionsForModel(
   return changed ? next : options;
 }
 
-/** Log-safe provider detail: one bounded line, with bearer credentials removed. */
 function safeDetail(text: string | undefined): string {
   if (text === undefined) return "";
   return text.replace(/Bearer\s+\S+/gi, "Bearer [redacted]").replace(/\s+/g, " ").trim().slice(0, 400);
 }
 
-/** What one successful request actually used, for the HTTP status surface. */
 export type ModelUsedEvent = {
-  /** The model the request started with (the manual head, an auto sticky model, or the primary). */
   readonly requested: ModelRef & { readonly kind: "primary" | "manual" | "auto" };
-  /** The model whose response was used. */
   readonly actual: ModelRef;
   readonly kind: "primary" | "manual" | "auto";
-  /** True only when a manual selection was unavailable and another chain member answered. */
   readonly degraded: boolean;
 };
 
 export type ModelFailoverOptions = {
-  /** Structured log sink; defaults to stderr. Switching is never announced in chat. */
   readonly log?: (line: string) => void;
-  /**
-   * Where the post-switch selection lives. Without it the wrapper is sticky only for this process's
-   * lifetime; the application passes a file-backed store so a restart keeps the fallback active.
-   */
   readonly state?: ModelSwitchState;
-  /**
-   * Called once for every request the wrapper answered, after the winning response is known.
-   * `agent.reply()` still returns text only; the host (the web adapter) records this callback to
-   * report the model that answered. Never called for an aborted or failed request.
-   */
   readonly onModelUsed?: (event: ModelUsedEvent) => void;
-  /**
-   * Dynamically configured provider ids whose whole chat catalog joins the manual-selection
-   * scope. Their presence also activates the wrapper on its own: a single configured model is
-   * enough when the owner can still switch onto a dynamic provider's model.
-   */
   readonly extraSelectableProviders?: ReadonlySet<string>;
 };
 
@@ -447,19 +360,6 @@ function unavailable(last: Model<Api>): AssistantMessage {
   return errorAssistant(last, MODEL_UNAVAILABLE_MESSAGE);
 }
 
-/**
- * Wrap a `Models` collection so a failed call continues with the next configured model.
- *
- * Only calls whose model belongs to `chain` are managed; every other method and every other model
- * passes through untouched. A successful fallback is remembered: later requests start at that
- * fallback and never retry an earlier member, until the selection is cleared (a manual switch back)
- * or the configured chain no longer contains it. A manual chat selection may name a model outside
- * the chain: it becomes the first attempt and the configured chain follows it. Within one call the
- * attempt order only moves forward.
- *
- * Streaming events are held until an attempt ends, then replayed only if it succeeded. A failed
- * attempt therefore never leaks a partial answer or a second `start` event to the durable harness.
- */
 export function createModelFailover(
   models: Models,
   chain: readonly Model<Api>[],
@@ -467,12 +367,8 @@ export function createModelFailover(
 ): Models {
   const log = options.log ?? ((line: string) => console.error(line));
   const state = options.state;
-  // The wrapper manages the chain; a selectable dynamic catalog activates it on its own so a
-  // manual head switch still has somewhere to live with a one-model chain.
   if (chain.length < 2 && (options.extraSelectableProviders?.size ?? 0) === 0) return models;
 
-  // Without a store the selection lives only in this wrapper; with one it is read on every call, so
-  // a manual switch or switch back through another store instance takes effect at once.
   let localSelection: ModelSelection | undefined;
   const selection = (): ModelSelection | undefined => (state === undefined ? localSelection : state.active());
   const persistSelection = (ref: ModelSelection | undefined): void => {
@@ -501,7 +397,6 @@ export function createModelFailover(
         persistSelection(undefined);
       }
     } else if (index === 0) {
-      // The stored selection is the primary, which is already the default; drop the file.
       persistSelection(undefined);
     } else {
       log(
@@ -511,11 +406,6 @@ export function createModelFailover(
     }
   }
 
-  /**
-   * The models one call may try, in order. A manual selection is a head, not a hard pin: the
-   * configured chain still follows it (minus duplicates), so a 429 on the chosen model does not
-   * leave the request with no answer. An automatic selection outside the chain is stale and dropped.
-   */
   type AttemptPlan = { readonly models: readonly Model<Api>[]; readonly manualHead?: Model<Api> };
 
   const planFor = (requested: Model<Api>): AttemptPlan | undefined => {
@@ -523,7 +413,6 @@ export function createModelFailover(
       (model) => model.provider === requested.provider && model.id === requested.id,
     );
     if (requestedIndex < 0) return undefined;
-    // An explicitly requested fallback wins; the selection only replaces the primary default.
     if (requestedIndex > 0) return { models: chain.slice(requestedIndex) };
     const selected = selection();
     if (selected === undefined) return { models: chain };
@@ -533,8 +422,6 @@ export function createModelFailover(
       return { models: chain };
     }
     if (index > 0) {
-      // An automatic sticky fallback never goes back to an earlier chain member. A manual choice
-      // is a head instead: the default chain follows it (deduplicated), primary included.
       return selected.kind === "manual"
         ? {
             models: [chain[index]!, ...chain.filter((model) => !sameModel(model, selected))],
@@ -556,7 +443,6 @@ export function createModelFailover(
       persistSelection(undefined);
       return { models: chain };
     }
-    // A manual selection is re-checked against the live scope, not only when the command set it.
     if (!isSelectableModel(resolved, options.extraSelectableProviders)) {
       log(`Model failover: the stored manual selection ${modelLabel(resolved)} is outside the switch scope; starting from the primary`);
       persistSelection(undefined);
@@ -570,8 +456,6 @@ export function createModelFailover(
 
   const rememberSuccess = (model: Model<Api>, index: number): void => {
     if (index === 0) return;
-    // Falling back onto the configured primary means "no selection": the default chain already
-    // starts there, so keeping a primary record in the file would only be stale state.
     if (sameModelInstance(model, chain[0]!)) {
       if (selection() !== undefined) {
         persistSelection(undefined);
@@ -611,7 +495,6 @@ export function createModelFailover(
     return unavailable(model);
   };
 
-  /** Report the model that answered without letting a host callback disturb a completed request. */
   const reportUsed = (
     plan: AttemptPlan,
     requestedKind: "primary" | "manual" | "auto",
@@ -643,8 +526,6 @@ export function createModelFailover(
 
     const attemptChain = plan.models;
     const manualHead = plan.manualHead;
-    // Snapshot after planning: a stale selection may already have been cleared, and a manual head
-    // is by definition the model this request starts with.
     const requestedKind: "primary" | "manual" | "auto" = manualHead !== undefined
       ? "manual"
       : selection()?.kind ?? "primary";
@@ -661,8 +542,6 @@ export function createModelFailover(
           output.end(aborted);
           return;
         }
-        // A manually selected model is never silently bypassed: if it cannot take this context, the
-        // session says so. Chain members (including an automatic sticky one) are skipped as before.
         if (index === 0 && manualHead !== undefined) {
           if (!model.input.includes("image") && hasImageContent(context)) {
             log(`Model failover: ${modelLabel(model)} is manually selected and text-only; refusing an image request`);
@@ -676,8 +555,6 @@ export function createModelFailover(
         }
         const attemptContext = contextForModel(context, model);
         const attemptOptions = sameModelInstance(model, chain[0]!) ? streamOptions : optionsForModel(streamOptions, model);
-        // A failed attempt ends the turn (or the whole chain) identically whether it threw on
-        // open or on its terminal event; `event` is what a non-switching failure pushes.
         const failOut = (message: AssistantMessage, event: TerminalEvent): boolean => {
           const verdict = classifyModelFailure(message, model);
           remember(failures, model, message, verdict, index + 1 < attemptChain.length);
@@ -706,8 +583,6 @@ export function createModelFailover(
           reportUsed(plan, requestedKind, model);
           if (failures.length > 0) log(`Model failover: answered by ${modelLabel(model)}`);
           if (manualHead !== undefined && !sameModelInstance(model, manualHead)) {
-            // The chat answer itself says the manual choice did not answer, so the reply does not
-            // look like it came from the model the user picked.
             const note = `\n\n（${modelLabel(manualHead)} 不可用，本次由 ${modelLabel(model)} 回答）`;
             const message: AssistantMessage = {
               ...terminal.message,
@@ -810,7 +685,6 @@ export function createModelFailover(
 
 type TerminalEvent = Extract<AssistantMessageEvent, { type: "done" } | { type: "error" }>;
 
-/** Consume a response stream without forwarding anything and return its terminal event. */
 async function terminalEvent(
   stream: AssistantMessageEventStream,
   model: Model<Api>,
@@ -820,6 +694,5 @@ async function terminalEvent(
     if (event.type === "done" || event.type === "error") terminal = event;
   }
   if (terminal !== undefined) return terminal;
-  // A stream that ended without a terminal event is a broken provider contract; surface it as one.
   return { type: "error", reason: "error", error: errorAssistant(model, "Model response ended without a terminal event") };
 }

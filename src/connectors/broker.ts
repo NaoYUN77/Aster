@@ -14,13 +14,6 @@ type Lease = CredentialBinding & {
   readonly expiresAt: number;
 };
 
-/**
- * In-memory capability broker. A tool never receives a decrypted token from the vault directly:
- * the service issues a one-use capability bound to connection, tool, request and owner, then
- * consumes it immediately to obtain the token for the upstream request. The token lives only in
- * process memory for the duration of the call; the capability is never exposed to the model, the
- * transcript, the trace or a log.
- */
 export class CredentialBroker {
   readonly #leases = new Map<string, Lease>();
 
@@ -37,8 +30,6 @@ export class CredentialBroker {
 
   consume(capability: string, binding: CredentialBinding): string {
     const lease = this.#leases.get(capability);
-    // A failed binding check does not destroy the lease for its rightful caller only if the id is
-    // wrong; a leaked capability must not be usable from another tool or owner.
     if (lease === undefined || lease.expiresAt <= Date.now()
       || lease.connectionId !== binding.connectionId
       || lease.tool !== binding.tool

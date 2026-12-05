@@ -1,76 +1,3 @@
-// Compaction Adapter (MEM-06): native compaction publishes block B, and the application — not
-// the task's terminal state — confirms when a cycle actually switches.
-//
-// Interface
-//   createCompactionExtension(options) -> an extension for `registry.install(...)`; it registers
-//       `hook(CompactionTask, { beforeCompact })` and nothing else. `options`:
-//         commit        host `Pick<Session, "commit">` — the ONLY persistence channel the hook
-//                       uses. `HookApi` has no commit (design §12.6), so usage accounting and the
-//                       saved summary result go through this injected host commit rather than a
-//                       runtime surface the hook does not have.
-//         model         `{ provider, modelId }` ref of the summary model, resolved per call
-//                       through `api.models`.
-//         budget        `MemoryBudget`; defaults to `MEMORY_BUDGET_DEFAULTS`.
-//         facts         the `SnapshotFacts` B is built from, or a function producing them.
-//         maxAttempts   summary attempts per compaction, default 2, range 1..5.
-//         onResult      optional observation callback for every settled hook outcome (success,
-//                       decline, reuse); it receives identifiers and codes only, never prose.
-//   nativeCompactionPolicy(budget, reserveTokens, contextWindow?)
-//                     -> the native `settings.compaction` derived from the one budget schema.
-//   compactionThresholds(contextWindow, reserveTokens, budget)
-//                     -> `{ blocking, background }`, the SDK's own threshold derivation (§10, §14.4).
-//   confirmCompactionCycle(deps, conversationId, taskId, context)
-//                     -> pending / not-published / switched, judged ONLY by §14.5: a submission
-//                       path needs `submission.status === "done"` AND the view head being that
-//                       submission's `pi.compaction`; a blocking path needs
-//                       `outcome.result.entryId === view.head.id`. Task termination alone, and a
-//                       queued submission alone, never switch a cycle.
-//   createHarnessConfirmDeps(harness)
-//                     -> `confirmCompactionCycle` deps bound to a real Harness + Conversation.
-//   recordCompletedUserRequest(commit, conversationId, requestId, context, budget?)
-//                     -> `{ completedUserTurns, shouldEvaluate }`; one completed user request
-//                       counts once, keyed by `requestId` (06-F). Tool calls, generation retries
-//                       and replays of the same requestId never call this twice effectively:
-//                       the per-request receipt makes a replay return the stored count.
-//   evaluateCompaction(input) -> token (blocking/background) before rounds before none (06-F).
-//   requestPrefixFingerprint(input) / comparePrefix(prev, next)
-//                     -> per-block digests (instructions / snapshot / tools) and their diff
-//                       (06-G). Equal logical blocks do NOT prove a provider cache hit; cache
-//                       behaviour stays "to be verified" (design §10, §17).
-//   publishedSnapshot(entry) / summaryBodyOfEntry(entry)
-//                     -> decode a published head: the application snapshot, or `undefined` for a
-//                       native / pre-upgrade summary (narrative-only compatibility, §7).
-//   readCompactionSummary / readCompactionTurnCount
-//                     -> the persisted hook outcome / turn counter, for diagnosis and re-scan.
-//
-// Errors: every data or model failure inside `beforeCompact` is settled as `{ kind: "decline" }`
-// after the failure fact is persisted — the hook never throws an ordinary error, because the
-// native hook runner would report it and fall back to the DEFAULT summary, publishing a B this
-// adapter never validated (§2). The one exception is cancellation: when the context's abort
-// signal has fired, the hook rethrows through `signal.throwIfAborted()` so the task settles
-// `aborted` instead of publishing or declining (§12.5).
-//
-// Side effects and ordering, per `beforeCompact` invocation:
-//   1. Derive the stable result key from the replaced range (firstKept, last replaced entry),
-//      the boundary anchor, the previous snapshot's cycle, the facts, the model and the budget.
-//   2. A saved, schema-valid result under that key is returned verbatim — no model call, no new
-//      usage — so a restarted or re-run task reuses the same summary (recovery, §7).
-//   3. Otherwise read the boundary working state (rule below), summarize with the injected
-//      model, and after EVERY attempt (failed ones included) accumulate that attempt's usage
-//      into `UsageDoc.models["app/summary"]` through the host commit (§12.5: hook-internal
-//      calls get no native accounting, so this is the only record — and it cannot double-count).
-//   4. On success the result (narrative + rendered B + key + model + attempts) is persisted to
-//      the `personal.compaction.summary` doc family BEFORE `{ kind: "summary", summary }` is returned, so the
-//      native placement that follows can never publish bytes the application has not saved.
-//      On failure the failure fact (error code + attempts) is persisted to the same family.
-//   Boundary anchor rule: the baseline is read at the LAST `personal.working.anchor` entry
-//   inside the replaced range, via `readWorkingAt` — never the newest state, never
-//   `firstKept - 1`. With no anchor in the range, the state as of the last replaced entry is
-//   probed with `snapshotAsOf`: `undefined` is the only outcome that may be read as the initial
-//   state (the boundary then records that probe entry as its anchor); a present value means
-//   state exists that no anchor in the range pins, and any read error means the boundary is
-//   not covered — both decline with a recorded failure instead of guessing.
-
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message, Usage } from "@earendil-works/pi-ai";
@@ -117,25 +44,17 @@ import {
 import { buildSnapshot, renderSnapshot, snapshotFromHead } from "./context.js";
 import { readWorkingAt } from "./working.js";
 
-/** The application-owned usage bucket for summary calls (§12.5); native keys never overlap it. */
 export const SUMMARY_USAGE_KEY = "app/summary";
 export const COMPACTION_SUMMARY_KIND = "personal.compaction.summary";
 export const COMPACTION_TURN_KIND = "personal.compaction.turn";
 export const COMPACTION_TURN_COUNTER_KIND = "personal.compaction.turn-counter";
 
-/** The host operation this adapter needs: one atomic Session commit (cf. Working's `Committer`). */
 export type CompactionCommitter = Pick<Session, "commit">;
 
-/** A summary model reference, resolved through `api.models` at call time. */
 export type SummaryModelRef = { readonly provider: string; readonly modelId: string };
 
-/**
- * The extension option accepts a late-bound getter so the summary model follows routing
- * changes: it is resolved once per compaction run, never captured at extension build time.
- */
 export type SummaryModelSource = SummaryModelRef | (() => SummaryModelRef);
 
-/** Identifiers-and-codes-only observation of one settled hook outcome; never memory prose. */
 export type CompactionObservation = {
   readonly taskId: TaskId;
   readonly conversationId: ConversationId;
@@ -161,23 +80,14 @@ export type CompactionExtensionOptions = {
   readonly facts?: SnapshotFacts | (() => SnapshotFacts | Promise<SnapshotFacts>);
   readonly maxAttempts?: number;
   readonly onResult?: (observation: CompactionObservation) => void;
-  /** Optional observer invoked after every compaction summary LLM attempt (for ADR-0007 usage ledger). */
   readonly onUsage?: (observation: CompactionUsageObservation) => void;
 };
-
-// ---------------------------------------------------------------------------
-// Persisted hook outcomes (doc family, seed pattern of `WorkingReceiptDoc`)
-// ---------------------------------------------------------------------------
 
 const Version = Type.Literal(MEMORY_SCHEMA_VERSION);
 const Identifier = Type.String({ pattern: "^[A-Za-z0-9._:#-]{1,64}$" });
 const Timestamp = Type.Integer({ minimum: 0 });
 const EntryIdSchema = Type.Unsafe<EntryId>(Type.Integer({ minimum: 1 }));
 
-/**
- * One settled summary outcome, keyed by the stable derivation below. A stored record always has
- * a non-negative `at`; the `at: -1` seed only exists inside the commit that replaces it.
- */
 export const CompactionSummaryRecordSchema = Type.Object(
   {
     version: Version,
@@ -210,10 +120,8 @@ export const CompactionSummaryDoc = defineDocFamily({
   initial: (seed: CompactionSummaryRecord): CompactionSummaryRecord => seed,
 });
 
-/** Seed of a summary member that does not exist yet; identified by the sentinel before validation. */
 const UNSET_SUMMARY = { at: -1 } as unknown as CompactionSummaryRecord;
 
-/** The persisted outcome under `key`, or `undefined` when no attempt ever settled under it. */
 export async function readCompactionSummary(
   reader: DocumentReader,
   conversationId: ConversationId,
@@ -237,12 +145,6 @@ async function persistSummaryRecord(
   }, context);
 }
 
-/**
- * The stable key of one summary: same replaced range, same boundary, same previous cycle, same
- * facts, same model and same narrative/snapshot budget ⇒ same result, reusable across restarts.
- * A later compaction over an identical range chains after a different previous cycle, so it
- * derives a different key and never reuses a snapshot whose `sources.after` would rewind.
- */
 export function deriveCompactionKey(input: {
   readonly conversationId: ConversationId;
   readonly firstKept: EntryId;
@@ -272,15 +174,10 @@ export function deriveCompactionKey(input: {
   return `s${digest.slice(0, 40)}`;
 }
 
-// ---------------------------------------------------------------------------
-// Turn counting (06-F)
-// ---------------------------------------------------------------------------
-
 export const CompactionTurnReceiptSchema = Type.Object(
   {
     version: Version,
     requestId: Identifier,
-    /** The 1-based ordinal this request was counted as. */
     turn: Type.Integer({ minimum: 1 }),
     at: Timestamp,
   },
@@ -317,12 +214,6 @@ export const CompactionTurnCounterDoc = defineDoc({
 
 const UNSET_TURN = { at: -1 } as unknown as CompactionTurnReceipt;
 
-/**
- * Count one completed user request. The receipt (keyed by `requestId`) and the counter move in
- * one commit, so a replay — a recovered request, a redelivered submission — returns the stored
- * count instead of counting again. Callers invoke this once per completed user request;
- * generation retries and tool calls are not user requests and must not call it (06-F).
- */
 export async function recordCompletedUserRequest(
   committer: CompactionCommitter,
   conversationId: ConversationId,
@@ -351,7 +242,6 @@ export async function recordCompletedUserRequest(
   };
 }
 
-/** The persisted count of completed user requests; `0` before the first one. */
 export async function readCompactionTurnCount(
   reader: DocumentReader,
   conversationId: ConversationId,
@@ -362,19 +252,6 @@ export async function readCompactionTurnCount(
   return assertSchema<CompactionTurnCounter>(CompactionTurnCounterSchema, stored, "corrupt-state").count;
 }
 
-// ---------------------------------------------------------------------------
-// Policy, thresholds and evaluation (06-F)
-// ---------------------------------------------------------------------------
-
-/**
- * The native compaction settings derived from the one budget schema (§10): the verbatim tail and
- * the reserve come from the budget and the caller, and `backgroundTokens` — the SDK's distance
- * below blocking — lands the native background trigger exactly on `compactionThresholds`'s
- * (possibly soft-capped) background line, so the SDK and `evaluateCompaction` agree on one line.
- * When a `contextWindow` is given, the window relations are validated — the background threshold
- * must stay below the blocking threshold and the verbatim tail must fit under it — and an
- * impossible combination is an explicit `MemoryError`, never a silently clamped policy.
- */
 export function nativeCompactionPolicy(
   budget: MemoryBudget,
   reserveTokens: number,
@@ -384,8 +261,6 @@ export function nativeCompactionPolicy(
   if (!Number.isInteger(reserveTokens) || reserveTokens <= 0) {
     throw new MemoryError("invalid-input", "reserveTokens must be a positive integer", { detail: { reserveTokens } });
   }
-  // Without a known window there is no blocking line to measure from; the raw target is the only
-  // distance available. With one, the distance is derived so the trigger sits on the capped line.
   let backgroundTokens = budget.backgroundTargetTokens;
   if (contextWindow !== undefined) {
     if (!Number.isInteger(contextWindow) || contextWindow <= reserveTokens) {
@@ -414,12 +289,6 @@ export function nativeCompactionPolicy(
   };
 }
 
-/**
- * The SDK's thresholds from one window (§14.4): blocking `C - R`, background one target lower —
- * but never above the budget's soft context cap. For a 1M-window model the raw distance would put
- * the background line near the blocking line (~918Ki) and leave the active context unbounded; the
- * cap pulls it down to the configured ceiling while small windows keep the raw distance.
- */
 export function compactionThresholds(
   contextWindow: number,
   reserveTokens: number,
@@ -434,12 +303,6 @@ export type CompactionEvaluation =
   | { readonly kind: "rounds" }
   | { readonly kind: "none" };
 
-/**
- * Decide whether this request should evaluate compaction. Token pressure wins and never waits
- * for the round count — one large tool turn can trigger it (§10). Rounds only *evaluate*: they
- * yield a `rounds` decision when there is something worth summarizing, and `none` otherwise,
- * so twenty short requests evaluate without being force-compacted (06-F).
- */
 export function evaluateCompaction(input: {
   readonly inputTokens: number;
   readonly contextWindow: number;
@@ -457,11 +320,6 @@ export function evaluateCompaction(input: {
   return { kind: "none" };
 }
 
-// ---------------------------------------------------------------------------
-// Prefix fingerprint (06-G)
-// ---------------------------------------------------------------------------
-
-/** Digests of the three logical prefix blocks and of the prefix as a whole. Bytes, not claims. */
 export type PrefixFingerprint = {
   readonly digest: string;
   readonly instructions: string;
@@ -469,13 +327,6 @@ export type PrefixFingerprint = {
   readonly tools: string;
 };
 
-/**
- * Fingerprint one adapted request's prefix: block A (instructions text), block B (the rendered
- * snapshot text, empty before the first cycle) and the offered tool names, in offer order. The
- * fingerprint is a local byte identity: the same logical blocks produce the same digest, and a
- * changed digest says the prefix moved. It does NOT prove a provider cache hit — TTL, cache
- * granularity and billing are provider behaviour and remain to be verified (design §10).
- */
 export function requestPrefixFingerprint(input: {
   readonly instructionsText: string;
   readonly snapshotText: string;
@@ -489,7 +340,6 @@ export function requestPrefixFingerprint(input: {
 
 export type PrefixBlock = "instructions" | "snapshot" | "tools";
 
-/** Which prefix blocks moved between two requests; loading a new tool schema moves `tools`. */
 export function comparePrefix(
   previous: PrefixFingerprint,
   next: PrefixFingerprint,
@@ -505,14 +355,9 @@ function digestText(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-// ---------------------------------------------------------------------------
-// Published heads: decoding and the native-summary compatibility path (§7)
-// ---------------------------------------------------------------------------
-
 const SUMMARY_OPEN = "<summary>";
 const SUMMARY_CLOSE = "</summary>";
 
-/** The summary body a published entry carries, without the native wrapper; `undefined` if none. */
 export function summaryBodyOfEntry(entry: EntryRecord): string | undefined {
   for (const message of entry.model ?? []) {
     const text = messageText(message);
@@ -528,21 +373,11 @@ export function summaryBodyOfEntry(entry: EntryRecord): string | undefined {
   return undefined;
 }
 
-/**
- * The application snapshot a published head carries. `undefined` is the compatibility path: a
- * native or pre-upgrade summary, whose whole body is narrative. A present-but-corrupt or
- * unknown-version block throws (`snapshotFromHead`), never a silent narrative downgrade.
- */
 export function publishedSnapshot(entry: EntryRecord): CycleSnapshot | undefined {
   const body = summaryBodyOfEntry(entry);
   return body === undefined ? undefined : snapshotFromHead(body);
 }
 
-// ---------------------------------------------------------------------------
-// Cycle-switch confirmation (§14.5)
-// ---------------------------------------------------------------------------
-
-/** The durable reads a confirmation needs; `createHarnessConfirmDeps` binds a real Harness. */
 export type CompactionConfirmDeps = {
   readonly getTask: (
     taskId: TaskId,
@@ -576,17 +411,10 @@ export type CompactionConfirmation =
   | {
       readonly status: "switched";
       readonly entryId: EntryId;
-      /** The decoded snapshot; `undefined` with `native: true` for a native summary head. */
       readonly snapshot: CycleSnapshot | undefined;
       readonly native: boolean;
     };
 
-/**
- * Confirm a cycle switch from durable facts only. Both §14.5 paths end at the same test — the
- * new entry IS the active head — so a restart re-scan answers exactly what the live run saw:
- * submission `done` after reopen, or the blocking task's `outcome.result.entryId` against the
- * head.
- */
 export async function confirmCompactionCycle(
   deps: CompactionConfirmDeps,
   conversationId: ConversationId,
@@ -604,7 +432,6 @@ export async function confirmCompactionCycle(
   if (outcome.status !== "completed") return { status: "not-published", reason: `task-${outcome.status}` };
 
   const result = outcome.result ?? {};
-  // Blocking path: the generation-owned compaction appended directly; there is no submission.
   if (result.entryId !== undefined) {
     const view = await deps.contextView(conversationId, context);
     if (view.head === undefined || view.head.id !== result.entryId) {
@@ -612,10 +439,8 @@ export async function confirmCompactionCycle(
     }
     return switched(view.head);
   }
-  // Submission path: the conversation-owned compaction queued its summary write.
   const submission = await deps.submissionByRequest(conversationId, `compaction:${taskId}`, context);
   if (submission === undefined) {
-    // A completed task with no entry and no submission selected nothing to compact.
     return { status: "not-published", reason: "nothing-compacted" };
   }
   if (submission.status === "queued" || submission.status === "placed") {
@@ -624,7 +449,6 @@ export async function confirmCompactionCycle(
   if (submission.status === "unanswered") {
     return { status: "not-published", reason: `submission-unanswered:${submission.reason ?? "stale"}` };
   }
-  // `done`: the write landed; it switches the cycle only as the active head.
   const view = await deps.contextView(conversationId, context);
   if (view.head === undefined || submission.entry === undefined || view.head.id !== submission.entry) {
     return { status: "not-published", reason: "head-mismatch" };
@@ -637,7 +461,6 @@ function switched(head: EntryRecord): CompactionConfirmation {
   return { status: "switched", entryId: head.id, snapshot, native: snapshot === undefined };
 }
 
-/** Bind the confirmation deps to a Harness: task records, submissions and the live context view. */
 export function createHarnessConfirmDeps(harness: Harness): CompactionConfirmDeps {
   return {
     getTask: async (taskId, context) => (await harness.getTask(taskId, context)) as never,
@@ -654,24 +477,14 @@ export function createHarnessConfirmDeps(harness: Harness): CompactionConfirmDep
   };
 }
 
-// ---------------------------------------------------------------------------
-// The beforeCompact adapter
-// ---------------------------------------------------------------------------
-
 export const SUMMARY_SYSTEM_PROMPT = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a continuity narrative that another LLM will use to continue the work.
 
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the narrative.
 
 Preserve, in concise prose or short lists: the goal, key decisions and their rationale, constraints and preferences, what is done, what is in progress, what is blocked, the next steps, and critical references (exact file paths, function names, error messages). If the conversation starts with an earlier summary, preserve its information and fold the newer messages into it. Do not invent facts. Preserve dates and times exactly as stated: never invent or complete a missing year, month, or day — when the source gives only a month and a day, write only the month and the day. Do not emit any structured state block: the host appends the exact working state separately.`;
 
-/** Longest tool-result text the serialized summary source keeps; truncation is always marked. */
 const TOOL_RESULT_MAX_CHARS = 2_000;
 
-/**
- * Build the compaction extension. The factory validates its options eagerly — a bad attempt
- * budget or an unusable budget schema is a host configuration error, reported before any
- * compaction runs, not discovered inside a hook.
- */
 export function createCompactionExtension(options: CompactionExtensionOptions): Extension {
   if (options.commit === undefined || typeof options.commit.commit !== "function") {
     throw new MemoryError("invalid-input", "createCompactionExtension requires a host commit");
@@ -707,8 +520,6 @@ export function createCompactionExtension(options: CompactionExtensionOptions): 
     hooks: [
       hook(CompactionTask, {
         beforeCompact: async (compaction, api, ctx) => {
-          // Cancellation is the only throw: once the signal has fired, propagate it so the
-          // task settles `aborted` (§12.5). Every other failure declines, below.
           ctx.abortSignal?.throwIfAborted();
           const facts = await resolveFacts(config.facts);
           const outcome = await runCompaction(config, compaction, api, ctx, facts).catch((error: unknown) => {
@@ -743,7 +554,6 @@ type HookOutcome =
   | { readonly kind: "succeeded" | "reused"; readonly key: string; readonly attempts: number; readonly rendered: string }
   | { readonly kind: "declined"; readonly key: string | undefined; readonly attempts: number; readonly error: MemoryError };
 
-/** The compaction the hook receives, exactly as the SDK declares it — no copied shape. */
 type BeforeCompactInput = Parameters<CompactionHooks["beforeCompact"]>[0];
 
 async function runCompaction(
@@ -761,13 +571,10 @@ async function runCompaction(
   facts: SnapshotFacts,
 ): Promise<HookOutcome> {
   const { conversationId } = api;
-  // The summary model is resolved once per run: one compaction either reuses or produces a
-  // summary for exactly the model the routing names at this moment.
   const modelRef = typeof config.model === "function" ? config.model() : config.model;
   const entries = compaction.entries;
   const through = entries.length === 0 ? null : entries[entries.length - 1]!.id;
 
-  // --- The previous cycle (pure decode of the replaced head, §7) ---------------------------
   let previous: CycleSnapshot | undefined;
   let previousNarrative = "";
   const headEntry = entries[0];
@@ -777,8 +584,6 @@ async function runCompaction(
       try {
         previous = snapshotFromHead(body);
       } catch (error) {
-        // A corrupt or unknown-version application block is an explicit failure (§7): decline
-        // and record it; never reinterpret the block as narrative and publish over it.
         const failure = error instanceof MemoryError ? error : new MemoryError("corrupt-state", "Previous snapshot is unreadable");
         const key = deriveCompactionKey({
           conversationId, firstKept: compaction.firstKept, through, anchor: lastAnchor(entries),
@@ -787,13 +592,11 @@ async function runCompaction(
         await persistFailure(config, conversationId, key, compaction.firstKept, through, 0, failure, ctx);
         return { kind: "declined", key, attempts: 0, error: failure };
       }
-      // A decoded snapshot contributes its narrative; a native body is narrative in full.
       previousNarrative = previous === undefined ? body : previous.narrative;
     }
   }
   const previousThrough = previous?.sources?.through ?? null;
 
-  // --- The stable key and the saved-result reuse (§7 recovery) ------------------------------
   const anchor = lastAnchor(entries);
   const key = deriveCompactionKey({
     conversationId, firstKept: compaction.firstKept, through, anchor,
@@ -803,11 +606,8 @@ async function runCompaction(
   if (saved !== undefined && saved.status === "succeeded" && saved.rendered !== null && saved.narrative !== null) {
     const reused = validateSaved(saved, compaction.firstKept, through);
     if (reused !== undefined) return { kind: "reused", key, attempts: saved.attempts, rendered: reused };
-    // A saved record that no longer validates is not trusted and not returned; recompute below
-    // and overwrite it with this run's settled outcome.
   }
 
-  // --- The boundary working state (anchor rule, see the file header) ------------------------
   let baseline: WorkingState;
   let boundaryAnchor: EntryId;
   if (anchor !== null) {
@@ -820,7 +620,6 @@ async function runCompaction(
     }
     boundaryAnchor = anchor;
   } else {
-    // No anchor in the replaced range: probe the state as of the last replaced entry.
     const probe = through;
     if (probe === null) {
       const failure = new MemoryError("invalid-input", "Compaction replaced no entries");
@@ -847,7 +646,6 @@ async function runCompaction(
     boundaryAnchor = probe;
   }
 
-  // --- The summary call: attempts, usage, cancellation (§12.5) ------------------------------
   const model = api.models.getModel(modelRef.provider, modelRef.modelId);
   if (model === undefined) {
     const failure = new MemoryError("model-failure", `Summary model ${modelRef.provider}/${modelRef.modelId} is not available`);
@@ -872,7 +670,6 @@ async function runCompaction(
         { role: "user", content: [{ type: "text", text: source }], timestamp: now },
       ],
     }, { signal: ctx.abortSignal, cacheRetention: "none", maxTokens });
-    // Every attempt is real model I/O: account it before judging the result (§12.5).
     if (message.usage !== undefined) {
       await recordSummaryUsage(config.commit, conversationId, message.usage, ctx);
       if (config.onUsage !== undefined) {
@@ -886,12 +683,10 @@ async function runCompaction(
             durationMs: Math.max(0, Date.now() - now),
           });
         } catch {
-          // Usage ledger recording is best-effort observability and never blocks compaction.
         }
       }
     }
     if (message.stopReason === "aborted") {
-      // Propagate the task's own cancellation; an abort from elsewhere is a failed attempt.
       ctx.abortSignal?.throwIfAborted();
       lastFailure = new MemoryError("cancelled", "Summary call was aborted");
       break;
@@ -902,8 +697,6 @@ async function runCompaction(
       break;
     }
     lastFailure = judged.error;
-    // Only a provider `error` is worth another attempt; an incomplete summary (length, empty,
-    // tool call, over the narrative budget) declines rather than republishing a guess.
     if (message.stopReason !== "error") break;
   }
   if (narrative === undefined) {
@@ -912,7 +705,6 @@ async function runCompaction(
     return { kind: "declined", key, attempts, error: failure };
   }
 
-  // --- Assemble B: the narrative plus the exact boundary state ------------------------------
   const cycleId = `cycle:${api.taskId}`;
   let rendered: string;
   try {
@@ -926,13 +718,11 @@ async function runCompaction(
     });
     rendered = renderSnapshot(snapshot);
   } catch (error) {
-    // Exact state over its bound is refused, never truncated or paraphrased into the narrative.
     const failure = error instanceof MemoryError ? error : new MemoryError("budget-exceeded", "Snapshot cannot be rendered within its bound");
     await persistFailure(config, conversationId, key, compaction.firstKept, through, attempts, failure, ctx);
     return { kind: "declined", key, attempts, error: failure };
   }
 
-  // Persist BEFORE returning: a later re-run of this task reuses these exact bytes.
   await persistSummaryRecord(config.commit, conversationId, {
     version: MEMORY_SCHEMA_VERSION,
     key,
@@ -952,7 +742,6 @@ async function runCompaction(
   return { kind: "succeeded", key, attempts, rendered };
 }
 
-/** A saved result is reused only if its rendered bytes still decode to this exact range. */
 function validateSaved(saved: CompactionSummaryRecord, firstKept: EntryId, through: EntryId | null): string | undefined {
   if (saved.rendered === null || saved.firstKept !== firstKept) return undefined;
   try {
@@ -978,8 +767,6 @@ async function persistFailure(
   ctx: Context,
 ): Promise<void> {
   const model = typeof config.model === "function" ? config.model() : config.model;
-  // Best effort: the decline itself is the contract; a failed failure-record must not turn a
-  // decline into a thrown hook error (which would fall back to the default summary).
   await persistSummaryRecord(config.commit, conversationId, {
     version: MEMORY_SCHEMA_VERSION,
     key,
@@ -1007,7 +794,6 @@ function notify(config: { readonly onResult: CompactionExtensionOptions["onResul
   try {
     config.onResult?.(observation);
   } catch {
-    // Observation never fails a compaction.
   }
 }
 
@@ -1015,7 +801,6 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === "AbortError" || error.message.toLowerCase().includes("abort"));
 }
 
-/** The last working anchor inside the replaced range, or `null` when the range holds none. */
 function lastAnchor(entries: readonly EntryRecord[]): EntryId | null {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     if (entries[index]!.kind === WORKING_ANCHOR_KIND) return entries[index]!.id;
@@ -1023,11 +808,6 @@ function lastAnchor(entries: readonly EntryRecord[]): EntryId | null {
   return null;
 }
 
-/**
- * Accumulate one attempt's usage into the application bucket, in the 01-E shape. Hook-internal
- * calls produce no native usage record, so this is the only accounting — and because native
- * generation/summarization keep their own keys, nothing is counted twice (§12.5).
- */
 async function recordSummaryUsage(
   committer: CompactionCommitter,
   conversationId: ConversationId,
@@ -1054,7 +834,6 @@ async function recordSummaryUsage(
   }, context);
 }
 
-/** Judge one summary response: only a clean `stop` with bounded plain text is a narrative. */
 function judgeSummary(
   message: AssistantMessage,
   narrativeTokens: number,
@@ -1072,12 +851,6 @@ function judgeSummary(
   return { narrative: text };
 }
 
-/**
- * The summarizer's source: the previous narrative first (the head message itself is not
- * repeated), then the replaced messages serialized as plain text — visible text, tool calls and
- * tool results, system messages omitted. Tool results are truncated at a fixed bound and the
- * truncation is stated, never presented as the complete result.
- */
 function summarySource(
   messages: readonly Message[],
   previousNarrative: string,
@@ -1098,7 +871,6 @@ function serializeMessages(messages: readonly Message[], skipHeadSummary: boolea
   for (const message of messages) {
     if (message.role === "system") continue;
     if (skipHeadSummary && !skipped && message.role === "user") {
-      // The head marker's own message restates the previous summary, already given above.
       const text = messageText(message);
       if (text.includes("compacted into the following summary")) {
         skipped = true;
@@ -1128,14 +900,12 @@ function truncateToolResult(text: string): string {
   return `${text.slice(0, TOOL_RESULT_MAX_CHARS)}\n\n[... ${text.length - TOOL_RESULT_MAX_CHARS} more characters truncated — the full tool result remains in the stored entries]`;
 }
 
-/** The plain text of one message: its string content or its text blocks, nothing else. */
 function messageText(message: Message): string {
   if (typeof message.content === "string") return message.content;
   if (!Array.isArray(message.content)) return "";
   return message.content.flatMap((block) => (block.type === "text" && block.text !== undefined ? [block.text] : [])).join("\n");
 }
 
-/** A detached JSON copy; a transaction draft cannot leave its commit (cf. working.ts). */
 function detach<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }

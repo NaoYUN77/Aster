@@ -28,14 +28,11 @@ export type DriveFileSummary = {
 
 export type DriveFile = DriveFileSummary & {
   readonly description: string;
-  /** Plain text of a Google Doc, or an empty string for any other file type. */
   readonly content: string;
   readonly truncated: boolean;
-  /** Explains why content is absent and what the caller can do instead. */
   readonly note: string;
 };
 
-/** Google Drive client for metadata, Docs export and plain-text files. It never downloads or uploads binary content. */
 export class GoogleDriveClient {
   readonly #api: ConnectorApi;
 
@@ -51,7 +48,6 @@ export class GoogleDriveClient {
     const q = query.trim();
     if (q.length > 256) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "query must be at most 256 characters");
     const pageSize = Math.min(50, Math.max(1, Math.trunc(options.maxResults ?? 20)));
-    // Drive search grammar: quote the term and escape quotes/backslashes so it cannot widen the query.
     const literal = q.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
     const params = new URLSearchParams({
       q: `(name contains '${literal}' or fullText contains '${literal}') and trashed = false`,
@@ -100,7 +96,6 @@ export class GoogleDriveClient {
     return { ...summary, description, content: "", truncated: false, note };
   }
 
-  /** Creates a plain-text file owned by the connected account. No binary upload exists here. */
   async createFile(
     token: string,
     input: { readonly name: string; readonly content: string },
@@ -113,10 +108,6 @@ export class GoogleDriveClient {
     return fileIdentity(result);
   }
 
-  /**
-   * Renames and/or replaces the text content of a file. Only files Aster can write (created or
-   * opened through the drive.file scope) succeed; Google Docs are not editable here.
-   */
   async updateFile(
     token: string,
     fileId: string,
@@ -147,7 +138,6 @@ export class GoogleDriveClient {
 
 }
 
-/** multipart/related: a JSON metadata part followed by the UTF-8 text part. */
 function multipartBody(metadata: Record<string, unknown>, content: string): { body: string; contentType: string } {
   let boundary = `aster-${randomUUID().replace(/-/g, "")}`;
   for (let attempt = 0; attempt < 5 && content.includes(boundary); attempt += 1) {
@@ -193,4 +183,3 @@ function summaryFrom(value: unknown): DriveFileSummary | undefined {
     webViewLink: typeof value.webViewLink === "string" ? value.webViewLink : "",
   };
 }
-

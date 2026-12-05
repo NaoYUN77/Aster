@@ -13,26 +13,12 @@ const LOCK_POLL_MIN_MS = 25;
 const LOCK_POLL_MAX_MS = 200;
 
 export type FileOAuthStateStoreOptions = {
-  /** How long to wait for another process's refresh lock before throwing `McpRefreshLockBusyError`. */
   readonly lockTimeoutMs?: number;
-  /** Age past which a leftover lock file is treated as orphaned from a crashed process. */
   readonly staleLockMs?: number;
 };
 
-/**
- * Durable OAuth state for one MCP server (`McpOAuthServerStore`).
- *
- * The file contains tokens, so it lives under the data directory with owner-only permissions and
- * is replaced atomically. A missing file means "not authorized yet"; any other read error is real
- * and stops that server from connecting.
- *
- * `withRefreshLock()` coordinates rotating refresh tokens both in-process and across processes
- * (for example a running Aster daemon and `npm run mcp:auth`) via an exclusive lock file.
- */
 export class FileOAuthStateStore implements McpOAuthServerStore {
-  /** Never rejects: a failed write is reported to its own caller and does not poison later writes. */
   #writes: Promise<void> = Promise.resolve();
-  /** In-process serialization for refresh locks so local callers queue cleanly before hitting disk. */
   #localLock: Promise<void> = Promise.resolve();
   readonly #lockTimeoutMs: number;
   readonly #staleLockMs: number;
@@ -57,15 +43,12 @@ export class FileOAuthStateStore implements McpOAuthServerStore {
   }
 
   save(state: McpOAuthState): Promise<void> {
-    // Swallow the previous outcome before queueing: keeping a rejected promise in the chain would make
-    // every later save and load fail with that first error, even after the cause is gone.
     const write = this.#writes.catch(() => {}).then(async () => {
       await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
       const temporary = `${this.path}.${process.pid}.${Date.now()}.tmp`;
       await writeFile(temporary, JSON.stringify(state), { mode: 0o600 });
       await rename(temporary, this.path);
     });
-    // The caller sees this write's failure; the stored chain never holds a rejection.
     this.#writes = write.catch(() => {});
     return write;
   }
@@ -108,7 +91,6 @@ export class FileOAuthStateStore implements McpOAuthServerStore {
         };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        // Reclaim an orphaned lock file left behind by a crashed process.
         try {
           const info = await stat(lockPath);
           if (Date.now() - info.mtimeMs >= this.#staleLockMs) {

@@ -36,7 +36,6 @@ export type ConnectorServiceOptions = {
   readonly ownerId: string;
   readonly dataDir: string;
   readonly hub?: EventHub;
-  /** Server-side OAuth app storage; enables the oauth-config endpoints. */
   readonly apps?: OAuthAppWriter;
   readonly fetch?: typeof fetch;
   readonly log?: (line: string) => void;
@@ -48,7 +47,6 @@ export type ConnectorList = {
   readonly connections: readonly ConnectorConnection[];
 };
 
-/** Masked OAuth-app view for the oauth-config endpoints; the secret itself never leaves the service. */
 export type OAuthConfigView = {
   readonly provider: OAuthProvider;
   readonly configured: boolean;
@@ -58,10 +56,6 @@ export type OAuthConfigView = {
   readonly callbackUrl: string;
 };
 
-/**
- * Application-level connector operations. HTTP routes and model tools share it, so a connection
- * created by one client is immediately visible to every other client and to the tool surface.
- */
 export class ConnectorService {
   readonly #store: ConnectorStore;
   readonly #oauth: ConnectorOAuth;
@@ -151,10 +145,6 @@ export class ConnectorService {
     return result;
   }
 
-  /**
-   * Stdio connectors for the MCP host. The allowlist is re-checked on every boot, so removing a
-   * command disables an existing row instead of trusting what was valid when it was created.
-   */
   async stdioServers(): Promise<McpStdioServerConfig[]> {
     const MAX_STDIO_SERVERS = 4;
     const configs = this.#store.stdioConfigs(this.#ownerId);
@@ -195,16 +185,9 @@ export class ConnectorService {
     return servers;
   }
 
-  /**
-   * Remove the stored credential and mark the connection revoked. The row (and its slug) stays so
-   * the same connection can be authorized again; until then tools of that provider refuse to run.
-   * Repeating the call is harmless.
-   */
   async disconnect(slug: string): Promise<void> {
     const connection = this.#store.get(this.#ownerId, slug);
     if (connection === undefined) throw new ConnectorError("CONNECTOR_NOT_FOUND", "connector was not found");
-    // Clear the vault first: if the broker is unreachable, keep the local row connected rather
-    // than revoking here while a usable token remains in the broker.
     await this.#vault.remove(connection);
     if (!this.#store.disconnect(connection.id)) {
       throw new ConnectorError("CONNECTOR_NOT_FOUND", "connector was not found");
@@ -261,12 +244,10 @@ export class ConnectorService {
     }
   }
 
-  /** The optional app URL for the OAuth success page; undefined means the page stays put. */
   get oauthReturnUrl(): string | undefined {
     return this.#config.oauthReturnUrl;
   }
 
-  /** Masked view of one provider's OAuth app: sources and flags only, never the secret. */
   async oauthConfig(provider: unknown): Promise<OAuthConfigView> {
     if (!isOAuthProvider(provider)) {
       throw new ConnectorError("CONNECTOR_INVALID_PROVIDER", "unsupported connector provider");
@@ -274,7 +255,6 @@ export class ConnectorService {
     return this.#oauth.appConfig(provider);
   }
 
-  /** Store a provider's OAuth app credentials; they then win over the provisioned secret files. */
   async setOAuthConfig(provider: unknown, body: unknown): Promise<OAuthConfigView> {
     if (!isOAuthProvider(provider)) {
       throw new ConnectorError("CONNECTOR_INVALID_PROVIDER", "unsupported connector provider");
@@ -286,10 +266,6 @@ export class ConnectorService {
     return this.#oauth.appConfig(provider);
   }
 
-  /**
-   * Finish an authorization from a pasted callback URL (or raw code/state): the session lookup and
-   * token exchange are identical to the redirect callback route.
-   */
   async completeOAuthUrl(provider: unknown, body: unknown): Promise<ConnectorConnection> {
     if (!isOAuthProvider(provider)) {
       throw new ConnectorError("CONNECTOR_INVALID_PROVIDER", "unsupported connector provider");
@@ -579,8 +555,6 @@ export class ConnectorService {
     this.#broker.revokeAll();
   }
 
-  // --- Feishu ---
-
   async listFeishuChats(input: { readonly connection?: string; readonly pageSize?: number }, binding: CredentialBinding) {
     return this.#call("feishu", "connector_feishu_list_chats", input, binding, (token) => this.#feishu.listChats(token, defined(input, "pageSize")));
   }
@@ -655,8 +629,6 @@ export class ConnectorService {
     return this.#call("feishu", "connector_feishu_update_event", input, binding, (token) => this.#feishu.updateEvent(token, input.eventId, defined(input, "summary", "description")));
   }
 
-  // --- Slack ---
-
   async listSlackChannels(input: { readonly connection?: string; readonly limit?: number }, binding: CredentialBinding) {
     return this.#call("slack", "connector_slack_list_channels", input, binding, (token) => this.#slack.listChannels(token, defined(input, "limit")));
   }
@@ -688,8 +660,6 @@ export class ConnectorService {
   ) {
     return this.#call("slack", "connector_slack_delete_message", input, binding, (token) => this.#slack.deleteMessage(token, input.channel, input.ts));
   }
-
-  // --- Discord ---
 
   async listDiscordGuilds(input: { readonly connection?: string }, binding: CredentialBinding) {
     return this.#call("discord", "connector_discord_list_guilds", input, binding, (token) => this.#discord.listGuilds(token));
@@ -729,8 +699,6 @@ export class ConnectorService {
   ) {
     return this.#call("discord", "connector_discord_delete_message", input, binding, (token) => this.#discord.deleteMessage(token, input.channelId, input.messageId));
   }
-
-  // --- Spotify ---
 
   async searchSpotify(
     input: { readonly connection?: string; readonly query: string; readonly type?: string; readonly limit?: number },
@@ -819,8 +787,6 @@ export class ConnectorService {
       }
       throw error;
     }
-    // The capability is consumed immediately; the token exists only as the local `token` value and
-    // as the upstream request's Authorization header.
     const capability = this.#broker.issue({ ...binding, connectionId: connection.id, tool }, token, this.#config.leaseTtlMs);
     const leased = this.#broker.consume(capability, { ...binding, connectionId: connection.id, tool });
     try {
@@ -852,7 +818,6 @@ export class ConnectorService {
   }
 
   #requestCredential(connection: ConnectorConnection, tool: string, binding: CredentialBinding): void {
-    // No secret and no capability: only enough for the UI to offer the server-side OAuth flow.
     this.#hub?.broadcast("credential.request", {
       connectionId: connection.id,
       provider: connection.provider,
@@ -880,7 +845,6 @@ function stateInvalid(): ConnectorError {
   return new ConnectorError("CONNECTOR_OAUTH_STATE_INVALID", "OAuth state is invalid or has expired");
 }
 
-/** Accept `{callbackUrl}` or `{code, state}` and normalize both into the code/state pair. */
 function parseOAuthCompletion(body: unknown): { readonly code: string; readonly state: string } {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     throw new ConnectorError("CONNECTOR_INVALID_INPUT", "body must be an object with callbackUrl or code and state");

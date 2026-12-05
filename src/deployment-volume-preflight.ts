@@ -45,7 +45,6 @@ async function metadata(path: string, optional = false): Promise<Stats | undefin
 function permissions(stat: Stats, uid: number, directory: boolean, confidential: boolean): void {
   const subject = directory ? "VOLUME" : "STATE";
   if (stat.uid !== uid) fail(`${subject}_OWNER_MISMATCH`);
-  // Check service-owner access, not the privileged operator's ability to bypass permissions.
   const required = directory ? 0o700 : 0o600;
   const forbidden = (confidential ? 0o077 : 0o022) | 0o7000 | (directory ? 0 : 0o111);
   if ((stat.mode & required) !== required || (stat.mode & forbidden) !== 0) fail(`${subject}_MODE_UNSAFE`);
@@ -70,7 +69,6 @@ async function regularFile(path: string, uid: number, confidential: boolean, opt
   permissions(stat, uid, false, confidential);
   if (stat.size > MAX_DATABASE_BYTES) fail("STATE_TOO_LARGE");
   try {
-    // A FIFO cannot block this open even if the offline input was replaced between checks.
     const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
     try {
       const opened = await file.stat();
@@ -86,7 +84,6 @@ async function regularFile(path: string, uid: number, confidential: boolean, opt
   return stat;
 }
 
-/** Only a read-only filesystem mount makes SQLite WAL reads unable to modify/create SHM. */
 async function readOnlyMount(path: string): Promise<boolean> {
   if (process.platform !== "linux") return false;
   try {
@@ -125,13 +122,10 @@ async function inspectDatabase<T>(path: string, uid: number, confidential: boole
   const wal = await regularFile(`${path}-wal`, uid, confidential, true);
   await regularFile(`${path}-shm`, uid, confidential, true);
   const journal = await regularFile(`${path}-journal`, uid, confidential, true);
-  // A hot rollback journal requires recovery writes. Never recover it during a preflight.
   if (journal && journal.size > 0) fail("SQLITE_OFFLINE_STATE_REQUIRED");
   const hasWal = wal !== undefined && wal.size > 0;
   if (hasWal && !await readOnlyMount(path)) fail("SQLITE_OFFLINE_STATE_REQUIRED");
   const uri = pathToFileURL(path);
-  // immutable skips WAL, so use it only when there is no WAL to ignore. On a read-only
-  // mount normal mode can read committed WAL, or fail closed if SQLite needs recovery.
   if (!hasWal) uri.searchParams.set("immutable", "1");
   let db: DatabaseSync | undefined;
   try {
@@ -152,9 +146,6 @@ function requireInitialized(db: DatabaseSync): void {
   }
 }
 
-/** Offline metadata only. The caller must stop all writers and mount the volume read-only.
- * No password verification, decryption, migrations, recovery, ACL audit or full-volume integrity claim.
- */
 export async function preflightDeploymentVolumes(options: DeploymentVolumePreflightOptions): Promise<{
   status: "offline-volume-metadata-ok";
   code: "VOLUME_METADATA_OK";
@@ -164,7 +155,6 @@ export async function preflightDeploymentVolumes(options: DeploymentVolumePrefli
     fail("ARGUMENTS_INVALID");
   }
   const app = resolve(options.appVolume);
-  // Check each component below the explicit volume root; never walk arbitrary volume contents.
   await directory(app, 1000);
   await inspectDatabase(join(app, "agent.sqlite"), 1000, false, requireInitialized);
   const webDbPath = join(app, "web.sqlite");

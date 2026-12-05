@@ -6,7 +6,6 @@ const MESSAGE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const METADATA_HEADERS = ["Subject", "From", "To", "Date"] as const;
 const MAX_SUBJECT = 256;
 const MAX_BODY = 20_000;
-/** System labels that would delete, spam or otherwise bypass the read/write scope are not settable. */
 const UNSAFE_LABELS = new Set(["TRASH", "SPAM"]);
 
 export type GmailClientOptions = {
@@ -30,7 +29,6 @@ export type GmailMessage = GmailSearchHit & {
   readonly truncated: boolean;
 };
 
-/** Gmail client. Send, draft and label changes only; nothing here deletes or trashes a message. */
 export class GmailClient {
   readonly #api: ConnectorApi;
 
@@ -57,8 +55,6 @@ export class GmailClient {
         ? [{ id: entry.id, threadId: typeof entry.threadId === "string" ? entry.threadId : "" }]
         : []).slice(0, maxResults)
       : [];
-    // Metadata calls make the search result useful without a second tool round trip. They are
-    // bounded by `maxResults` (<= 10) and each has its own timeout.
     const hits = await Promise.all(ids.map(async ({ id, threadId }) => {
       try {
         const message = await this.#metadata(token, id);
@@ -94,7 +90,6 @@ export class GmailClient {
     };
   }
 
-  /** Sends a plain-text message. Only the new message identity is returned. */
   async sendMessage(
     token: string,
     input: { readonly to: string; readonly subject: string; readonly body: string },
@@ -120,7 +115,6 @@ export class GmailClient {
     return { draftId: result.id, messageId: typeof message.id === "string" ? message.id : "" };
   }
 
-  /** Archive / mark read / add one label. Remove-only operations never cover TRASH or SPAM. */
   async modifyLabels(
     token: string,
     id: string,
@@ -184,7 +178,6 @@ export class GmailClient {
 
 }
 
-/** Walks a Gmail MIME payload and returns the first non-empty text/plain part. */
 function extractText(payload: Record<string, unknown>, depth: number): string {
   if (depth > 10) return "";
   const mimeType = typeof payload.mimeType === "string" ? payload.mimeType : "";
@@ -205,7 +198,6 @@ function extractText(payload: Record<string, unknown>, depth: number): string {
   return "";
 }
 
-/** Builds the RFC 2822 message and returns it base64url-encoded for the Gmail API. */
 function messageRaw(input: { readonly to: string; readonly subject: string; readonly body: string }): string {
   const recipients = emailList(input.to);
   const subject = input.subject.trim();
@@ -230,4 +222,3 @@ function messageRaw(input: { readonly to: string; readonly subject: string; read
   ].join("\r\n");
   return Buffer.from(message, "utf8").toString("base64url");
 }
-

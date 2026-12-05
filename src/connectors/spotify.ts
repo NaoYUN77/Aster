@@ -49,7 +49,6 @@ export type SpotifyControlInput = {
   readonly positionMs?: number;
 };
 
-/** Spotify Web API client. Playback and playlist read + modify; a 204 player means no active device. */
 export class SpotifyClient {
   readonly #api: ConnectorApi;
   readonly #fetch: typeof fetch;
@@ -187,7 +186,6 @@ export class SpotifyClient {
     return playlistFrom(body);
   }
 
-  /** Edit playlist details and/or append items; at least one change is required. */
   async updatePlaylist(
     token: string,
     playlistId: string,
@@ -246,4 +244,3 @@ function playlistFrom(entry: Record<string, unknown>): SpotifyPlaylist {
     url: isRecord(entry.external_urls) && typeof entry.external_urls.spotify === "string" ? entry.external_urls.spotify : "",
   };
 }
-

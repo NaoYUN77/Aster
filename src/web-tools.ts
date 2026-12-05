@@ -20,13 +20,6 @@ type QueuedWaiter = {
   readonly cleanup: () => void;
 };
 
-/**
- * Bounded concurrency gate with optional FIFO queueing.
- *
- * When `queueWaitTimeoutMs` is 0 (default), excess callers receive `"busy"` immediately.
- * When positive, callers wait up to `queueWaitTimeoutMs` (or until `signal` aborts, which
- * removes the waiter immediately so cancelled/timed-out sub-agents never leak queue slots).
- */
 function createRequestGate(options: RequestGateOptions) {
   let active = 0;
   const queue: QueuedWaiter[] = [];
@@ -126,7 +119,6 @@ const webFetchOutputSchema = union([
   }),
   failureSchema,
 ]);
-/** Exa reports its own result fields, so this shape is not the DeepSeek one with fields missing. */
 const exaSearchOutputSchema = union([
   obj({
     ok: lit(true),
@@ -145,20 +137,14 @@ const exaSearchOutputSchema = union([
 ]);
 
 export type WebToolsOptions = {
-  /** DeepSeek Search/Fetch credential; without it neither DeepSeek tool is registered. */
   readonly deepseekApiKey?: string;
-  /** Exa Search credential; without it `exa_search` is not registered. */
   readonly exaApiKey?: string;
   readonly fetch?: typeof fetch;
-  /** Max concurrent in-flight web requests across main + sub-agents. Defaults to 2. */
   readonly maxConcurrentRequests?: number;
-  /** Optional FIFO queue wait timeout (ms) before returning BUSY. Defaults to 0 (immediate BUSY). */
   readonly queueWaitTimeoutMs?: number;
-  /** Max queued waiters when `queueWaitTimeoutMs > 0`. Defaults to 16. */
   readonly maxQueuedRequests?: number;
 };
 
-/** Every built-in web tool is trusted, read-only, and reaches a remote API the host pays for. */
 const READ_GOVERNANCE = {
   source: { kind: "builtin" as const, extension: "web-tools" },
   trust: "trusted" as const,
@@ -177,11 +163,6 @@ function toolResult(
   };
 }
 
-/**
- * Built-in web tools bound to host credentials; secrets are never model parameters. Each provider's
- * tools are registered only when the host supplied that provider's credential, and all of them
- * share one concurrency gate because they compete for the same process egress budget.
- */
 export function createWebExtension(options: WebToolsOptions) {
   const gate = createRequestGate({
     maxConcurrent: Math.max(1, Math.trunc(options.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS)),

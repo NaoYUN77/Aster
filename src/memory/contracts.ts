@@ -1,25 +1,3 @@
-// MEM-01 frozen contracts for application-owned memory data (schema version 1).
-//
-// This module is the single source of types and runtime validation for the data this project
-// owns. SDK-owned values (Message, EntryRecord, EntryId, ConversationId, TaskId, UsageDoc) are
-// referenced, never redefined. Each module's boundary is fixed here:
-//
-//   Working      read at a boundary (`workingAtBoundary`), apply `WorkingUpdate` with
-//                `expectedRevision`; returns a `WorkingReceipt` and appends a `WorkingAnchor` entry
-//                in the same commit. The state holds the active task and the preferences that
-//                outlive it. Errors: invalid-input, revision-conflict, missing-evidence,
-//                not-covered, corrupt-state. Side effects: one document write, one entry append,
-//                one receipt document per operation id.
-//   Context      pure: given a `CycleSnapshot` and budget it produces a `ContextPlan`; it performs
-//                no I/O, no model call, and no ordering of its own. Errors are reported in the plan
-//                (`action.kind === "error"`), never thrown for data conditions.
-//   Adapter      maps these contracts onto Documents, Entries and Tasks; it owns the SDK
-//                ordering rules verified by `test/memory-contract.test.ts`.
-//
-// Range semantics are fixed everywhere: a `SourceRange` covers entries `(after, through]` — an
-// exclusive lower bound and an inclusive upper bound over EntryId. `after: null` starts at the
-// beginning of the conversation's visible history. Empty when `after === through`.
-
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Context } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
@@ -35,32 +13,20 @@ import {
 import { Type, type Static, type TSchema } from "typebox";
 import { Value } from "typebox/value";
 
-/** Bump with a `migrate` in the owning definition; every stored value carries its version. */
 export const MEMORY_SCHEMA_VERSION = 1;
-/**
- * Structural version of `personal.working` only. Version 3 has no `profile` field; version 2
- * carried one and version 1 predates it, so `migrateWorkingDocument` strips it. The JSON `version`
- * field stays `MEMORY_SCHEMA_VERSION`, shared with snapshots and receipts.
- */
 export const WORKING_DOC_VERSION = 3;
 export const WORKING_DOC_KIND = "personal.working";
 export const WORKING_ANCHOR_KIND = "personal.working.anchor";
 export const WORKING_COMPLETED_KIND = "personal.working.completed";
 export const WORKING_RECEIPT_KIND = "personal.working.receipt";
 export const CYCLE_SNAPSHOT_KIND = "personal.cycle";
-/**
- * The trailing core-memory write: MEMORY.md's rendered body carried as a passive entry at the
- * context tail, so block A never embeds memory text and stays byte-stable across edits.
- */
 export const CORE_MEMORY_PROJECTION_KIND = "personal.memory.projection";
 export const CYCLE_BLOCK_OPEN = "<cycle-snapshot>";
 export const CYCLE_BLOCK_CLOSE = "</cycle-snapshot>";
-/** A revision the active context lacks; carried in C so the model reads the current state. */
 export const REVISION_BLOCK_OPEN = "<working-revision>";
 export const REVISION_BLOCK_CLOSE = "</working-revision>";
 export const UNKNOWN_DATE = "unknown";
 
-/** Bounds on every stored value; oversized input is rejected, never truncated silently. */
 export const MEMORY_LIMITS = {
   identifier: 64,
   goal: 500,
@@ -87,14 +53,12 @@ const JsonValueSchema = Type.Unsafe<JsonValue>(Type.Unknown());
 const MessageSchema = Type.Unsafe<Message>(Type.Unknown());
 const Text = (max: number) => Type.String({ minLength: 1, maxLength: max });
 
-/** Where one fact came from: a committed entry of a conversation. */
 export const SourceRefSchema = Type.Object(
   { conversationId: ConversationIdSchema, entryId: EntryIdSchema },
   { additionalProperties: false },
 );
 export type SourceRef = Static<typeof SourceRefSchema>;
 
-/** Entries `(after, through]`; `after: null` means from the beginning of the visible history. */
 export const SourceRangeSchema = Type.Object(
   {
     conversationId: ConversationIdSchema,
@@ -123,7 +87,6 @@ const ProgressItemSchema = Type.Object(
   { additionalProperties: false },
 );
 
-/** Model-visible progress item: evidence is an entry id; the host supplies the conversation. */
 const ProgressItemDraftSchema = Type.Object(
   {
     id: Identifier,
@@ -150,7 +113,6 @@ const ActiveTaskSchema = Type.Object(
 );
 export type ActiveTask = Static<typeof ActiveTaskSchema>;
 
-/** The stored task minus `sources`: the host fills them from the update's own evidence. */
 const ActiveTaskDraftSchema = Type.Object(
   {
     status: Type.Literal("active"),
@@ -165,7 +127,6 @@ const ActiveTaskDraftSchema = Type.Object(
   { additionalProperties: false },
 );
 
-/** A preference needs a user source, a scope, and an optional expiry; task completion never clears it. */
 export const PreferenceSchema = Type.Object(
   {
     id: Identifier,
@@ -178,7 +139,6 @@ export const PreferenceSchema = Type.Object(
 );
 export type Preference = Static<typeof PreferenceSchema>;
 
-/** Model-visible preference: the source is an entry id, resolved to a `SourceRef` by the host. */
 const PreferenceDraftSchema = Type.Object(
   {
     id: Identifier,
@@ -190,11 +150,6 @@ const PreferenceDraftSchema = Type.Object(
   { additionalProperties: false },
 );
 
-/**
- * Current business state. Every field is required and absence is `null` or an empty array, so a
- * stored value never contains `undefined`. `revision` starts at 1 and increments only on a business
- * change; `updatedAt` is wall-clock milliseconds and must never enter a rendered snapshot.
- */
 export const WorkingStateSchema = Type.Object(
   {
     version: Version,
@@ -207,11 +162,6 @@ export const WorkingStateSchema = Type.Object(
 );
 export type WorkingState = Static<typeof WorkingStateSchema>;
 
-/**
- * A boundary projection of `WorkingState`: everything a snapshot renders, without `updatedAt`.
- * The write time belongs to the state's own history, not to the cycle snapshot — the boundary anchor
- * already pins when the value was true, and a rendered snapshot must not carry a per-write timestamp.
- */
 export const WorkingBaselineSchema = Type.Object(
   {
     version: Version,
@@ -232,11 +182,6 @@ export function baselineOf(state: WorkingState): WorkingBaseline {
   };
 }
 
-/**
- * Render a baseline as the model reads it. This is the text a within-cycle revision carries into C, and
- * the same text a snapshot's baseline renders to, so a revision never restates a fact in another shape.
- * Deterministic: no clock, no state `updatedAt`, keys in a fixed order.
- */
 export function renderBaseline(baseline: WorkingBaseline): string {
   return canonicalJson(baseline);
 }
@@ -251,16 +196,9 @@ export function initialWorkingState(): WorkingState {
   };
 }
 
-/**
- * Model-visible arguments of `working_update`. Conversation identity and the operation id are not
- * parameters: the host supplies them. Entry ids in `evidence`, `progress[].evidence`, and
- * `preference.source` are resolved to `SourceRef`s inside the calling conversation, so a model
- * cannot point a fact at another conversation's history.
- */
 export const WorkingUpdateArgsSchema = Type.Object(
   {
     expectedRevision: Type.Integer({ minimum: 1 }),
-    /** Entries that evidence this update. A `task.set` requires at least one; the host checks it. */
     evidence: Type.Array(EntryIdSchema, { maxItems: MEMORY_LIMITS.sources }),
     changes: Type.Array(
       Type.Union([
@@ -276,13 +214,8 @@ export const WorkingUpdateArgsSchema = Type.Object(
 );
 export type WorkingUpdateArgs = Static<typeof WorkingUpdateArgsSchema>;
 
-/** A model-visible change, before the host resolves entry ids to conversation-scoped sources. */
 export type WorkingChangeDraft = WorkingUpdateArgs["changes"][number];
 
-/**
- * One host-issued update: the model's arguments plus the host's identity. `operationId` is minted by
- * the host per native tool call and kept stable across retries; it is the idempotency key.
- */
 export const WorkingUpdateSchema = Type.Object(
   {
     operationId: Identifier,
@@ -296,12 +229,6 @@ export const WorkingUpdateSchema = Type.Object(
 export type WorkingUpdate = Static<typeof WorkingUpdateSchema>;
 export type WorkingChange = WorkingUpdate["changes"][number];
 
-/**
- * Result of one accepted update. `changed: false` means the state had no business change: the
- * revision is unchanged and `changes` is empty. A replay of the same `operationId` returns the
- * stored receipt instead of applying the update again. `completed` records the task this update
- * finished, so a retry can find the completion without re-reading the live state.
- */
 export const WorkingReceiptSchema = Type.Object(
   {
     version: Version,
@@ -320,27 +247,18 @@ export const WorkingReceiptSchema = Type.Object(
 );
 export type WorkingReceipt = Static<typeof WorkingReceiptSchema>;
 
-/**
- * Application entry appended in the same commit as the document write. It anchors the rewindable
- * state, so `snapshotAsOf` at this entry yields exactly the revision the receipt reports.
- */
 export const WorkingAnchorSchema = Type.Object(
   {
     version: Version,
     operationId: Identifier,
     revision: Type.Integer({ minimum: 1 }),
     changed: Type.Boolean(),
-    /** The completion entry this update wrote, when it cleared a task. */
     completedEntryId: Type.Union([EntryIdSchema, Type.Null()]),
   },
   { additionalProperties: false },
 );
 export type WorkingAnchor = Static<typeof WorkingAnchorSchema>;
 
-/**
- * A finished task, written in the same commit that clears the active task. It keeps the completion
- * fact durable and addressable after the live state is gone, so a retry can start from it.
- */
 export const WorkingCompletedSchema = Type.Object(
   {
     version: Version,
@@ -355,20 +273,10 @@ export const WorkingCompletedSchema = Type.Object(
 );
 export type WorkingCompleted = Static<typeof WorkingCompletedSchema>;
 
-/**
- * Typed application entry written in the same commit as the document. It carries no `model`
- * messages, so it never enters a request; it exists to address the rewindable state by entry.
- */
 export const WorkingAnchorEntry = defineEntry<WorkingAnchor>(WORKING_ANCHOR_KIND);
 
-/** Typed completion entry: one per finished task, addressed by its entry id. */
 export const WorkingCompletedEntry = defineEntry<WorkingCompleted>(WORKING_COMPLETED_KIND);
 
-/**
- * Load a `personal.working` value from before this version. Version 1 predates the profile field
- * and version 2 carried it; both now load without it. The profile pipeline was retired with the
- * daily archive, so its stored items are dropped rather than migrated into another layer.
- */
 export function migrateWorkingDocument(value: JsonObject, fromVersion: number): WorkingState {
   if (fromVersion === WORKING_DOC_VERSION) {
     return assertSchema<WorkingState>(WorkingStateSchema, value, "corrupt-state");
@@ -383,7 +291,6 @@ export function migrateWorkingDocument(value: JsonObject, fromVersion: number): 
   return assertSchema<WorkingState>(WorkingStateSchema, rest, "corrupt-state");
 }
 
-/** Rewindable current state. `fork: "asOf"` copies the value at the fork entry. */
 export const WorkingDoc = defineDoc({
   kind: WORKING_DOC_KIND,
   version: WORKING_DOC_VERSION,
@@ -395,7 +302,6 @@ export const WorkingDoc = defineDoc({
   migrate: migrateWorkingDocument,
 });
 
-/** Operation receipts keyed by `operationId`. A fork starts empty: operations belong to their conversation. */
 export const WorkingReceiptDoc = defineDocFamily({
   kind: WORKING_RECEIPT_KIND,
   version: MEMORY_SCHEMA_VERSION,
@@ -411,10 +317,6 @@ const CycleBoundarySchema = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("initial"),
-      /**
-       * The working anchor the baseline was read at, or `null` when the projection starts the
-       * conversation and no anchor exists yet. Never a placeholder entry id.
-       */
       anchor: Type.Union([EntryIdSchema, Type.Null()]),
     },
     { additionalProperties: false },
@@ -422,7 +324,6 @@ const CycleBoundarySchema = Type.Union([
   Type.Object(
     {
       kind: Type.Literal("compaction"),
-      /** First entry the summary keeps verbatim; the boundary state must predate it. */
       firstKept: EntryIdSchema,
       anchor: EntryIdSchema,
     },
@@ -431,7 +332,6 @@ const CycleBoundarySchema = Type.Union([
 ]);
 export type CycleBoundary = Static<typeof CycleBoundarySchema>;
 
-/** Versions of the inputs a snapshot was built from; a change invalidates the prefix, not the data. */
 const SnapshotFactsSchema = Type.Object(
   {
     instructionsDigest: Type.Union([Identifier, Type.Null()]),
@@ -441,10 +341,6 @@ const SnapshotFactsSchema = Type.Object(
 );
 export type SnapshotFacts = Static<typeof SnapshotFactsSchema>;
 
-/**
- * Structured half of a cycle snapshot; encoded into the compaction body. `sources` is `null` only for
- * an initial projection that predates every entry, where there is no range to cover yet.
- */
 const cycleFields = {
   version: Version,
   cycleId: Identifier,
@@ -456,31 +352,17 @@ const cycleFields = {
 const CycleSnapshotBodySchema = Type.Object(cycleFields, { additionalProperties: false });
 export type CycleSnapshotBody = Static<typeof CycleSnapshotBodySchema>;
 
-/**
- * Block B. `narrative` is the only model-written part; the baseline is rendered deterministically
- * from the boundary revision. `boundary.anchor` must be an entry before `firstKept` — never
- * `firstKept - 1` and never the newest working revision.
- */
 export const CycleSnapshotSchema = Type.Object(
   { ...cycleFields, narrative: Type.String({ maxLength: MEMORY_LIMITS.narrative }) },
   { additionalProperties: false },
 );
 export type CycleSnapshot = Static<typeof CycleSnapshotSchema>;
 
-/**
- * Encode a snapshot as compaction body text: narrative first, then a canonical JSON block. The
- * narrative is not repeated inside the block, so the model reads it once.
- */
 export function encodeCycleSnapshot(snapshot: CycleSnapshot): string {
   const { narrative, ...body } = snapshot;
   return `${narrative}\n\n${CYCLE_BLOCK_OPEN}\n${canonicalJson(body)}\n${CYCLE_BLOCK_CLOSE}`;
 }
 
-/**
- * Decode a compaction body. `undefined` means the body carries no application snapshot — a native
- * or pre-upgrade summary — and callers must fall back to narrative-only handling. A block with an
- * unsupported version or invalid content is an explicit error, never a silent fallback.
- */
 export function decodeCycleSnapshot(body: string): CycleSnapshot | undefined {
   const open = body.lastIndexOf(CYCLE_BLOCK_OPEN);
   if (open === -1) return undefined;
@@ -502,10 +384,6 @@ export function decodeCycleSnapshot(body: string): CycleSnapshot | undefined {
   return { ...body_, narrative: body.slice(0, open).trim() };
 }
 
-/**
- * A cycle snapshot written before this version may carry `baseline.profile`. The profile pipeline
- * was retired, so decoding drops that field; every other field is validated by the caller.
- */
 export function migrateStoredSnapshot(value: unknown): unknown {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
   const snapshot = value as { baseline?: unknown };
@@ -516,10 +394,6 @@ export function migrateStoredSnapshot(value: unknown): unknown {
   return { ...snapshot, baseline: rest };
 }
 
-/**
- * Sort object keys so equal snapshots encode to equal bytes. `undefined` cannot appear in a stored
- * value; it is an error here rather than a silent omission.
- */
 export function canonicalJson(value: JsonValue): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
@@ -532,7 +406,6 @@ export function canonicalJson(value: JsonValue): string {
   return `{${fields.join(",")}}`;
 }
 
-/** A bounded pending entry: `model: []` is display-only and never enters a model request. */
 const ProjectionDraftSchema = Type.Object(
   {
     kind: Type.String({ minLength: 1, maxLength: 64 }),
@@ -557,24 +430,17 @@ export const MEMORY_ERROR_CODES = [
 ] as const;
 export type MemoryErrorCode = (typeof MEMORY_ERROR_CODES)[number];
 
-/** Typed as the code union: `Type.Union` over a mapped array would infer `never`. */
 export const MemoryErrorCodeSchema = Type.Unsafe<MemoryErrorCode>(Type.String({ enum: [...MEMORY_ERROR_CODES] }));
 
 export const MemoryErrorSchema = Type.Object(
   {
     code: MemoryErrorCodeSchema,
-    /** Operator-facing and safe to log: identifiers and categories only, never memory text. */
     message: Type.String({ maxLength: 500 }),
     detail: JsonValueSchema,
   },
   { additionalProperties: false },
 );
 
-/**
- * Business error to application error mapping. `appCode` is what a request surfaces; none of these
- * means the durable Session is broken, so none is reported as `AGENT_SESSION_FAILED`. Storage
- * failures reach the application through the SDK's own Session failure path instead.
- */
 export const MEMORY_ERROR_MAPPING: Record<MemoryErrorCode, { appCode: string; retryable: boolean }> = {
   "invalid-input": { appCode: "MEMORY_INVALID_INPUT", retryable: false },
   "revision-conflict": { appCode: "MEMORY_REVISION_CONFLICT", retryable: false },
@@ -601,19 +467,16 @@ export class MemoryError extends Error {
   get appCode(): string {
     return MEMORY_ERROR_MAPPING[this.code].appCode;
   }
-  /** The serializable form a plan carries; the message is operator-facing and holds no memory text. */
   toJSON(): Static<typeof MemoryErrorSchema> {
     return { code: this.code, message: this.message.slice(0, 500), detail: this.detail };
   }
 }
 
-/** Validate one stored or external value against its schema; failures are `code`, never a default. */
 export function assertSchema<T>(schema: TSchema, value: unknown, code: MemoryErrorCode): T {
   if (!Value.Check(schema, value)) throw new MemoryError(code, "Stored memory value does not match its schema");
   return value as T;
 }
 
-/** Budgets live in one place and reach modules through configuration, never as copied constants. */
 export const MemoryBudgetSchema = Type.Object(
   {
     backgroundTargetTokens: Type.Integer({ minimum: 1_024 }),
@@ -622,30 +485,19 @@ export const MemoryBudgetSchema = Type.Object(
     narrativeTokens: Type.Integer({ minimum: 128 }),
     instructionsTokens: Type.Integer({ minimum: 256 }),
     evaluateAfterUserTurns: Type.Integer({ minimum: 1 }),
-    /**
-     * Soft cap on the active context: the background compaction trigger never sits above it, so a
-     * large-window model (1M) compacts at the same cadence as a small one instead of only near
-     * the blocking line. Optional so a budget object built before the field existed still
-     * validates; an absent value resolves to `SOFT_CONTEXT_CAP_TOKENS_DEFAULT`.
-     */
     softContextCapTokens: Type.Optional(Type.Integer({ minimum: 1_024 })),
   },
   { additionalProperties: false },
 );
 export type MemoryBudget = Static<typeof MemoryBudgetSchema>;
 
-/** The soft cap a budget without an explicit value resolves to. */
 export const SOFT_CONTEXT_CAP_TOKENS_DEFAULT = 64 * 1024;
 
-/** The active-context ceiling one budget resolves to; absent is the default, never an error. */
 export function softContextCapOf(budget: MemoryBudget): number {
   return budget.softContextCapTokens ?? SOFT_CONTEXT_CAP_TOKENS_DEFAULT;
 }
 
-/** Initial experimental values (Ki = 1024), measured rather than hard limits. */
 export const MEMORY_BUDGET_DEFAULTS: MemoryBudget = {
-  // The distance between the blocking threshold and the background trigger. Widened so the
-  // background pass starts early enough to finish before a long generation hits the block.
   backgroundTargetTokens: 64 * 1024,
   recentVerbatimTokens: 16 * 1024,
   snapshotTokens: 6 * 1024,
@@ -655,7 +507,6 @@ export const MEMORY_BUDGET_DEFAULTS: MemoryBudget = {
   softContextCapTokens: SOFT_CONTEXT_CAP_TOKENS_DEFAULT,
 };
 
-/** What a plan decided and the budget it was decided against. */
 export const ContextPlanSchema = Type.Object(
   {
     version: Version,
@@ -668,7 +519,6 @@ export const ContextPlanSchema = Type.Object(
       Type.Object(
         {
           kind: Type.Literal("compact"),
-          /** `facts` is a changed block A or memory version: the cycle must end to adopt it. */
           reason: Type.Union([Type.Literal("budget"), Type.Literal("rounds"), Type.Literal("facts")]),
         },
         { additionalProperties: false },
@@ -690,7 +540,6 @@ export type ContextPlan = Static<typeof ContextPlanSchema>;
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
-/** Event date in the configured zone; `undefined` timestamp is explicitly unknown. */
 export function eventDate(timestamp: number | undefined, timeZone: string): string {
   if (timestamp === undefined) return UNKNOWN_DATE;
   let formatter = formatters.get(timeZone);
@@ -705,11 +554,6 @@ export function eventDate(timestamp: number | undefined, timeZone: string): stri
   return formatter.format(timestamp);
 }
 
-/**
- * Read the state at an application anchor. A fork that does not cover the anchor, or a boundary
- * before the first write, is rejected as `not-covered` — never answered with a default or with the
- * newest state.
- */
 export async function workingAtBoundary(
   reader: Pick<Session, "snapshotAsOf">,
   conversationId: ConversationId,

@@ -3,10 +3,6 @@ import { parseStrictJson } from "./strict-json.js";
 
 export { isRecord, hasUnpairedSurrogate };
 
-/**
- * Error base for the upstream provider tools (web search, web fetch, Exa search). Each tool
- * subclasses it with its own error-code union and `name`; the `failure` envelope is identical.
- */
 export class UpstreamError<C extends string = string> extends Error {
   readonly code: C;
   readonly retryable: boolean;
@@ -22,12 +18,7 @@ export class UpstreamError<C extends string = string> extends Error {
   }
 }
 
-/**
- * How a provider tool turns aborts, statuses and malformed bodies into its own error type. Keeping
- * the mapping per-tool preserves each tool's error vocabulary and messages.
- */
 export type UpstreamErrors<E extends Error> = {
-  /** The tool's own error instances must pass through unmapped. */
   readonly isOwn: (error: unknown) => error is E;
   readonly cancelled: () => E;
   readonly timeout: () => E;
@@ -48,10 +39,6 @@ export type ProviderRequest = {
   readonly fetch?: typeof fetch;
 };
 
-/**
- * One authenticated POST with a bounded JSON answer. Redirects are never followed so the bearer
- * token cannot leak to another origin; an external abort wins over the per-call deadline.
- */
 export async function postProviderJson<E extends Error>(
   errors: UpstreamErrors<E>,
   options: ProviderRequest,
@@ -95,7 +82,6 @@ export async function postProviderJson<E extends Error>(
   }
 }
 
-/** Streams the body with a hard byte cap; a lying content-length cannot raise it. */
 export async function readBoundedJson<E extends Error>(
   response: Response,
   signal: AbortSignal,
@@ -141,10 +127,6 @@ export async function readBoundedJson<E extends Error>(
   }
 }
 
-/**
- * Maps an upstream HTTP status onto the shared error vocabulary. `extra` intercepts the codes a
- * provider gives its own meaning (a 403 block page, a 404 with no content).
- */
 export function upstreamStatus<E>(
   status: number,
   make: (code: string, message: string, retryable?: boolean) => E,
@@ -173,7 +155,6 @@ export function checkedTimeout<E>(timeoutMs: number | undefined, fallback: numbe
   return value;
 }
 
-/** The `{query, maxResults}` argument shape both search tools accept. */
 export function searchArgs<E>(
   value: unknown,
   limits: { readonly maxQueryChars: number; readonly maxResults: number; readonly defaultMaxResults: number },
@@ -196,13 +177,11 @@ export function searchArgs<E>(
   return { query, maxResults: maxResults as number };
 }
 
-/** Collapses provider text to a single line; non-strings and broken Unicode are rejected. */
 export function providerText(value: unknown): string | undefined {
   if (typeof value !== "string" || hasUnpairedSurrogate(value)) return undefined;
   return value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
 }
 
-/** An http(s) URL without embedded credentials; anything else is not a link the model may open. */
 export function safeProviderUrl(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   try {
@@ -217,10 +196,6 @@ export function safeProviderUrl(value: unknown): string | undefined {
 const ISO_UTC = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(?:Z|\+00:00)$/;
 const ISO_UTC_OFFSET_ZERO = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(?:Z|\+00:00|-00:00)$/;
 
-/**
- * Validates an ISO-8601 UTC timestamp and normalizes it. `negativeZero` additionally accepts the
- * `-00:00` offset some providers emit.
- */
 export function utcIsoDate(value: string, negativeZero = false): string | undefined {
   const match = (negativeZero ? ISO_UTC_OFFSET_ZERO : ISO_UTC).exec(value);
   if (match === null) return undefined;
@@ -236,7 +211,6 @@ export function utcIsoDate(value: string, negativeZero = false): string | undefi
   return Number.isNaN(date.valueOf()) ? undefined : date.toISOString();
 }
 
-/** An output cap measured on the JSON the tool hands back. */
 export function fitsOutputBytes(value: unknown, maxBytes: number): boolean {
   return Buffer.byteLength(JSON.stringify(value)) <= maxBytes;
 }

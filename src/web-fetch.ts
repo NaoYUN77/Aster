@@ -73,7 +73,6 @@ type WebFetchOptions = {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly fetch?: typeof fetch;
-  /** Tests replace the provider endpoint without making it a deployment setting. */
   readonly endpoint?: string;
 };
 

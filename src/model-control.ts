@@ -10,16 +10,6 @@ import {
   type SelectableSupplier,
 } from "./model-policy.js";
 
-/**
- * Shared model selection service.
- *
- * The `$model` chat command and the HTTP model routes both go through this one object. It owns the
- * scope decision (`model-policy`), the persisted sticky selection (`model-selection.json`) and the
- * catalog shape returned to the clients, so the button and the text command can never drift apart.
- *
- * It never calls a model and never writes a chat message: a selection is host-side state.
- */
-
 export type ModelEntry = {
   readonly provider: string;
   readonly id: string;
@@ -35,9 +25,7 @@ export type SelectableModelEntry = ModelEntry & {
   readonly supplier: SelectableSupplier;
   readonly family: SelectableFamily;
   readonly contextWindow?: number;
-  /** Display label of the owning provider; set for dynamically configured providers. */
   readonly providerLabel?: string;
-  /** Where the owning provider came from: env/built-in runtime or the dynamic registry. */
   readonly origin?: "env" | "dynamic";
 };
 
@@ -55,13 +43,9 @@ export type ModelCatalog = {
 };
 
 export type SelectionChange = {
-  /** The model now in effect after the operation. */
   readonly model: Model<Api>;
-  /** True when the requested state was already active (idempotent repeat). */
   readonly unchanged: boolean;
-  /** True when the operation cleared the stored selection instead of setting one. */
   readonly cleared: boolean;
-  /** The selection that was active before the operation. */
   readonly previous: ModelSelection | undefined;
 };
 
@@ -79,19 +63,11 @@ export class ModelSelectionError extends Error {
 }
 
 export type ModelSelectionServiceOptions = {
-  /** The provider whose catalog is the runtime directory (the declared gateway). */
   readonly provider: string;
   readonly models: Models;
-  /** Configured chain; its first entry is the primary. */
   readonly chain: readonly Model<Api>[];
-  /** Absent when no failover is configured: reads are possible, switching is disabled. */
   readonly state?: ModelSwitchState;
-  /**
-   * Dynamically configured provider ids. Every chat model they carry joins the selectable
-   * scope as `other`/`other`, and the scope check accepts them anywhere `isSelectableModel` runs.
-   */
   readonly dynamicProviderIds?: ReadonlySet<string>;
-  /** Display label lookup for a provider id; falls back to the id itself. */
   readonly providerLabel?: (providerId: string) => string;
   readonly log?: (line: string) => void;
 };
@@ -99,17 +75,9 @@ export type ModelSelectionServiceOptions = {
 export type ModelSelectionService = {
   catalog(): ModelCatalog;
   selectable(): Model<Api>[];
-  /** Resolve the `opencode` / `commandcode` aliases the text command accepts. */
   byAlias(target: string): Model<Api> | undefined;
-  /**
-   * Manual selection. Throws a typed `ModelSelectionError` on refusal.
-   * `provider` names the owning provider for dynamic-provider models; omitted it is the
-   * legacy `options.provider` scope.
-   */
   select(modelId: string, provider?: string): SelectionChange;
-  /** Return to the configured primary. */
   primary(): SelectionChange;
-  /** The stored selection, when it still resolves in the live catalog. */
   current(): { readonly selection: ModelSelection | undefined; readonly model: Model<Api> };
 };
 
@@ -136,11 +104,6 @@ export function createModelSelectionService(options: ModelSelectionServiceOption
 
   const available = (): Model<Api>[] => selectableModels(options.models, options.provider, dynamicIds);
 
-  /**
-   * The catalog's selectable list: the legacy-scoped models of non-dynamic providers, union
-   * every chat model of each dynamically configured provider (labelled `other`/`other` so the
-   * client can render the source instead of the supplier-prefix scheme).
-   */
   const selectableEntries = (): SelectableModelEntry[] => {
     const entries: SelectableModelEntry[] = [];
     if (dynamicIds?.has(options.provider) !== true) {
@@ -191,7 +154,6 @@ export function createModelSelectionService(options: ModelSelectionServiceOption
       current,
       primary: entryOf(primaryModel),
       chain: options.chain.map(entryOf),
-      // The list is the live catalog filtered by the shared policy; an empty catalog stays empty.
       selectable,
       scope: selectable.some((entry) => entry.origin === "dynamic")
         ? {
@@ -232,7 +194,6 @@ export function createModelSelectionService(options: ModelSelectionServiceOption
     if (!isSelectableModel(model, dynamicIds)) {
       throw new ModelSelectionError("MODEL_OUT_OF_SCOPE", `${modelId} is outside the selectable scope`);
     }
-    // Choosing the primary is the same as switching back: keep no redundant file.
     if (sameModelInstance(model, primaryModel)) {
       if (previous === undefined) {
         return { model, unchanged: true, cleared: true, previous };

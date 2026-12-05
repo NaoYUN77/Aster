@@ -39,7 +39,6 @@ import type { SecretInjectionVault } from "../secrets/injection-vault.js";
 import type { BrowserHandoffService } from "./handoff-service.js";
 import type { BrowserSessionManager } from "./session-manager.js";
 
-/** The assembled browser feature: session manager + human handoffs + the secret vault it injects. */
 export type BrowserRuntime = {
   readonly sessions: BrowserSessionManager;
   readonly handoffs: BrowserHandoffService;

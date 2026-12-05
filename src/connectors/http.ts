@@ -9,14 +9,9 @@ export type ConnectorFetchOptions = {
   readonly fetch: typeof fetch;
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
-  /** Treat 404 as the caller's requested resource missing. */
   readonly notFound?: boolean;
 };
 
-/**
- * One bounded JSON request. Errors are mapped by status only; the provider's body and headers are
- * never included in the error, the tool result or a log.
- */
 export async function connectorJson(
   url: string,
   init: RequestInit,
@@ -31,10 +26,6 @@ export async function connectorJson(
   }
 }
 
-/**
- * A write request that may legitimately return an empty body (202/204). JSON is parsed when
- * present; the caller only ever returns its own confirmation text to the model.
- */
 export async function connectorWrite(
   url: string,
   init: RequestInit,
@@ -50,7 +41,6 @@ export async function connectorWrite(
   }
 }
 
-/** Bounded plain-text request, used for Google Docs export; the body is never binary. */
 export async function connectorText(
   url: string,
   init: RequestInit,
@@ -93,20 +83,11 @@ async function responseText(response: Response): Promise<string> {
   return text;
 }
 
-/**
- * A client's per-request boilerplate — bearer auth, JSON headers, optional payload — bound to its
- * transport once. `headers` carries provider extras (api versions, user-agent, accept overrides).
- */
 export type ConnectorApi = {
-  /** GET that expects a JSON body back. */
   readonly get: (token: string, url: string, notFound?: boolean) => Promise<unknown>;
-  /** Any method expecting a JSON body back; `payload` is JSON-encoded when present. */
   readonly json: (token: string, method: string, url: string, payload?: unknown, notFound?: boolean) => Promise<unknown>;
-  /** Any method whose answer may legitimately be empty (202/204). */
   readonly write: (token: string, method: string, url: string, payload?: unknown) => Promise<unknown>;
-  /** Bounded plain-text request (Google Docs export). */
   readonly text: (token: string, url: string, accept: string, notFound?: boolean) => Promise<string>;
-  /** A non-JSON body such as Drive's multipart upload. */
   readonly upload: (token: string, method: string, url: string, body: string, contentType: string) => Promise<unknown>;
 };
 
@@ -144,7 +125,6 @@ export function connectorApi(options: {
   };
 }
 
-/** Rejects text outside `1..max` characters after trimming; returns the trimmed text. */
 export function requiredText(value: string, field: string, max: number): string {
   const text = value.trim();
   if (text === "" || text.length > max) {
@@ -153,7 +133,6 @@ export function requiredText(value: string, field: string, max: number): string 
   return text;
 }
 
-/** Rejects text longer than `max` characters; `trim` also normalizes the returned value. */
 export function boundedText(value: string, field: string, max: number, trim = false): string {
   const text = trim ? value.trim() : value;
   if (text.length > max) {
@@ -162,7 +141,6 @@ export function boundedText(value: string, field: string, max: number, trim = fa
   return text;
 }
 
-/** Rejects text that is empty after trimming, or longer than `max`; returns the untrimmed value. */
 export function nonEmptyText(value: string, field: string, max: number): string {
   if (value.trim() === "") throw new ConnectorError("CONNECTOR_INVALID_INPUT", `${field} must not be empty`);
   return boundedText(value, field, max);
@@ -171,7 +149,6 @@ export function nonEmptyText(value: string, field: string, max: number): string 
 const EMAIL = /^[^\s@,<>]+@[^\s@,<>]+\.[^\s@,<>]+$/;
 const MAX_RECIPIENTS = 20;
 
-/** Parses a `to` line of 1-20 comma-separated addresses; the field name is fixed in errors. */
 export function emailList(value: string): string[] {
   const addresses = value.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "");
   if (addresses.length === 0 || addresses.length > MAX_RECIPIENTS) {
@@ -183,7 +160,6 @@ export function emailList(value: string): string[] {
   return addresses;
 }
 
-/** Small header lookup that does not care about provider header casing. */
 export function header(headers: unknown, name: string): string {
   if (!Array.isArray(headers)) return "";
   for (const entry of headers) {

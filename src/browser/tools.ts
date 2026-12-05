@@ -15,7 +15,6 @@ import type { BrowserHandoffService } from "./handoff-service.js";
 import type { BrowserLease, BrowserSessionManager } from "./session-manager.js";
 import type { BrowserHandoffKind } from "./types.js";
 
-/** Every browser_* tool name; also the allowlist the sub-agent spawn flow advertises. */
 export const BROWSER_TOOL_NAMES = [
   "browser_navigate",
   "browser_snapshot",
@@ -42,7 +41,6 @@ const SECRET_HANDLE_PATTERN = /\{\{secret:[a-zA-Z0-9_-]+:[a-zA-Z0-9_.-]+\}\}/g;
 const SECRET_HANDLE_ANY = /\{\{secret:[a-zA-Z0-9_-]+:[a-zA-Z0-9_.-]+\}\}/;
 const MAX_WAIT_MS = 30_000;
 
-/** Handles in model-facing text are masked; resolved plaintext never leaves the tool boundary. */
 function maskHandles(text: string): string {
   return text.replace(SECRET_HANDLE_PATTERN, SECRET_MASK);
 }
@@ -51,11 +49,8 @@ export type BrowserToolDeps = {
   readonly sessions: BrowserSessionManager;
   readonly handoffs: BrowserHandoffService;
   readonly vault: SecretInjectionVault;
-  /** Owner of this tool bundle, normally the sub-agent run id (`sub_...`). */
   readonly subagentId: string;
-  /** Exclusive lease acquired by the spawn flow; tools drive `lease.client` only. */
   readonly lease: BrowserLease;
-  /** Humanized mouse/keyboard/scroll cadence (default true; set false in tests for instant speed). */
   readonly humanize?: boolean | HumanizeConfig;
 };
 
@@ -69,7 +64,6 @@ function failure(error: unknown, fallbackCode = "BROWSER_TOOL_FAILED"): ToolExec
   return toolFailure(null, code, message);
 }
 
-/** AxElement compact line: `@eN <role> "name" (x,y)` plus an editable value when present. */
 function snapshotLine(element: {
   readonly ref: string; readonly role: string; readonly name: string;
   readonly value: string | null; readonly x: number; readonly y: number;
@@ -78,11 +72,6 @@ function snapshotLine(element: {
   return `${element.ref} ${element.role} ${JSON.stringify(element.name)} (${element.x},${element.y})${value}`;
 }
 
-/**
- * Structured browser tools for the exclusive-lease browser sub-agent. `deps.lease` is acquired by
- * the spawn flow for the run; these tools never touch the session manager's queue themselves.
- * Step summaries are pushed into the session step timeline with secrets masked to `••••••`.
- */
 export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
   if (deps.lease.client === null) {
     throw new Error("browser_* tools require a connected CDP client; the lease has none");
@@ -99,11 +88,9 @@ export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
     try {
       deps.sessions.emitCursor?.(cursor);
     } catch {
-      // Telemetry is best-effort.
     }
   };
 
-  /** Resolves an element ref or raw coordinates and performs humanized move+click when supported. */
   const performClick = async (target: {
     ref?: string;
     x?: number;
@@ -115,7 +102,6 @@ export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
     if (target.ref !== undefined) {
       dest = typeof client.resolveRef === "function" ? client.resolveRef(target.ref) : null;
       if (dest === null) {
-        // Fallback for bare test stubs without resolveRef: delegate straight to client.click.
         await client.click({ ref: target.ref, clickCount: target.clickCount ?? 1 });
         return;
       }
@@ -142,7 +128,6 @@ export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
     try {
       const pushed: unknown = deps.sessions.pushStep({
         tool,
-        // Step summaries reach the SSE status stream: mask handles and scrub known plaintexts.
         summary: deps.vault.scrubSecrets(summary),
         status: "running",
       });
@@ -152,7 +137,6 @@ export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
         if (typeof id === "string") return id;
       }
     } catch {
-      // Step reporting is observability, never a reason to fail the tool call.
     }
     return undefined;
   };
@@ -162,15 +146,9 @@ export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
     try {
       deps.sessions.updateStep(id, { status, durationMs: Math.max(0, Date.now() - startedAt) });
     } catch {
-      // Same rule: the step stream is best-effort.
     }
   };
 
-  /**
-   * Last-mile leak guard: page state can reflect an injected value back (a filled input's `value`
-   * in a snapshot, a URL query echoing a token, an error message quoting a field). Every text the
-   * model reads passes through the vault scrubber — handles are masked separately by maskHandles.
-   */
   const scrubResult = (result: ToolExecutionResult): ToolExecutionResult => ({
     ...result,
     output: result.output?.map((item) =>
@@ -293,8 +271,6 @@ export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
           return failure(Object.assign(new Error("Cannot determine the current page host for secret injection"), { code: "SECRET_DOMAIN_MISMATCH" }));
         }
         try {
-          // Domain binding is enforced inside the vault (exact + dot-boundary subdomain match);
-          // resolved plaintext stays local to this call and is wiped before returning.
           resolvedText = deps.vault.resolveHandlesInText(resolvedText, { targetHost, usage: "browser" }).resolved;
         } catch (error) {
           return failure(error, "SECRET_DOMAIN_MISMATCH");
@@ -326,7 +302,6 @@ export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
           await client.pressKey("Enter");
         }
       } finally {
-        // Wipe the resolved plaintext copy before returning; only the masked text is reported.
         resolvedText = "";
       }
       return success({
@@ -491,7 +466,6 @@ export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
         try {
           deps.sessions.updateStep(stepId, { status: "waiting_human" });
         } catch {
-          // Step reporting stays best-effort.
         }
       }
       const priorMode = deps.sessions.status().mode;
@@ -518,14 +492,11 @@ export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
         finishStep(stepId, "failed", startedAt);
         return scrubResult(failure(error));
       } finally {
-        // Restore agent control only while nobody else claimed a different mode; a human takeover
-        // or an external abort must not be overridden here.
         const mode = deps.sessions.status().mode;
         if (mode === "awaiting_human") {
           try {
             deps.sessions.setMode(priorMode === "awaiting_human" ? "agent_running" : priorMode, deps.subagentId);
           } catch {
-            // Mode transitions are guarded by the session manager; losing the race is harmless.
           }
         }
       }

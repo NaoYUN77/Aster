@@ -15,7 +15,6 @@ const SELECT = "id,subject,from,receivedDateTime,bodyPreview";
 const DETAIL_SELECT = "id,subject,from,toRecipients,ccRecipients,receivedDateTime,body,bodyPreview,webLink";
 const MAX_BODY_CHARS = 20_000;
 const MAX_SUBJECT = 256;
-/** Well-known folders mail may be moved to. deleteditems/recoverableitems are deliberately absent. */
 const MOVE_FOLDERS = new Set(["inbox", "archive", "drafts", "sentitems", "junkemail"]);
 
 export type OutlookClientOptions = {
@@ -39,7 +38,6 @@ export type OutlookMessage = OutlookMessageSummary & {
   readonly truncated: boolean;
 };
 
-/** Microsoft Graph mail client. Send, reply and flag/move only; nothing here deletes a message. */
 export class OutlookClient {
   readonly #api: ConnectorApi;
 
@@ -47,7 +45,6 @@ export class OutlookClient {
     this.#api = connectorApi(options);
   }
 
-  /** The most recent inbox messages, newest first. */
   async listMessages(token: string, options: { readonly maxResults?: number } = {}): Promise<OutlookMessageSummary[]> {
     const top = clamp(options.maxResults ?? 10, 1, 50);
     const params = new URLSearchParams({ "$top": String(top), "$select": SELECT, "$orderby": "receivedDateTime desc" });
@@ -55,7 +52,6 @@ export class OutlookClient {
     return messagesFrom(body, top);
   }
 
-  /** Graph `$search` over the whole mailbox. The query is quoted for KQL; quotes are rejected. */
   async searchMessages(
     token: string,
     query: string,
@@ -90,7 +86,6 @@ export class OutlookClient {
     };
   }
 
-  /** Sends a plain-text message; Graph answers 202 with no body. */
   async sendMessage(
     token: string,
     input: { readonly to: string; readonly subject: string; readonly body: string },
@@ -193,7 +188,6 @@ function formatAddress(value: unknown): string {
   return address !== "" ? address : name;
 }
 
-/** Graph returns HTML by default; strip tags and decode the few entities that commonly appear. */
 function plainText(content: string, contentType: string): string {
   if (contentType.toLowerCase() !== "html") return content.trim();
   return decodeEntities(
@@ -221,4 +215,3 @@ function decodeEntities(value: string): string {
       return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
     });
 }
-

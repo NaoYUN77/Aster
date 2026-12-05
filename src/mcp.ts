@@ -50,7 +50,6 @@ const CLIENT_NAME = "personal-agent-base-durable";
 const CLIENT_VERSION = "0.1.0";
 const MAX_TOOLS_PER_SERVER = 100;
 const MAX_TOOL_PAGES = 10;
-// Total time one server may spend on tools/list, independent of how many pages it returns.
 const MAX_DISCOVERY_MS = 30_000;
 const MAX_TOOL_NAME = 64;
 const MAX_DESCRIPTION = 4 * 1024;
@@ -61,14 +60,11 @@ const MAX_MESSAGE_BYTES = 1024 * 1024;
 const MAX_STDERR_BYTES = 8 * 1024;
 const MAX_OUTPUT_BYTES = 32 * 1024;
 const MAX_OUTPUT_LINES = 1_000;
-// The output bound only covers text; an image block would otherwise enter the durable transcript at any
-// size. base64 is ASCII, so character count is a cheap upper bound on bytes.
 const MAX_IMAGE_CHARS = 4 * 1024 * 1024;
 const CLOSE_TIMEOUT_MS = 2_000;
 
 export type McpToolInfo = Pick<McpTool, "name" | "description" | "inputSchema"> & Record<string, unknown>;
 
-/** The part of a connected server the tool adapter and tests need. */
 export interface McpConnection {
   readonly serverName: string;
   listTools(options?: { readonly signal?: AbortSignal }): Promise<McpToolInfo[]>;
@@ -78,7 +74,6 @@ export interface McpConnection {
     options: { readonly signal?: AbortSignal; readonly timeoutMs: number },
   ): Promise<CallToolResult>;
   close(): Promise<void>;
-  /** Synchronously reports current availability, then observed connection changes. */
   subscribeAvailability(listener: (state: ToolAvailability) => void): () => void;
   subscribeDeclarationChanges?(listener: () => void): () => void;
 }
@@ -87,13 +82,9 @@ export type McpConnectContext = {
   readonly dataDir: string;
   readonly env: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
-  /** Legacy redirect hook; when omitted, runtime connections use `createMcpAuthProvider`. */
   readonly onOAuthRedirect?: (url: URL) => void | Promise<void>;
-  /** Captures the server's latest WWW-Authenticate challenge for two-phase sign-in / step-up scope. */
   readonly onOAuthChallenge?: (challenge: OAuthChallenge) => void;
-  /** Optional redirect URI the application uses for sign-in (passed to `createMcpAuthProvider`). */
   readonly oauthRedirectUrl?: string;
-  /** Safe status lines only: server name, counts, and error codes. */
   readonly log?: (line: string) => void;
 };
 
@@ -117,38 +108,23 @@ export type McpServerReconnectResult = {
   readonly toolCount: number;
 };
 
-/**
- * The registry-level delta of a hot-reloaded configuration. Per-server extensions that produced no
- * usable tools were never installed, so `removedExtensions` only lists extensions that exist.
- */
 export type McpApplyResult = {
   readonly installed: readonly { readonly name: string; readonly extension: Extension }[];
   readonly removedExtensions: readonly string[];
-  /** Present when the summary extension was not installed before and is now needed. */
   readonly summaryExtension?: Extension;
-  /** Present when the first deferred tool search surface appears after boot. */
   readonly toolSearchExtension?: Extension;
 };
 
 export type McpHost = {
   readonly extensions: readonly Extension[];
   readonly pins?: ToolPinConfig;
-  /** Replays every discovered server's state before returning. */
   subscribeAvailability(listener: (server: string, state: ToolAvailability) => void): () => void;
-  /** Runtime status of all configured MCP servers (connected, auth-required, or unavailable). */
   servers?(): readonly McpServerRuntimeInfo[];
-  /** Reconnect one configured server (e.g. after completing OAuth) and return its updated extensions. */
   reconnectServer?(name: string, options?: { readonly signal?: AbortSignal }): Promise<McpServerReconnectResult>;
-  /**
-   * Hot-reload: diff a new validated configuration against the live set. Changed servers are dropped
-   * then reconnected; failed servers stay configured and surface through `servers()` with an error
-   * code. Extensions are returned, never installed, so the caller applies them to its registry.
-   */
   applyConfig?(next: McpFileConfig, options?: { readonly signal?: AbortSignal }): Promise<McpApplyResult>;
   close(): Promise<void>;
 };
 
-/** Connect one server and return the wrapper used by the tool adapter. */
 export async function openMcpConnection(server: McpServerConfig, context: McpConnectContext): Promise<McpConnection> {
   const client = new McpClient({
     name: CLIENT_NAME,
@@ -164,7 +140,6 @@ export async function openMcpConnection(server: McpServerConfig, context: McpCon
       env: childEnvironment(server, context.env),
       inheritEnv: false,
       stderr: "pipe",
-      // Server stderr may contain credentials or user data; keep a bound, never log it.
       maxStderrBytes: MAX_STDERR_BYTES,
       maxMessageBytes: MAX_MESSAGE_BYTES,
       closeTimeoutMs: CLOSE_TIMEOUT_MS,
@@ -199,7 +174,6 @@ export async function openMcpConnection(server: McpServerConfig, context: McpCon
   const transport = new StreamableHttpTransport({
     url: server.url,
     headers: { ...server.headers },
-    // The transport bounds SSE events but reads a JSON response whole, so bound those here too.
     fetch: boundedFetch,
     maxMessageBytes: MAX_MESSAGE_BYTES,
     ...(transportAuth === undefined ? {} : { authProvider: transportAuth }),
@@ -214,12 +188,10 @@ export async function openMcpConnection(server: McpServerConfig, context: McpCon
   return wrapConnection(client, server, context.log, authProvider);
 }
 
-/** Durable OAuth state file path for one MCP server. */
 export function mcpOAuthStatePath(dataDir: string, serverName: string): string {
   return join(dataDir, "mcp-oauth", `${serverName}.json`);
 }
 
-/** pi-mcp 1.7 OAuth settings built from Aster's validated MCP server auth config. */
 export function mcpOAuthSettings(auth: McpAuthConfig): McpOAuthSettings {
   return {
     callbackPort: auth.redirectPort,
@@ -233,7 +205,6 @@ export function mcpOAuthSettings(auth: McpAuthConfig): McpOAuthSettings {
   };
 }
 
-/** Shared OAuth client options for runtime connections, the CLI, and the Web sign-in service. */
 export function mcpOAuthClientOptions(
   server: McpHttpServerConfig,
   dataDir: string,
@@ -250,17 +221,12 @@ export function mcpOAuthClientOptions(
   };
 }
 
-/** Flow options shared by the CLI and the runtime, so an authorization done once applies to both. */
 export function mcpAuthFlowOptions(auth: McpAuthConfig): { authorizationServerMetadataUrl?: URL } {
   return auth.authorizationServerMetadataUrl === undefined
     ? {}
     : { authorizationServerMetadataUrl: new URL(auth.authorizationServerMetadataUrl) };
 }
 
-/**
- * The legacy `createOAuthProvider` path wraps `McpOAuthProvider` with explicit discovery metadata
- * when configured, kept for compatibility with callers and tests that construct a provider directly.
- */
 class ConfiguredDiscoveryProvider extends McpOAuthProvider {
   readonly #serverUrl: URL;
   readonly #metadataUrl: URL;
@@ -325,18 +291,12 @@ function wrapConnection(
     },
     subscribeAvailability(listener) {
       const unsubscribe = client.onClose(() => listener("unavailable"));
-      // onClose is not replayed by the SDK; discovery may already have observed a closure.
       listener(client.connectionState === "connected" ? "available" : "unavailable");
       return unsubscribe;
     },
   };
 }
 
-/**
- * List tools with our own page, count, and time bounds. `McpClient.listTools()` follows every page, so a
- * misbehaving server could make it allocate or stall without limit. Truncation is reported so the operator
- * can see that a server offers more than was registered.
- */
 export async function listToolsBounded(
   client: Pick<McpClient, "request">,
   timeoutMs: number,
@@ -344,7 +304,6 @@ export async function listToolsBounded(
   log: (line: string) => void = () => {},
 ): Promise<McpToolInfo[]> {
   const tools: McpToolInfo[] = [];
-  // The deadline covers the whole listing: per-page timeouts alone would let 10 slow pages take 10 minutes.
   const discovery = new AbortController();
   const timer = setTimeout(() => discovery.abort(new McpTimeoutError(MAX_DISCOVERY_MS)), MAX_DISCOVERY_MS);
   const requestSignal = signal === undefined ? discovery.signal : AbortSignal.any([signal, discovery.signal]);
@@ -356,7 +315,6 @@ export async function listToolsBounded(
         cursor === undefined ? {} : { cursor },
         { timeoutMs, signal: requestSignal },
       ).catch((error: unknown) => {
-        // The client reports its own abort, but the cause here is the discovery deadline.
         if (discovery.signal.aborted && !signal?.aborted) throw discovery.signal.reason;
         throw error;
       });
@@ -394,11 +352,6 @@ function isMcpTool(value: unknown): value is McpTool {
   return isRecord(value) && typeof value.name === "string" && isRecord(value.inputSchema);
 }
 
-/**
- * Connect every configured server in parallel, build one extension per server, and install the
- * tool-search extension when at least one tool is available. A failed server is skipped; it never
- * prevents the agent from starting.
- */
 export async function connectMcp(
   config: McpFileConfig | undefined,
   options: {
@@ -417,7 +370,6 @@ export async function connectMcp(
 
   let liveServers = config?.servers ?? [];
   const serverConfigs = new Map(liveServers.map((s) => [s.name, s]));
-  // Host-owned per-tool options and the pins view follow the latest applied configuration.
   let toolsConfig = config?.tools;
   let pinsValue: ToolPinConfig = { tools: config?.tools, residentToolBudgetTokens: config?.residentToolBudgetTokens };
   const lastErrorByServer = new Map<string, string>();
@@ -466,8 +418,6 @@ export async function connectMcp(
     rawTools: readonly McpToolInfo[],
     taken: Set<string>,
   ): { registrations: ToolRegistration[]; names: string[] } => {
-    // Every member of a sanitized-name collision group gets its identity-derived name. Otherwise a
-    // newly discovered raw name that sorts first could take the old bare name and inherit its config.
     const tools = [...rawTools].sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
     const nameCounts = new Map<string, number>();
     for (const info of tools) {
@@ -532,11 +482,6 @@ export async function connectMcp(
     summaryCounts.set(server.name, toolCount);
   };
 
-  /**
-   * Turn a live connection into registered tools, a live record, and its extension. `taken` is the
-   * name pool the tools claim; callers that still hold a previous record pass a scratch pool and
-   * merge the assigned names after teardown. Returns undefined when nothing usable registered.
-   */
   const adoptServer = (
     server: McpServerConfig,
     connection: McpConnection,
@@ -548,12 +493,9 @@ export async function connectMcp(
     lastErrorByServer.delete(server.name);
     lastChallengeByServer.delete(server.name);
     installLiveServer(server, connection, names, registrations.length);
-    // Installing an extension with an existing name replaces it, so the server-derived names must
-    // never coincide with the summary extension. SERVER_NAME allows "info", and the prefix differs.
     return { registrations, names, extension: defineExtension({ name: `mcp-server-${server.name}`, tools: registrations }) };
   };
 
-  /** Drop a server completely: close the connection, free its tool names, clear its status. */
   const dropServer = async (name: string): Promise<void> => {
     const record = liveByServer.get(name);
     if (record !== undefined) {
@@ -641,7 +583,6 @@ export async function connectMcp(
       const sameConfig = (left: McpServerConfig | undefined, right: McpServerConfig | undefined) =>
         left !== undefined && right !== undefined && JSON.stringify(left) === JSON.stringify(right);
 
-      // Drop removed and changed servers; unchanged ones keep their live connection and tool names.
       const removedExtensions: string[] = [];
       for (const [name, previous] of [...serverConfigs]) {
         const incoming = nextByName.get(name);
@@ -651,8 +592,6 @@ export async function connectMcp(
         if (hadExtension) removedExtensions.push(`mcp-server-${name}`);
       }
 
-      // Connect new and changed servers. A failure keeps the server configured with an error code;
-      // it never blocks the rest of the reload.
       const installed: { name: string; extension: Extension }[] = [];
       for (const server of next.servers) {
         if (sameConfig(serverConfigs.get(server.name), server) && liveByServer.has(server.name)) continue;
@@ -770,11 +709,6 @@ export async function connectMcp(
   };
 }
 
-/**
- * A provider-safe, deterministic name. The name depends only on the server and raw tool name, so a
- * durable call finds the same tool after a restart. `used` only decides whether a name is available;
- * callers must assign names in a stable order for the bare name to go to the same raw tool.
- */
 function mcpToolNameBase(serverName: string, rawToolName: string): string {
   return `mcp__${sanitizeSegment(serverName)}__${sanitizeSegment(rawToolName) || "tool"}`;
 }
@@ -788,8 +722,6 @@ export function mcpToolName(
   const base = mcpToolNameBase(serverName, rawToolName);
   const suffix = `_${createHash("sha256").update(`${serverName}\0${rawToolName}`).digest("hex").slice(0, 8)}`;
   const hashed = `${base.slice(0, MAX_TOOL_NAME - suffix.length)}${suffix}`;
-  // Collision groups force every member to its raw-identity-derived candidate. For ordinary tools,
-  // retain the readable bare name and use the hash only when it conflicts with a reserved name.
   for (const candidate of forceHashed ? [hashed] : [base, hashed]) {
     if (candidate.length <= MAX_TOOL_NAME && !used.has(candidate)) return candidate;
   }
@@ -813,8 +745,6 @@ export function buildMcpTool(
   return Object.assign(defineTool({
     name,
     description: sanitizeDescription(info.description, info.name),
-    // pi-durable accepts any JSON Schema object as `parameters`; the brand only records the argument
-    // type, which a schema the remote server wrote cannot express.
     parameters: schema as Schema<Record<string, unknown>>,
     replay: "unsafe",
     deferred: true,
@@ -838,10 +768,6 @@ export function buildMcpTool(
   }), { governance });
 }
 
-/**
- * The harness bounds text only, and an image becomes part of the durable transcript and every later
- * request, so images are dropped here instead of being stored at whatever size the server sent.
- */
 function boundedLlmContent(content: LlmContent[], toolName: string): LlmContent[] {
   return content.flatMap((block) => {
     if (block.type !== "image" || block.data.length <= MAX_IMAGE_CHARS) return [block];
@@ -849,11 +775,6 @@ function boundedLlmContent(content: LlmContent[], toolName: string): LlmContent[
   });
 }
 
-/**
- * Bound the HTTP response body the transport reads as JSON; the transport bounds SSE events but reads a
- * JSON response whole. Event streams are left alone: they are long-lived and bounded per event, so a
- * total-byte limit would cut a healthy stream off.
- */
 const boundedFetch: McpFetch = async (input, init) => {
   const response = await fetch(input, init);
   if (response.body === null || response.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream")) {
@@ -933,7 +854,6 @@ async function connectWithTimeout(
   const controller = new AbortController();
   const abort = () => controller.abort(signal?.reason);
   signal?.addEventListener("abort", abort, { once: true });
-  // A typed error, so the log reports MCP_TIMEOUT instead of a generic connect failure.
   const timer = setTimeout(() => controller.abort(new McpTimeoutError(timeoutMs)), timeoutMs);
   const stop = new Promise<never>((_resolve, reject) => {
     const fail = () => reject(controller.signal.reason ?? new Error("MCP connection aborted"));
@@ -943,7 +863,6 @@ async function connectWithTimeout(
   try {
     await Promise.race([client.connect(transport), stop]);
   } catch (error) {
-    // connect() has no signal option; closing the client is what stops the child process or fetch.
     await client.close().catch(() => {});
     throw error;
   } finally {
@@ -952,7 +871,6 @@ async function connectWithTimeout(
   }
 }
 
-/** Safe code for logs; never includes a message, URL, header, or server stderr. */
 export function mcpErrorCode(error: unknown): string {
   if (error instanceof McpOAuthAuthorizationRequiredError) return "MCP_AUTH_REQUIRED";
   if (error instanceof McpTimeoutError) return "MCP_TIMEOUT";
@@ -964,7 +882,6 @@ export function mcpErrorCode(error: unknown): string {
 }
 
 function mapMcpToolError(error: unknown, serverName: string): Error {
-  // Cancellation belongs to the base's tool task; do not turn it into a business failure.
   if (error instanceof McpAbortError) return error;
   if (error instanceof McpOAuthAuthorizationRequiredError) {
     return coded(`MCP server ${serverName} requires authorization. Run: npm run mcp:auth -- ${serverName}`, "MCP_AUTH_REQUIRED");
@@ -980,12 +897,6 @@ function coded(message: string, code: string): Error {
   return Object.assign(new Error(message), { code });
 }
 
-/**
- * Bound the untrusted server schema before TypeBox compiles it. The depth walk runs first: JSON.stringify
- * is recursive, so measuring the byte size of a deeply nested document would throw before any bound applied.
- * The walk is iterative for the same reason. References are rejected because the harness validates
- * arguments against this document alone.
- */
 function scanSchema(root: Record<string, unknown>): boolean {
   let propertyCount = 0;
   const stack: { value: unknown; level: number }[] = [{ value: root, level: 0 }];
@@ -1009,13 +920,10 @@ function scanSchema(root: Record<string, unknown>): boolean {
   return byteLength(root) <= MAX_SCHEMA_BYTES;
 }
 
-/** Byte size of the schema as it would be sent; the depth bound above has already made this safe. */
 function byteLength(value: unknown): number {
   try {
     return Buffer.byteLength(JSON.stringify(value) ?? "");
   } catch {
-    // Unserializable values (a cycle, or nesting deeper than the walk allowed) are not a usable schema.
     return Number.POSITIVE_INFINITY;
   }
 }
-

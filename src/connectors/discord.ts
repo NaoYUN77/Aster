@@ -31,7 +31,6 @@ export type DiscordMessage = {
   readonly editedAt: string | null;
 };
 
-/** Discord REST client on the user's OAuth token. Snowflake ids are validated before any call. */
 export class DiscordClient {
   readonly #api: ConnectorApi;
 
@@ -48,7 +47,6 @@ export class DiscordClient {
     });
   }
 
-  /** With a guild id list that guild's channels; without one, list the user's DM channels. */
   async listChannels(token: string, options: { readonly guildId?: string } = {}): Promise<DiscordChannel[]> {
     const path = options.guildId === undefined
       ? `/users/@me/channels`
@@ -117,4 +115,3 @@ function assertSnowflake(value: string, field: string): string {
   }
   return value;
 }
-

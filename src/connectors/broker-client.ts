@@ -1,11 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { ConnectorError } from "./errors.js";
 
-/**
- * HTTP access to the Cloudflare secret broker. Requests authenticate with a Cloudflare Access
- * service token, either read from a two-line file (id, secret) or from the two environment values.
- * Nothing in this module logs or includes a secret value: failures carry a stable code only.
- */
 export type BrokerClientOptions = {
   readonly baseUrl: string;
   readonly accessClientId?: string;
@@ -27,10 +22,6 @@ export class BrokerClient {
     this.#fetch = options.fetch ?? fetch;
   }
 
-  /**
-   * Sends one request to the broker with the Access service token applied. Transport failures and
-   * missing credentials are `SECRETS_UNAVAILABLE`; callers map HTTP statuses to their own codes.
-   */
   async request(path: string, init: RequestInit = {}): Promise<Response> {
     const credentials = await this.#accessCredentials();
     const headers = new Headers(init.headers);
@@ -56,7 +47,6 @@ export class BrokerClient {
     if (file !== undefined) {
       let text: string;
       try {
-        // The path is deliberately absent from the error: it may reveal host layout.
         text = await readFile(file, "utf8");
       } catch {
         throw new ConnectorError("SECRETS_UNAVAILABLE", "Cloudflare Access token file cannot be read");

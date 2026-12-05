@@ -5,23 +5,11 @@ import { GithubReconcileCheck } from "./github.js";
 import { watchReasonCode } from "./store.js";
 import { addSeconds } from "./protocol.js";
 
-/**
- * The polling half's scheduling loop.
- *
- * `claimDue` already moved the source's next attempt forward, so a slow tick never collides with
- * the next one; this module only decides how long the next wait is. Failure growth is the spec's
- * curve — interval × 2^failures, capped at one hour — and the store turns five consecutive failures
- * into `error`, whose hourly probe this same curve produces. A 304 is routed to `unchanged`, which
- * keeps a backoff it did not earn; a success clears failures and returns to the normal interval.
- */
-
-/** One check, with the fact that a conditional GET answered 304 kept beside its (empty) result. */
 export type SourceCheckOutcome = {
   readonly result: SourceCheckResult;
   readonly notModified: boolean;
 };
 
-/** Adapters implement this; `SourceCheck.check` stays as the protocol-level shape. */
 export interface DetailedSourceCheck extends SourceCheck {
   checkDetailed(source: SourceRow, signal: AbortSignal): Promise<SourceCheckOutcome>;
 }
@@ -30,14 +18,11 @@ const MAX_BACKOFF_SECONDS = 3_600;
 const POLL_CLAIM_LIMIT = 3;
 const POLL_LEASE_SECONDS = 120;
 
-/** interval × 2^failures, capped at one hour. */
 export function backoffSeconds(intervalSec: number, failuresBefore: number): number {
   const exponent = Math.max(0, Math.min(failuresBefore, 16));
   return Math.min(intervalSec * 2 ** exponent, MAX_BACKOFF_SECONDS);
 }
 
-
-/** Choose the adapter for a source. Unknown kinds are refused rather than fetched blind. */
 export function createSourceCheck(
   source: SourceRow,
   config: WatchersConfig,
@@ -65,16 +50,11 @@ export type PollTickOptions = {
   readonly log?: (line: string) => void;
 };
 
-/**
- * One scheduling pass: claim up to three due poll sources, check each, and record the outcome.
- * Every failure is contained to its own source, so one broken feed cannot hold the others back.
- */
 export async function runPollTick(options: PollTickOptions): Promise<number> {
   const now = (options.now ?? (() => new Date()))();
   const at = now.toISOString();
   const log = options.log ?? ((line: string) => console.error(line));
   const claimed = options.store.claimDue(at, POLL_CLAIM_LIMIT, POLL_LEASE_SECONDS);
-  // A function, not a narrowed property: the catch path has to ask again after the await.
   const externallyAborted = (): boolean => options.signal !== undefined && options.signal.aborted;
   let processed = 0;
   for (const source of claimed) {

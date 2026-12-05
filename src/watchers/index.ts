@@ -34,16 +34,6 @@ export {
   type WatchTriageRunner,
 } from "./triage.js";
 
-/**
- * Wiring factory for the integration layer.
- *
- * The coordinator owns startup order, the database path and the channel; this factory owns what
- * belongs to the feature: the tool extension, one periodic loop for polling/reconcile/delivery, and
- * one long-poll loop for the relay. It reads no environment and opens no new timer per source, so
- * shutdown is a single abort and every path shares the one SQLite connection the caller passed in.
- */
-
-/** One synchronous tick for operators and tests: poll, reconcile, then deliver what is due. */
 const TICK_MS = 15_000;
 const OUTBOX_BATCH = 20;
 const MERGE_BATCH = 50;
@@ -56,45 +46,33 @@ export type DeliverFn = (
   text: string,
   threadTs: string | undefined,
   signal: AbortSignal,
-  /** Host-side idempotency key; a web host uses it so a crash cannot repeat one outbox row. */
   deliveryKey?: string,
 ) => Promise<string>;
 
 export type WatchersOptions = {
   readonly store: WatchRuntimeStore;
   readonly config: WatchersConfig;
-  /** Host delivery callback; it receives only a chat id taken from the watcher row. */
   readonly deliver: DeliverFn;
-  /** Host-resolved conversation used by the model-facing tools. */
   readonly chatId?: string;
-  /** Host-resolved thread anchor, static for a single-owner deployment. */
   readonly threadTs?: string;
   readonly signal?: AbortSignal;
   readonly log?: (line: string) => void;
   readonly now?: () => Date;
   readonly fetch?: typeof fetch;
-  /** The channel's own classification; `uncertain` is never retried automatically. */
   readonly classifyFailure?: (error: unknown) => "failed" | "uncertain";
   readonly failureCode?: (error: unknown) => string;
-  /** Tests inject the GitHub API origin; production leaves it undefined. */
   readonly githubBaseUrl?: string;
-  /** Optional Sub-agent triage & digest runner. When absent, all watchers deliver directly. */
   readonly triage?: WatchTriageRunner;
 };
 
 export type WatchersRuntime = {
-  /** Absent when the feature is disabled; register it with the agent only then. */
   readonly extension: Extension | undefined;
   start(): void;
   stop(): Promise<void>;
-  /** Run one complete pass without timers. */
   tickOnce(signal?: AbortSignal): Promise<{ polled: number; reconciled: number; delivered: number }>;
-  /** Run one relay pull without the loop. */
   relayOnce(signal?: AbortSignal): Promise<RelayTickResult>;
-  /** Immediately summarize, deliver, and clear queued digest items for one chat. */
   flushDigest(chatId: string, signal?: AbortSignal): Promise<{ readonly count: number; readonly text: string }>;
 };
-
 
 const defaultSleep = (ms: number, signal: AbortSignal): Promise<void> => abortableSleep(ms, signal).promise;
 
@@ -115,9 +93,6 @@ export function createWatchers(options: WatchersOptions): WatchersRuntime {
         config,
         ...(options.chatId === undefined ? {} : { chatId: options.chatId }),
         ...(options.threadTs === undefined ? {} : { threadTs: options.threadTs }),
-        // Called from inside an active chat turn (which already holds WebHost's AgentGate):
-        // summarize & clear queued rows without re-entering `options.deliver`, returning the digest
-        // text straight to the model reply instead of deadlocking on AgentGate.
         flushDigest: (chatId, flushSignal) => flushDigestForChat(chatId, flushSignal ?? signal, { deliver: false }),
       })
     : undefined;
@@ -129,11 +104,6 @@ export function createWatchers(options: WatchersOptions): WatchersRuntime {
       })
     : undefined;
 
-  /**
-   * Deliver pending outbox rows in order. When a chat has already received `maxPerHour` updates in
-   * the last hour, the rest of that chat's queue is merged into one "还有 N 条" line instead of being
-   * dropped or sent one by one.
-   */
   async function runOutboxTick(runSignal: AbortSignal): Promise<number> {
     let delivered = 0;
     const pending = store.pending(OUTBOX_BATCH);
@@ -195,7 +165,6 @@ export function createWatchers(options: WatchersOptions): WatchersRuntime {
     const claimed: OutboxRow[] = [];
     for (const row of rows) {
       if (store.claimOutbox(row.id)) {
-        // Re-read attempt increment reflected in memory for retry accounting.
         claimed.push({ ...row, attempts: row.attempts + 1 });
       }
     }
@@ -239,7 +208,6 @@ export function createWatchers(options: WatchersOptions): WatchersRuntime {
           store.queueDigest(row.id, decision.summary, decision.reason, false, nowIso);
           continue;
         }
-        // action === "notify"
         if (inQuietHours && !decision.urgent) {
           store.queueDigest(row.id, decision.summary, `quiet_hours: ${decision.reason}`, false, nowIso);
           continue;
@@ -363,7 +331,6 @@ export function createWatchers(options: WatchersOptions): WatchersRuntime {
   }
 
   async function mergeRemaining(row: OutboxRow, runSignal: AbortSignal): Promise<number> {
-    // Claim only pending rows; a row already being sent elsewhere is left alone.
     const claimed = store.pendingForChat(row.chatId, MERGE_BATCH).filter((candidate) => store.claimOutbox(candidate.id));
     if (claimed.length === 0) return 0;
     const text = `[跟踪] 还有 ${claimed.length} 条更新未逐条推送。`;
@@ -389,7 +356,6 @@ export function createWatchers(options: WatchersOptions): WatchersRuntime {
     try {
       store.failed(row.id, failureCode(error), now().toISOString(), uncertain);
     } catch (recordError) {
-      // Leaving it `sending` is safe: the next start records it as uncertain.
       log(`Watch delivery ${row.id} outcome could not be recorded (${errorCode(recordError)})`);
     }
     log(`Watch delivery ${uncertain ? "uncertain" : "failed"}: ${row.id} (${failureCode(error)})`);
@@ -446,7 +412,6 @@ export function createWatchers(options: WatchersOptions): WatchersRuntime {
     start(): void {
       if (started || !config.enabled) return;
       started = true;
-      // Startup recovery happens once, before the first pass can claim anything.
       const recovered = store.recoverInterrupted(now().toISOString());
       if (recovered > 0) log(`Watch delivery recovered: ${recovered} uncertain`);
       loop = loopBody(signal).catch((error: unknown) => {

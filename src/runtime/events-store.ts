@@ -16,14 +16,6 @@ import {
 } from "./contracts.js";
 import { requireText as sharedRequireText } from "../records.js";
 
-/**
- * The persistent event box. Delivery is at-least-once: producers dedupe on `dedupe_key`, and every
- * claim is a conditional update inside one immediate transaction, so a crashed worker's event is
- * taken over by whichever worker claims it next — with a bumped `fencing_token` that makes every
- * write the stale holder attempts fail. An event whose attempts are exhausted is dead-lettered at
- * claim time, so poison rows never starve the queue.
- */
-
 export const RUNTIME_EVENTS_SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS runtime_events (
   event_id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -108,13 +100,11 @@ function requireEpoch(value: number, field: string): number {
   return Math.floor(value);
 }
 
-/** Grace period before a requeued failure is claimable again; grows per attempt, capped at a minute. */
 function defaultRetryDelayMs(attempts: number): number {
   return Math.min(1_000 * 2 ** Math.max(0, attempts - 1), 60_000);
 }
 
 export interface EnqueueInput {
-  /** Defaults to a random UUID; supply one only when the producer owns the id space. */
   readonly eventId?: string;
   readonly kind: EventKind;
   readonly source: string;
@@ -128,7 +118,6 @@ export interface EnqueueInput {
 }
 
 export interface EnqueueResult {
-  /** False when `dedupeKey` already existed: the stored row is returned untouched. */
   readonly inserted: boolean;
   readonly event: RuntimeEvent;
 }
@@ -173,11 +162,6 @@ export class SqliteRuntimeEventStore {
     this.#db.exec(RUNTIME_EVENTS_SCHEMA_SQL);
   }
 
-  /**
-   * Idempotent insert on `dedupe_key`. A repeated enqueue — webhook redelivery, poller overlap —
-   * returns the existing row with `inserted: false` and never produces a second delivery.
-   * A "drop" decision is persisted as a dropped row for audit and is never claimable.
-   */
   enqueue(input: EnqueueInput): EnqueueResult {
     const kind = requireKind(input.kind);
     const source = requireText(input.source, "source", 256);
@@ -212,7 +196,6 @@ export class SqliteRuntimeEventStore {
       if (Number(inserted.changes) === 1) return { inserted: true, event: this.#require(eventId) };
       const existing = this.getEventByDedupeKey(dedupeKey);
       if (existing === undefined) {
-        // PRIMARY KEY collided while the dedupe key did not: caller-supplied event_id reuse.
         throw new RuntimeError(
           "EVENT_INPUT_INVALID",
           "event_id already exists with a different dedupe_key",
@@ -222,12 +205,6 @@ export class SqliteRuntimeEventStore {
     });
   }
 
-  /**
-   * Take the next deliverable event for one sink: a due queued row, or an orphan whose lease
-   * expired — which is what lets a fresh worker resume a crashed worker's `event_id`. The claim
-   * bumps `fencing_token` and `attempts`; a candidate that already spent all attempts is
-   * dead-lettered in the same transaction and the scan continues.
-   */
   claimNext(input: ClaimNextInput): RuntimeEvent | undefined {
     const workerId = requireText(input.workerId, "workerId", 256);
     if (!Number.isFinite(input.leaseMs) || input.leaseMs <= 0) {
@@ -259,12 +236,10 @@ export class SqliteRuntimeEventStore {
             AND ((status = 'queued' AND not_before <= ?) OR (status = 'leased' AND lease_until <= ?))`)
           .run(workerId, leaseUntil, now, candidate.eventId, candidate.fencingToken, now, now);
         if (Number(claimed.changes) === 1) return this.#require(candidate.eventId);
-        // A competing claim landed between SELECT and UPDATE; scan again.
       }
     });
   }
 
-  /** Extend a held lease; the holder is identified by worker id plus fencing token. */
   renewLease(
     eventId: string,
     workerId: string,
@@ -286,7 +261,6 @@ export class SqliteRuntimeEventStore {
     });
   }
 
-  /** Settle a delivered event; a stale fencing token can never mark another worker's claim done. */
   complete(eventId: string, fencingToken: number, now: number): RuntimeEvent {
     const at = requireEpoch(now, "now");
     return withTransaction(this.#db, () => {
@@ -298,11 +272,6 @@ export class SqliteRuntimeEventStore {
     });
   }
 
-  /**
-   * Return a leased event to the queue (or straight to dead-letter). Requeues honour
-   * `retryDelayMs` — default: exponential backoff — and an event that already spent every attempt
-   * is dead-lettered instead of rescheduled.
-   */
   fail(eventId: string, fencingToken: number, error: string, options: FailOptions, now: number): RuntimeEvent {
     const at = requireEpoch(now, "now");
     const message = error.trim().slice(0, MAX_TEXT_CHARS) || "EVENT_DELIVERY_FAILED";
@@ -328,7 +297,6 @@ export class SqliteRuntimeEventStore {
     });
   }
 
-  /** Operator or producer withdrawal; queued and leased rows both become "dropped". */
   cancel(eventId: string, now: number): RuntimeEvent {
     const at = requireEpoch(now, "now");
     return withTransaction(this.#db, () => {
@@ -345,7 +313,6 @@ export class SqliteRuntimeEventStore {
     });
   }
 
-  /** Manual retry from the workbench: a dead-lettered row goes back to the queue with fresh attempts. */
   requeueDeadLetter(eventId: string, now: number): RuntimeEvent {
     const at = requireEpoch(now, "now");
     return withTransaction(this.#db, () => {
@@ -372,7 +339,6 @@ export class SqliteRuntimeEventStore {
     return record === undefined ? undefined : eventRow(record);
   }
 
-  /** Workbench view; every predicate is optional and combined with AND. */
   listEvents(filter: EventFilter = {}): readonly RuntimeEvent[] {
     const where: string[] = [];
     const params: (string | number)[] = [];
@@ -400,7 +366,6 @@ export class SqliteRuntimeEventStore {
     return rows.map(eventRow);
   }
 
-  /** Status histogram for the workbench header. */
   stats(): Record<EventStatus, number> {
     const counts: Record<EventStatus, number> = {
       queued: 0,
@@ -435,7 +400,6 @@ export class SqliteRuntimeEventStore {
     return event;
   }
 
-  /** Classify a failed guarded write: missing row, stale token, or a state the guard rejected. */
   #claimConflict(eventId: string, fencingToken: number): never {
     const row = this.#event(eventId);
     if (row === undefined) throw new RuntimeError("EVENT_NOT_FOUND", "event does not exist");

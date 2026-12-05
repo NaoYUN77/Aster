@@ -1,22 +1,3 @@
-// Dreaming: background consolidation of core memory, modeled on Letta's dreaming pass.
-//
-// A run never writes live memory during the model work. It gets a private staging copy
-// (ADR-0004), the child edits files there with the ordinary read/write/edit/bash tools, the host
-// checks the wiki layout, and only then applies the staged changes with a per-file
-// compare-and-swap against the tree the run started from. A conflict, timeout, no-change or
-// dry run discards the staging copy; live memory keeps every byte it had. Evidence paths that
-// name live memory are rewritten to the staging path, so the model is never told where live is.
-//
-// The runner is a process-wide singleton by construction (the integration creates exactly one):
-// at most one run is active, a trigger during a run coalesces into one pending run, and a
-// trigger check only enqueues work — it never waits for a model. The nightly schedule
-// (`DREAMING_AT`, interpreted in the memory timezone) runs at most once per local date, and a
-// process that starts after the time catches up that same day. State lives in the memory
-// directory's `.aster/dreaming.json`; snapshots live in `.aster/versions/`.
-//
-// Observation carries run ids, actions, statuses, counts and durations only — never memory text,
-// message bodies, diffs or credentials.
-
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { EntryId } from "@earendil-works/pi-durable";
@@ -25,29 +6,13 @@ import { checkMemoryLayout } from "./fs/layout.js";
 import type { MemoryFs } from "./fs/store.js";
 import { diffTrees, scanTree, type TreeManifest } from "./fs/tree.js";
 
-export const DREAMING_DEFAULTS = {
-  enabled: true,
-  at: "04:00",
-  onCompaction: true,
-  behavior: "auto-launch",
-  dryRun: false,
-  timeoutMs: 120_000,
-} as const;
+export {
+  DREAMING_DEFAULTS,
+  type DreamingBehavior,
+  type DreamingConfig,
+} from "./fs/contracts.js";
+import type { DreamingConfig } from "./fs/contracts.js";
 
-export type DreamingBehavior = "auto-launch" | "reminder";
-
-/** The validated host settings; every value is checked even when dreaming is disabled. */
-export type DreamingConfig = {
-  readonly enabled: boolean;
-  /** Local wall-clock trigger, `HH:MM` on the 24-hour clock, in the memory timezone. */
-  readonly at: string;
-  readonly onCompaction: boolean;
-  readonly behavior: DreamingBehavior;
-  readonly dryRun: boolean;
-  readonly timeoutMs: number;
-};
-
-/** One background turn handed to the host: it runs in `cwd` with the main model and returns text. */
 export type DreamingTurnInput = {
   readonly runId: string;
   readonly cwd: string;
@@ -58,13 +23,9 @@ export type DreamingTurnInput = {
 
 export type DreamingTurn = (input: DreamingTurnInput) => Promise<string>;
 
-/** What the host supplies as the run's evidence, already bounded by tokens. */
 export type DreamingInput = {
-  /** The root conversation's most recent owner turns, oldest first. */
   readonly transcript: string;
-  /** Activity from every owner conversation since the last applied run, grouped by day. */
   readonly activity: string;
-  /** Newest entry id the activity covers; advanced only by an applied run. */
   readonly evidenceThrough: EntryId | null;
 };
 
@@ -74,23 +35,17 @@ export type DreamingRunRecord = {
   readonly startedAt: string;
   readonly endedAt: string;
   readonly status: DreamingRunStatus;
-  /** Snapshot taken immediately before the apply; the undo point. Null unless applied. */
   readonly snapshot: string | null;
-  /** A stable code such as `timeout`, `conflict`, `layout-invalid`; never model text. */
   readonly reason: string | null;
 };
 
 export type DreamingState = {
   readonly version: 1;
-  /** Local date (`YYYY-MM-DD`) whose nightly trigger already fired; null before the first one. */
   readonly lastNightlyDate: string | null;
   readonly lastRun: DreamingRunRecord | null;
-  /** Snapshot id of the newest applied run's undo point. */
   readonly lastAppliedSnapshot: string | null;
   readonly failure: { readonly at: string; readonly reason: string } | null;
-  /** Newest durable entry id a run has consumed; advanced only by an applied run. */
   readonly evidenceThrough: EntryId | null;
-  /** Completed turns toward the next reminder; persisted so a restart does not lose progress. */
   readonly reminderTurns: number;
 };
 
@@ -101,7 +56,6 @@ export type DreamingLogEvent = {
   readonly status?: string;
   readonly code?: string;
   readonly durationMs?: number;
-  /** Layout lint only: issue codes and their count, never memory text. */
   readonly codes?: readonly string[];
   readonly issues?: number;
 };
@@ -109,14 +63,11 @@ export type DreamingLogEvent = {
 export type DreamingRunnerOptions = {
   readonly config: DreamingConfig;
   readonly memory: MemoryFs;
-  /** Root of the host data directory; staging copies live at `<dataDir>/dreaming/staging/<runId>`. */
   readonly dataDir: string;
   readonly timezone: string;
   readonly run: DreamingTurn;
-  /** Bounded evidence for one run; called only when a run actually starts. */
   readonly input: (cursor: { readonly evidenceThrough: EntryId | null }) => Promise<DreamingInput>;
   readonly log?: (event: DreamingLogEvent) => void;
-  /** Wall clock and timers; tests inject a fake so the nightly schedule is deterministic. */
   readonly clock?: DreamingClock;
 };
 
@@ -129,19 +80,11 @@ export type DreamingClock = {
 };
 
 export interface DreamingRunner {
-  /**
-   * Load state and arm the nightly schedule. A process that starts after `DREAMING_AT` triggers
-   * the missed night once (same local date never runs twice). Never awaits a run.
-   */
   start(): Promise<void>;
-  /** A compaction completed; triggers immediately when `DREAMING_ON_COMPACTION=1`. */
   compactionCompleted(): Promise<void>;
-  /** Consume the one-line reminder, when `DREAMING_BEHAVIOR=reminder` made one due. */
   reminderLine(): string | undefined;
-  /** Resolves when no run is active and no coalesced run is pending. */
   whenIdle(): Promise<void>;
   status(): Promise<DreamingState>;
-  /** Stop accepting triggers and abort the active run. */
   close(): void;
 }
 
@@ -159,14 +102,12 @@ const SYSTEM_CLOCK: DreamingClock = {
   now: () => Date.now(),
   setTimeout: (callback, delayMs) => {
     const timer = setTimeout(callback, delayMs);
-    // A nightly timer is background work: it must never keep the process alive by itself.
     timer.unref();
     return timer;
   },
   clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
 };
 
-/** The fixed brief for the dream conversation. Evidence arrives in the prompt, never here. */
 export const DREAMING_INSTRUCTIONS = `You are Aster's dreaming pass. You are working inside a private staging copy of the owner's
 core-memory directory, and that directory is your whole world. Paths in the evidence below that
 named live memory have been rewritten to this copy. Never read, write or remove anything outside
@@ -255,7 +196,6 @@ class Runner implements DreamingRunner {
     if (this.#closed || !this.#options.config.enabled || !this.#options.config.onCompaction) return;
     await this.#load();
     if (this.#options.config.behavior === "reminder") {
-      // A compaction is an immediate nudge; it never launches a background run.
       this.#reminderDue = true;
       this.#log({ event: "dreaming.trigger", action: "reminder" });
       return;
@@ -285,8 +225,6 @@ class Runner implements DreamingRunner {
     this.#settleIdle();
   }
 
-  // --- scheduling -----------------------------------------------------------------------------
-
   #schedule(reason: string): void {
     if (this.#closed || !this.#options.config.enabled) return;
     const now = this.#now().getTime();
@@ -296,7 +234,6 @@ class Runner implements DreamingRunner {
     }
     this.#log({ event: "dreaming.trigger", action: reason });
     if (this.#running) {
-      // One pending slot, never a queue: any number of triggers during a run coalesce.
       this.#pending = true;
       return;
     }
@@ -326,13 +263,6 @@ class Runner implements DreamingRunner {
     for (const waiter of waiters) waiter();
   }
 
-  // --- nightly schedule -----------------------------------------------------------------------
-
-  /**
-   * Fire the night once when the process is already past `DREAMING_AT` and that local date has
-   * not run yet. A restart therefore catches up the same day; a fresh process before the time
-   * simply arms the timer.
-   */
   async #checkNightly(): Promise<void> {
     if (this.#closed || !this.#options.config.enabled) return;
     const now = this.#clock.now();
@@ -341,7 +271,6 @@ class Runner implements DreamingRunner {
     const parts = localParts(now, this.#options.timezone);
     const [hour, minute] = parseAt(this.#options.config.at);
     if (parts.hour * 60 + parts.minute < hour * 60 + minute) return;
-    // Claim the date before scheduling: a day runs at most once, whatever the run's outcome.
     this.#state = { ...this.#state, lastNightlyDate: date };
     await this.#persist();
     if (this.#options.config.behavior === "reminder") {
@@ -352,7 +281,6 @@ class Runner implements DreamingRunner {
     this.#schedule("nightly");
   }
 
-  /** Arm one timer for the next local `HH:MM`; every firing re-checks the date and re-arms. */
   #arm(): void {
     if (this.#closed || !this.#started || !this.#options.config.enabled) return;
     if (this.#timer !== undefined) this.#clock.clearTimeout(this.#timer);
@@ -376,15 +304,11 @@ class Runner implements DreamingRunner {
     }
   }
 
-  // --- one run --------------------------------------------------------------------------------
-
   async #runOnce(reason: string): Promise<void> {
     const startedAt = this.#now().toISOString();
     const startedMs = this.#now().getTime();
     const config = this.#options.config;
     const adapter = new AbortController();
-    // One hard deadline for the whole run: the model turn, every file operation and the apply
-    // share it, so DREAMING_TIMEOUT_MS is the run's limit rather than each call's.
     const deadline = new AbortController();
     const signal = AbortSignal.any([adapter.signal, deadline.signal]);
     const timer = setTimeout(() => deadline.abort(), config.timeoutMs);
@@ -399,8 +323,6 @@ class Runner implements DreamingRunner {
       const input = await this.#options.input({ evidenceThrough: this.#state.evidenceThrough });
       const runId = await this.#newRunId();
       staging = { runId, path: join(this.#options.dataDir, "dreaming", "staging", runId) };
-      // Snapshot live once, then build the staging copy from that snapshot: the manifest the run
-      // is judged against is exactly what the model can see.
       const snapshot = await this.#options.memory.snapshot("dreaming", "pre-run");
       const preRun = snapshot.id;
       const base = await this.#options.memory.materialize(preRun, staging.path);
@@ -419,8 +341,6 @@ class Runner implements DreamingRunner {
 
       const staged = await scanTree(staging.path);
       if (diffTrees(base, staged).length === 0) throw new DreamDiscard("no-change");
-      // The wiki contract: MEMORY.md indexes every note, every index link resolves. A pass that
-      // breaks it is not memory worth keeping.
       signal.throwIfAborted();
       const layout = await checkMemoryLayout(staging.path);
       if (layout.length > 0) {
@@ -434,15 +354,10 @@ class Runner implements DreamingRunner {
       }
       if (config.dryRun) {
         this.#log({ event: "dreaming.run.discarded", runId, action: "dry-run" });
-        // A dry run is a completed night: the nightly date was already claimed when it triggered,
-        // so it never re-fires the same day.
         await this.#record({ startedAt, status: "dry-run", snapshot: null, reason: null });
         return;
       }
 
-      // The dream may only touch staging. Live changing while the model worked is fine when the
-      // host itself took a turn-boundary snapshot (the revision moved); with no such snapshot it
-      // is the run leaking into live, so put live back and keep the leaked bytes as a snapshot.
       signal.throwIfAborted();
       const liveNow = await scanTree(this.#options.memory.directory);
       const drift = diffTrees(base, liveNow);
@@ -452,8 +367,6 @@ class Runner implements DreamingRunner {
         throw new DreamDiscard("live-modified");
       }
 
-      // Apply with a per-file compare-and-swap: every staged change must still match the live
-      // file the run started from. The pre-apply snapshot is the undo point.
       signal.throwIfAborted();
       const apply = await this.#options.memory.applyStaging(staging.path, base, {
         actor: "dreaming",
@@ -464,7 +377,6 @@ class Runner implements DreamingRunner {
       });
       if (apply === null) throw new DreamDiscard("no-change");
       applied = true;
-      // The cursor only moves forward: a stale or simultaneous scan can never rewind it.
       const through = input.evidenceThrough !== null
         && (this.#state.evidenceThrough === null || input.evidenceThrough > this.#state.evidenceThrough)
         ? input.evidenceThrough
@@ -485,7 +397,6 @@ class Runner implements DreamingRunner {
         this.#log({ event: "dreaming.run.discarded", runId: staging?.runId, action: error.reason, code: error.reason });
         await this.#record({ startedAt, status: "discarded", snapshot: null, reason: error.reason });
       } else if (this.#closed) {
-        // A host shutdown aborted the run; that is a discard, not a model failure to back off from.
         this.#log({ event: "dreaming.run.discarded", runId: staging?.runId, action: "closed", code: "closed" });
         await this.#record({ startedAt, status: "discarded", snapshot: null, reason: "closed" });
       } else if (deadline.signal.aborted) {
@@ -505,7 +416,6 @@ class Runner implements DreamingRunner {
     } finally {
       clearTimeout(timer);
       this.#abort = undefined;
-      // Cleanup must run even after the deadline fired, so it never uses the timed signal.
       if (staging !== undefined) await this.#discardStaging(staging);
     }
   }
@@ -532,7 +442,6 @@ class Runner implements DreamingRunner {
         return await this.#options.run({ ...input, signal });
       } catch (error) {
         if (signal.aborted || attempt >= 2) throw error;
-        // A transient model failure earns exactly one retry, from a clean worktree.
         this.#log({ event: "dreaming.run.start", runId: input.runId, action: "retry" });
         await reset();
         await delay(RETRY_DELAY_MS, signal);
@@ -556,8 +465,6 @@ class Runner implements DreamingRunner {
     return `${stamp}-${this.#now().getTime()}`;
   }
 
-  // --- state ----------------------------------------------------------------------------------
-
   #now(): Date {
     return new Date(this.#clock.now());
   }
@@ -575,7 +482,6 @@ class Runner implements DreamingRunner {
         const parsed: unknown = JSON.parse(text);
         this.#state = parseDreamingState(parsed);
       } catch {
-        // Never guess at a damaged state file; start clean and let the operator inspect the old one.
         this.#log({ event: "dreaming.state.corrupt" });
         this.#state = emptyState();
       }
@@ -585,11 +491,6 @@ class Runner implements DreamingRunner {
     await this.#cleanupStaleStaging().catch(() => undefined);
   }
 
-  /**
-   * Remove staging copies a crashed process left behind. A fresh process owns no run, so every
-   * directory here is garbage; a live process empties its own copy in `finally`. Cleanup is not
-   * on any critical path, so every failure stays silent.
-   */
   async #cleanupStaleStaging(): Promise<void> {
     const directory = join(this.#options.dataDir, "dreaming", "staging");
     const names = await readdir(directory).catch(() => [] as string[]);
@@ -630,22 +531,14 @@ function emptyState(): DreamingState {
   };
 }
 
-/**
- * Validate a host-owned state document. Unknown extra fields are dropped, so a damaged or
- * hand-edited file can never smuggle arbitrary content into the status view.
- */
 export function parseDreamingState(value: unknown): DreamingState {
   if (typeof value !== "object" || value === null) throw new Error("not an object");
   const record = value as Record<string, unknown>;
   if (record.version !== STATE_VERSION) throw new Error("unknown version");
-  // State files written before the nightly schedule simply have no date yet; the old turn
-  // counters are ignored on read and never written again.
   const lastNightlyDate = record.lastNightlyDate === undefined || record.lastNightlyDate === null
     ? null
     : localDateString(record.lastNightlyDate);
   const lastRun = record.lastRun === null ? null : parseRun(record.lastRun);
-  // A state file from the git era named the applied commit; it migrates to the snapshot id it now
-  // records, so an upgrade does not lose the undo pointer.
   const lastAppliedSnapshot = nullableString(record.lastAppliedSnapshot ?? record.lastAppliedCommit);
   const failure = record.failure === null
     ? null
@@ -654,11 +547,7 @@ export function parseDreamingState(value: unknown): DreamingState {
         const item = record.failure as Record<string, unknown>;
         return { at: requiredString(item.at), reason: requiredString(item.reason) };
       })();
-  // `evidenceThrough` is the entry-id cursor. A state file written by the daily-archive era
-  // carried a date string in `archiveThrough` instead; it is deliberately dropped so the next
-  // run starts from the beginning of durable history exactly once.
   const evidenceThrough = nullableEntryId(record.evidenceThrough);
-  // A state file written before reminder behavior existed simply has no counter yet.
   const reminderTurns = record.reminderTurns === undefined ? 0 : integer(record.reminderTurns);
   return { version: STATE_VERSION, lastNightlyDate, lastRun, lastAppliedSnapshot, failure, evidenceThrough, reminderTurns };
 }
@@ -701,15 +590,10 @@ function nullableEntryId(value: unknown): EntryId | null {
 }
 
 function nullableString(value: unknown): string | null {
-  // `undefined` is a missing key: a state file written before the field existed, or a `??`
-  // fallback whose left side was null. It parses as null; anything else non-string is damage.
   if (value === null || value === undefined) return null;
   if (typeof value !== "string") throw new Error("bad string");
   return value;
 }
-
-
-// --- timezone ------------------------------------------------------------------------------------
 
 const FORMATTERS = new Map<string, Intl.DateTimeFormat>();
 
@@ -732,7 +616,6 @@ function formatter(timezone: string): Intl.DateTimeFormat {
 
 type LocalParts = { readonly year: number; readonly month: number; readonly day: number; readonly hour: number; readonly minute: number };
 
-/** The wall clock of `timezone` at `instantMs`; the memory timezone is validated at startup. */
 function localParts(instantMs: number, timezone: string): LocalParts {
   const values: Record<string, number> = {};
   for (const part of formatter(timezone).formatToParts(new Date(instantMs))) {
@@ -758,11 +641,6 @@ function parseAt(at: string): [number, number] {
   return [hour!, minute!];
 }
 
-/**
- * The next instant whose wall clock in `timezone` reads `HH:MM`, strictly after `nowMs`. Scanning
- * whole minutes keeps DST changes and half-hour offsets honest without a timezone library; the
- * search is bounded to 26 hours because a valid `HH:MM` occurs at least once per local day.
- */
 function nextOccurrence(nowMs: number, timezone: string, at: string): number {
   const [hour, minute] = parseAt(at);
   let candidate = Math.floor(nowMs / 60_000) * 60_000 + 60_000;
@@ -770,11 +648,8 @@ function nextOccurrence(nowMs: number, timezone: string, at: string): number {
     const parts = localParts(candidate, timezone);
     if (parts.hour === hour && parts.minute === minute) return candidate;
   }
-  // The loop only exhausts if the formatter cannot represent the zone; configuration validated it.
   throw new Error(`cannot schedule ${at} in ${timezone}`);
 }
-
-// --- prompts ------------------------------------------------------------------------------------
 
 function buildDreamPrompt(
   input: DreamingInput,
@@ -795,8 +670,6 @@ ${input.activity === "" ? "(none)" : rewrite(input.activity)}
 
 Consolidate this into core memory now. Times are in ${timezone}. Finish every edit, then reply with one line.`;
 }
-
-// --- small helpers ----------------------------------------------------------------------------
 
 function errorCode(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;

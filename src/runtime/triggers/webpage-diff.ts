@@ -3,18 +3,6 @@ import { isIP } from "node:net";
 import { oneLine } from "../../watchers/normalize.js";
 import type { CursorStore, TriggerEvent } from "./index.js";
 
-/**
- * Webpage content-diff trigger.
- *
- * The fetch → extract → hash pipeline runs entirely outside the model: an unchanged SHA-256 means
- * zero events and therefore zero token cost. Only a real text change emits `poll.webpage_diff`,
- * keyed by `webpage:<targetId>:<newHash>` so a redelivered or repolled page dedupes at the store.
- * URL validation mirrors `src/web-fetch.ts`: public absolute HTTP(S) only — no credentials, no
- * custom port, no IP-literal or local hostnames — and every redirect hop is re-validated before it
- * is followed, so a redirect cannot smuggle the request back inside the network. Responses are
- * capped at 512 KiB.
- */
-
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const MAX_URL_CHARS = 8_192;
 const MAX_REDIRECTS = 3;
@@ -27,11 +15,6 @@ function failure(code: string): Error & { code: string } {
   return Object.assign(new Error(`webpage diff failed (${code})`), { code });
 }
 
-/**
- * The SSRF gate. Throws `TRIGGER_TARGET_INVALID` on anything that is not an absolute public
- * HTTP(S) URL without credentials, a custom port, or an IP-literal/local host — the same refusal
- * surface the web-fetch tool enforces.
- */
 export function assertPublicPageUrl(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed === "" || [...trimmed].length > MAX_URL_CHARS) throw failure("TRIGGER_TARGET_INVALID");
@@ -58,15 +41,12 @@ export function assertPublicPageUrl(raw: string): string {
 export type WebpageDiffTarget = {
   readonly id: string;
   readonly url: string;
-  /** Optional human label for the event line; falls back to the URL host. */
   readonly label?: string;
 };
 
-/** What one successful check persists under `webpage:<targetId>` in the cursor store. */
 export type WebpageSnapshot = {
   readonly hash: string;
   readonly checkedAt: string;
-  /** Bounded extracted lines, kept only so the next diff can name what changed. */
   readonly lines: readonly string[];
 };
 
@@ -119,11 +99,6 @@ const HTML_COMMENT = /<!--[\s\S]*?-->/g;
 const BLOCK_TAG = /<\/?(?:p|div|section|article|header|footer|main|aside|nav|ul|ol|li|dl|dt|dd|table|thead|tbody|tfoot|tr|td|th|caption|h[1-6]|blockquote|pre|form|fieldset|figure|figcaption|br|hr|option|select|button)\b[^>]*>/gi;
 const ANY_TAG = /<[^>]*>/g;
 
-/**
- * Untrusted HTML → clean text lines. Nothing is executed or rendered: noise blocks are removed,
- * block-level tags become line breaks, remaining markup is stripped, entities are decoded, and
- * whitespace collapses to one space per line. The result is what gets hashed and diffed.
- */
 export function extractWebpageText(html: string): string[] {
   const text = decodeEntities(
     html
@@ -154,11 +129,6 @@ export type LineDiff = {
   readonly removedTotal: number;
 };
 
-/**
- * Minimal line diff: shared prefix and suffix are trimmed, the middle span is the change. This is
- * not a full LCS — it names the single contiguous region that changed, which is what a notification
- * line needs, at zero cost.
- */
 export function diffLines(previous: readonly string[], next: readonly string[]): LineDiff {
   let start = 0;
   const shortest = Math.min(previous.length, next.length);
@@ -234,7 +204,6 @@ async function fetchPage(url: string, fetchImpl: typeof fetch, signal: AbortSign
       const location = response.headers.get("location");
       await response.body?.cancel().catch(() => {});
       if (location === null || hop === MAX_REDIRECTS) throw failure("TRIGGER_FETCH_FAILED");
-      // The redirect target is untrusted input: re-validate before following, never blind-follow.
       let next: string;
       try {
         next = new URL(location, current).toString();
@@ -269,11 +238,6 @@ function targetName(target: WebpageDiffTarget, url: string): string {
   }
 }
 
-/**
- * One check of a watched page. A first successful fetch writes the baseline silently — a monitor
- * must never fire for content that was already there. An unchanged hash returns `changed: false`
- * with no event object at all: that is the zero-token path this trigger exists for.
- */
 export async function pollWebpageDiff(options: WebpageDiffOptions): Promise<WebpagePollResult> {
   const now = (options.now ?? (() => new Date()))();
   const signal = options.signal ?? new AbortController().signal;

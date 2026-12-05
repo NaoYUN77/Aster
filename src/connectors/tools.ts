@@ -7,10 +7,6 @@ import { toolJson, toolFailure } from "../tool-results.js";
 import { ConnectorError, connectorCode, safeConnectorMessage } from "./errors.js";
 import type { ConnectorService } from "./service.js";
 
-/**
- * Tools that only read upstream data. Everything else in this extension is a write by default, so a
- * new tool that is forgotten here stays behind write authority rather than slipping through as read.
- */
 const READ_TOOL_NAMES = new Set([
   "connector_list",
   "connector_github_list_repositories", "connector_github_list_issues", "connector_github_get_issue",
@@ -28,8 +24,6 @@ const READ_TOOL_NAMES = new Set([
 ]);
 
 function governed(tool: ToolRegistration): GovernedTool {
-  // Keep `connector_list` Tier-1 resident (0-arg status query); defer all provider-specific action
-  // tools to Tier-2 so they load on demand via `tool_search` instead of bloating every turn's schema.
   const registered: ToolRegistration = tool.name === "connector_list"
     ? tool
     : { ...tool, deferred: true };
@@ -175,11 +169,6 @@ const success = (value: unknown, details: ToolDetails) => toolJson(value, detail
 type ToolBinding = ReturnType<typeof binding>;
 type ToolDetails = Record<string, string | number | boolean | null>;
 
-/**
- * One connector tool: `run` is the service call, `details` the result's audit fields. Arguments are
- * validated by `parameters`, then passed through snake_case → camelCase onto the service input —
- * absent optional arguments never reach the service at all.
- */
 type ConnectorToolSpec<R> = {
   readonly name: string;
   readonly description: string;
@@ -189,10 +178,6 @@ type ConnectorToolSpec<R> = {
   readonly details: (result: R) => ToolDetails;
 };
 
-/**
- * A spec kept in the table: the input type is erased (arguments arrive untyped until `parameters`
- * validates them) and the result widens to `unknown` for the shared `success` envelope.
- */
 type StoredSpec = Omit<ConnectorToolSpec<never>, "run" | "details"> & {
   readonly run: (service: ConnectorService, input: never, binding: ToolBinding) => Promise<unknown>;
   readonly details: (result: never) => ToolDetails;
@@ -237,11 +222,6 @@ const ID_TRUNCATED = (result: { readonly id: string; readonly truncated: boolean
   truncated: result.truncated,
 });
 
-/**
- * What the model is told about connectors before every request. Rendered per request (not once at
- * startup), so an OAuth completion, disconnect or error is visible on the next turn. It contains
- * only metadata the service already exposes: slug, provider, status, account label and tool names.
- */
 export function connectorStatusText(service: ConnectorService): string {
   let view: ReturnType<ConnectorService["list"]>;
   try {
@@ -867,10 +847,6 @@ const TOOL_SPECS: readonly StoredSpec[] = [
   }),
 ];
 
-/**
- * Model-facing connector tools. Credentials never appear in arguments, results, details or errors:
- * every call resolves a connection by owner-scoped slug and the service injects the token upstream.
- */
 export function createConnectorExtension(service: ConnectorService, ownerId: string): Extension {
   const list = defineTool({
     name: "connector_list",
@@ -907,7 +883,6 @@ export function createConnectorExtension(service: ConnectorService, ownerId: str
       governed(list),
       ...TOOL_SPECS.map((tool) => governed(connectorTool(tool, service, ownerId))),
     ],
-    // Refreshed before every model request by the harness, so a status change needs no restart.
     sections: [{
       key: "connectors",
       render: () => connectorStatusText(service),

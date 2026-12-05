@@ -6,13 +6,6 @@ import type { ProviderSpec } from "./providers.js";
 import type { SecretProvider } from "./secrets.js";
 import { isOAuthProvider, type OAuthProvider } from "./store.js";
 
-/**
- * Per-provider OAuth app registration stored server-side. Self-hosted installs have no shared
- * secret provisioning, so the Web UI PUTs `{clientId, clientSecret?, callbackBaseUrl?}` here and
- * the flow falls back to `SecretProvider` files only when nothing is stored. The whole document is
- * AES-256-GCM encrypted under the same `credential_master_key` as the token vaults; a plaintext
- * client secret never touches this file.
- */
 export type OAuthAppRecord = {
   readonly clientId: string;
   readonly clientSecret?: string;
@@ -23,7 +16,6 @@ export type OAuthAppSource = {
   get(provider: OAuthProvider): Promise<OAuthAppRecord | undefined>;
 };
 
-/** The read side plus mutation; only the service writes. */
 export type OAuthAppWriter = OAuthAppSource & {
   put(provider: OAuthProvider, record: OAuthAppRecord): Promise<void>;
 };
@@ -108,12 +100,6 @@ export class ConnectorOAuthApps implements OAuthAppSource {
   }
 }
 
-/**
- * Resolve the client credentials for one provider: the stored app wins, the provisioned secret
- * files are the fallback. `clientSecret` stays undefined for PKCE-only providers that declared it
- * optional (`secretOptional`); every other provider still hard-requires one, matching the old
- * `readText` behaviour.
- */
 export async function resolveOAuthApp(
   provider: OAuthProvider,
   spec: ProviderSpec,
@@ -137,11 +123,6 @@ export async function resolveOAuthApp(
   return { clientId, clientSecret: await secrets.readText(spec.clientSecretSecret) };
 }
 
-/**
- * Validate and normalize a stored-app record. The callback base must be an https origin or a
- * loopback http origin — it becomes the public OAuth redirect target, so a path/query is rejected
- * rather than silently mangled.
- */
 export function parseOAuthAppInput(body: unknown): OAuthAppRecord {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     throw new ConnectorError("CONNECTOR_INVALID_INPUT", "oauth app config must be an object");

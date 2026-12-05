@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { stmtCache, type PreparedStatement } from "../sqlite.js";
+import { stmtCache, STORE_PRAGMAS, type PreparedStatement } from "../sqlite.js";
 
 export type UsageSource = "main" | "subagent" | "dreaming" | "routine" | "compaction";
 export type UsageRange = "1d" | "7d" | "30d";
@@ -19,7 +19,6 @@ export type UsageRecordInput = {
   readonly cacheWriteTokens: number;
   readonly reasoningTokens?: number;
   readonly totalTokens?: number;
-  /** Upstream / catalog USD estimate; omit or pass null/0 if unavailable. */
   readonly costUsd?: number | null;
   readonly stopReason?: string;
   readonly durationMs?: number;
@@ -132,11 +131,8 @@ export type DailyBudgetCrossedEvent = {
 };
 
 export type UsageLedgerOptions = {
-  /** SQLite path (or `:memory:` for unit tests). */
   readonly dbPath: string;
-  /** IANA timezone for local calendar day bucketing. Defaults to UTC. */
   readonly timezone?: string;
-  /** Fired at most once per local calendar day when today's total crosses dailyTokenBudget. */
   readonly onDailyBudgetCrossed?: (event: DailyBudgetCrossedEvent) => void;
 };
 
@@ -162,10 +158,6 @@ const BUDGET_KEY = "daily_token_budget";
 const LAST_ALERT_DATE_KEY = "last_alert_date";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/**
- * The per-group aggregate every summary query shares. `cost` sums only positive costs (negative
- * or zero rows never counted before) and `hasCost` is 1 once any row carried a positive cost.
- */
 const USAGE_AGG = `
   COUNT(*) AS calls,
   COALESCE(SUM(input_tokens), 0) AS input,
@@ -204,10 +196,6 @@ function nonNegInt(value: number | undefined): number {
   return Math.trunc(value);
 }
 
-/**
- * `Intl.DateTimeFormat` construction is the expensive part (locale data + timezone lookup), not
- * the format call — the formatters are immutable, so one instance per (kind, timezone) is shared.
- */
 const dateFormatCache = new Map<string, Intl.DateTimeFormat>();
 
 function dateFormat(timezone: string, kind: "date" | "hour"): Intl.DateTimeFormat {
@@ -251,20 +239,13 @@ function computeCacheHitRate(input: number, cacheRead: number, cacheWrite: numbe
   return Math.round((cacheRead / denom) * 1000) / 1000;
 }
 
-/**
- * Standalone durable token usage ledger (ADR-0007).
- *
- * Captures every model call across all execution sources (main, subagent, dreaming, routine,
- * compaction) so disposable sub-agent SQLite stores can be unlinked without losing usage history.
- */
 export class UsageLedger {
   private readonly db: DatabaseSync;
   private readonly timezone: string;
   private readonly onDailyBudgetCrossed: ((event: DailyBudgetCrossedEvent) => void) | undefined;
-  /** Lazily hydrated settings values; this process owns the file, so own writes keep it true. */
   private readonly settings = new Map<string, string | null>();
-  /** Lazily hydrated `SUM(total_tokens)` per `local_date`; `record` increments its own entry. */
   private readonly dateSums = new Map<string, number>();
+  private readonly summaryCache = new Map<string, UsageSummaryResponse>();
   private lastMainContext: {
     usedTokens: number;
     provider: string;
@@ -291,11 +272,7 @@ export class UsageLedger {
   }
 
   private initSchema(): void {
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      -- WAL still guarantees atomic commits; NORMAL only risks the tail of a power-loss write,
-      -- which usage accounting can absorb (the ledger is per-process, never a shared store).
-      PRAGMA synchronous = NORMAL;
+    this.db.exec(`${STORE_PRAGMAS}
       CREATE TABLE IF NOT EXISTS usage_records (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         timestamp INTEGER NOT NULL,
@@ -381,7 +358,6 @@ export class UsageLedger {
     this.settings.set(key, value);
   }
 
-  /** Record one completed LLM generation and evaluate optional daily budget threshold. */
   record(input: UsageRecordInput): { readonly crossedDailyBudget?: DailyBudgetCrossedEvent } {
     if (this.closed) return {};
     const timestamp = input.timestamp ?? Date.now();
@@ -423,9 +399,8 @@ export class UsageLedger {
       input.stopReason ?? null,
       input.durationMs !== undefined && Number.isFinite(input.durationMs) ? Math.trunc(input.durationMs) : null,
     );
-    // A date the budget path already hydrated keeps its exact sum; unhydrated dates stay a lazy
-    // SQL SUM so a record costs one INSERT and nothing more.
     if (cachedPrior !== undefined) this.dateSums.set(localDate, cachedPrior + totalTokens);
+    this.summaryCache.clear();
 
     if (input.source === "main" && totalTokens > 0) {
       this.lastMainContext = {
@@ -497,6 +472,7 @@ export class UsageLedger {
     } else {
       this.setSetting(BUDGET_KEY, String(Math.trunc(tokens)));
     }
+    this.summaryCache.clear();
     return this.getBudgetSettings(now);
   }
 
@@ -512,15 +488,27 @@ export class UsageLedger {
   ): UsageSummaryResponse {
     const now = options.now ?? Date.now();
     const todayDate = formatLocalDate(now, this.timezone);
+    const cacheKey = options.now === undefined
+      ? [
+          range,
+          todayDate,
+          options.model?.trim() ?? "",
+          options.source ?? "",
+          options.activeModel?.provider ?? "",
+          options.activeModel?.modelId ?? "",
+          options.activeModel?.contextWindow ?? "",
+        ].join("|")
+      : undefined;
+    if (cacheKey !== undefined) {
+      const cached = this.summaryCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+    }
     const days = range === "1d" ? 1 : range === "7d" ? 7 : 30;
     const sinceTs = now - days * DAY_MS;
 
-    // Aggregation stays in SQL: a range scan once materialized every row into JS only to sum it.
     const rangeWhere = range === "1d" ? "local_date = ?" : "timestamp >= ?";
     const rangeParam: string | number = range === "1d" ? todayDate : sinceTs;
 
-    // availableModels ignores the source/model filters (it feeds the filter picker) and keeps
-    // first-seen order: MIN(id) reproduces the old ASC scan's insertion order.
     const availableModels = (this.stmt(`
       SELECT provider, model_id, MIN(id) AS seq
       FROM usage_records WHERE ${rangeWhere}
@@ -550,7 +538,6 @@ export class UsageLedger {
     const cacheReadTokens = totals.cacheRead;
     const cacheWriteTokens = totals.cacheWrite;
 
-    // MIN(id) orders groups by first occurrence, so the JS stable sort keeps the old tie order.
     const bySource: UsageBySourceItem[] = (this.stmt(`
       SELECT source, ${USAGE_AGG}, MIN(id) AS seq
       FROM usage_records WHERE ${where} GROUP BY source ORDER BY seq
@@ -625,7 +612,7 @@ export class UsageLedger {
       ? Math.min(1, Math.round((usedTokens / contextWindow) * 1000) / 1000)
       : null;
 
-    return {
+    const response: UsageSummaryResponse = {
       range,
       timezone: this.timezone,
       contextOccupancy: {
@@ -659,12 +646,23 @@ export class UsageLedger {
       recentCalls,
       budget: this.getBudgetSettings(now),
     };
+    if (cacheKey !== undefined) {
+      if (this.summaryCache.size >= 32) {
+        const oldest = this.summaryCache.keys().next().value;
+        if (oldest !== undefined) this.summaryCache.delete(oldest);
+      }
+      Object.freeze(response.trend);
+      Object.freeze(response.bySource);
+      Object.freeze(response.byModel);
+      Object.freeze(response.availableModels);
+      Object.freeze(response.recentCalls);
+      this.summaryCache.set(cacheKey, Object.freeze(response));
+    }
+    return response;
   }
 
   private buildTrend(range: UsageRange, where: string, params: readonly (string | number)[], now: number): UsageTrendPoint[] {
     if (range === "1d") {
-      // 8 three-hour buckets across the local day: 00h, 03h, 06h, 09h, 12h, 15h, 18h, 21h.
-      // Bucket boundaries are timezone-aware, so this one keeps a per-row scan (one day only).
       const rows = this.stmt(`
         SELECT timestamp, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                total_tokens, cost_usd
@@ -742,8 +740,6 @@ export class UsageLedger {
       }));
     }
 
-    // 30d: 6 five-day buckets. Age bucketing happens in SQL ((now - timestamp) / DAY_MS is
-    // integer division on epoch-ms; MAX(0,…) mirrors the JS clamp), one grouped row per day-age.
     const buckets = Array.from({ length: 6 }, (_, idx) => {
       const startDayOffset = (5 - idx) * 5 + 4;
       const endDayOffset = (5 - idx) * 5;
@@ -786,14 +782,15 @@ export class UsageLedger {
     }));
   }
 
-  /** Clear the cached main-conversation context occupancy (e.g. after an explicit context reset). */
   resetMainContext(): void {
     this.lastMainContext = null;
+    this.summaryCache.clear();
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.summaryCache.clear();
     this.db.close();
   }
 }

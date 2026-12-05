@@ -29,7 +29,6 @@ export type BrowserHandoffView = {
   readonly message: string;
   readonly url: string;
   readonly codeHint?: string;
-  /** 经安全校验的 PNG/JPEG base64 截图（二维码/验证区域快照） */
   readonly snapshotDataUrl: string | null;
   readonly createdAt: string;
   readonly status: "pending" | "resolved" | "aborted";
@@ -43,18 +42,12 @@ export type BrowserTabInfo = {
 };
 
 export type BrowserCursorTelemetry = {
-  /** Normalized horizontal coordinate in [0, 1]. */
   readonly x: number;
-  /** Normalized vertical coordinate in [0, 1]. */
   readonly y: number;
-  /** Raw viewport pixel coordinates. */
   readonly px: number;
   readonly py: number;
-  /** Short action label, e.g. "@e15 点击中" / "输入中" (never secret plaintext). */
   readonly label?: string;
-  /** True while mouse button is pressed / click ripple fires. */
   readonly clicking: boolean;
-  /** False when hidden (human_takeover or idle). */
   readonly visible: boolean;
   readonly timestamp: number;
 };
@@ -62,7 +55,6 @@ export type BrowserCursorTelemetry = {
 export type BrowserStatusSnapshot = {
   readonly configured: boolean;
   readonly connected: boolean;
-  /** True when the on-demand browser has been started by the agent and should be shown to the user. */
   readonly running?: boolean;
   readonly mode: BrowserControlMode;
   readonly url: string;

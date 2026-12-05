@@ -27,7 +27,6 @@ export type SlackMessage = {
   readonly type: string;
 };
 
-/** Slack Web API client. Slack answers failures in-band as `{ok:false,error}`; the code maps to a status. */
 export class SlackClient {
   readonly #api: ConnectorApi;
 
@@ -118,7 +117,6 @@ function assertOk(body: unknown): Record<string, unknown> {
 }
 
 function assertChannel(channel: string): void {
-  // Slack ids are uppercase (C/D/G prefix); a permissive check keeps private-channel ids working.
   if (typeof channel !== "string" || !CHANNEL_ID.test(channel)) {
     throw new ConnectorError("CONNECTOR_INVALID_INPUT", "channel must be a Slack channel id (e.g. C0123456789)");
   }
@@ -129,4 +127,3 @@ function assertTs(ts: string): void {
     throw new ConnectorError("CONNECTOR_INVALID_INPUT", "ts must be a Slack message timestamp (e.g. 1700000000.000001)");
   }
 }
-

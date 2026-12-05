@@ -5,7 +5,7 @@ import { createRegistry, defineExtension, defineTool, GenerationTask, hook, type
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
 import type { ArtifactStore } from "./runtime/oneshot/index.js";
-import { beginToolExecution, recordGeneration, recordRegistryDecision, type TraceFields } from "./trace.js";
+import { beginToolExecution, recordGeneration, recordRegistryDecision, type TraceFields } from "./trace-hook.js";
 
 export const currentTime = defineTool({
   name: "current_time",
@@ -27,12 +27,10 @@ export type ToolSource =
   | { readonly kind: "mcp"; readonly server: string }
   | { readonly kind: "plugin"; readonly plugin: string };
 
-/** Host metadata; never part of the model's tool parameters or declaration. */
 export type ToolGovernance = {
   readonly source: ToolSource;
   readonly trust: "trusted" | "untrusted";
   readonly authz: "read" | "write";
-  /** Canonical approved GitHub baseline fingerprint, including its approval version. */
 };
 
 export type GovernedTool = ToolRegistration & { readonly governance?: ToolGovernance };
@@ -47,7 +45,6 @@ export type ToolRecord = ToolGovernance & {
   readonly state: ToolAvailability | "disabled";
 };
 
-/** Fixed by the host for one agent instance, including its recovered and nested calls. */
 export type ToolAuthority = "owner" | "restricted";
 export type ToolApprovalHook = (input: {
   readonly tool: string;
@@ -64,54 +61,31 @@ export type ToolApprovalHook = (input: {
 export type ToolRegistryOptions = {
   readonly authority?: ToolAuthority;
   readonly log?: (line: string) => void;
-  /** Optional runtime human-in-the-loop approval hook for sensitive operations (ADR-0006). */
   readonly approvals?: ToolApprovalHook;
-  /** Optional lifecycle observer for tracking active tool execution (e.g. sub-agent status UI). */
   readonly onToolLifecycle?: (event: { readonly phase: "start" | "end"; readonly tool: string }) => void;
-  /** Optional deduped observer fired once per terminal LLM response (e.g. ADR-0007 usage ledger). */
   readonly onGeneration?: (message: AssistantMessage, api: { readonly conversationId: string; readonly taskId: string }) => void;
-  /** Optional oversized-output interceptor; absent disables spilling entirely. */
   readonly spill?: ToolOutputSpill;
 };
 
 export interface ToolRegistry extends Registry {
-  /** Immutable registration metadata. Unknown/uninstalled names return undefined. */
   lookup(name: string): ToolRecord | undefined;
   records(): readonly ToolRecord[];
   setMcpAvailability(server: string, state: ToolAvailability): void;
-  /** Host-only switch; disabling does not remove declarations or alter replay policy. */
   setDisabled(name: string, disabled: boolean): void;
 }
 
 const READ_TOOLS = new Set(["read", "current_time", "working_read", "tool_search", "reminder_list"]);
 
-/**
- * Whether a tool is read-only for sub-agent pool filtering: explicit governance metadata wins,
- * host tools without governance fall back to the same name table registration() uses, so the
- * filtered pool and the enforced registry can never disagree.
- */
 export function toolIsReadOnly(tool: ToolRegistration & { readonly governance?: ToolGovernance }): boolean {
   if (tool.governance !== undefined) return tool.governance.authz === "read";
   return READ_TOOLS.has(tool.name);
 }
 
-/**
- * Oversized tool-output interceptor. When the combined text of a result exceeds
- * `maxInlineChars`, the whole output is persisted under `<runs>/<runId>/artifacts/` and the
- * model receives a bounded preview plus the artifact pointer — it can page through the file
- * with `read`/`offset`/`limit` instead of paying for the full body every turn. Results at or
- * below the threshold pass through byte-identically, and `exempt` lets the host keep `read`
- * calls on artifact paths from spilling into a second artifact (no truncation recursion).
- */
 export type ToolOutputSpill = {
-  /** Run id that owns the spilled artifacts (the main agent uses a fixed id). */
   readonly runId: string;
-  /** Combined text bytes at or below this stay inline. */
   readonly maxInlineChars: number;
-  /** Preview length returned to the model once spilled. */
   readonly previewChars: number;
   readonly store: ArtifactStore;
-  /** True when this call's result must never spill (e.g. `read` on an artifact path). */
   readonly exempt?: (tool: string, args: unknown) => boolean;
 };
 
@@ -123,7 +97,6 @@ function isTextItem(item: unknown): item is { readonly type: "text"; readonly te
     && typeof (item as ToolOutputItem).text === "string";
 }
 
-/** Spill-aware result mapping; a store failure degrades to the original result, never a new error. */
 export function applyToolOutputSpill(
   spill: ToolOutputSpill | undefined,
   tool: string,
@@ -169,7 +142,6 @@ export function applyToolOutputSpill(
   }
 }
 
-/** Where a tool's implementation came from, as one trace label. */
 function sourceLabel(source: ToolSource): string {
   switch (source.kind) {
     case "mcp": return `mcp:${source.server}`;
@@ -178,11 +150,6 @@ function sourceLabel(source: ToolSource): string {
   }
 }
 
-/**
- * Arguments are described, never attached. Argument names and the serialized size of the whole call
- * make an oversized or unexpected argument visible in the trace without putting a value, a command
- * or a file body into Langfuse.
- */
 function argumentSummary(args: unknown): { names: string[]; bytes: number } {
   const names = args !== null && typeof args === "object" && !Array.isArray(args) ? Object.keys(args) : [];
   return { names, bytes: jsonBytes(args ?? null) };
@@ -196,7 +163,6 @@ function jsonBytes(value: unknown): number {
   }
 }
 
-/** A host error code, from the review details or a provider-shaped `error.code`; never its message. */
 function errorCodeOf(value: unknown): string | undefined {
   if (value === null || typeof value !== "object") return undefined;
   const code = (value as { code?: unknown }).code;
@@ -204,7 +170,6 @@ function errorCodeOf(value: unknown): string | undefined {
   return errorCodeOf((value as { error?: unknown }).error);
 }
 
-/** Result boundary only: sizes, item counts and host error codes; the result text stays local. */
 function executionResultFields(result: ToolExecutionResult): TraceFields {
   const code = errorCodeOf(result.details) ?? errorCodeOf(result.structuredOutput);
   return {
@@ -221,8 +186,6 @@ function registration(extension: Extension, tool: GovernedTool): ToolRecord {
     trust: "trusted" as const,
     authz: READ_TOOLS.has(tool.name) ? "read" as const : "write" as const,
   };
-  // Object key order is not a schema change; array order is retained. Schema marker symbols are
-  // deliberately excluded, just as they are from the JSON schema sent to the provider.
   const schema = JSON.stringify(tool.parameters, (_key, value: unknown) => {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
     return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
@@ -252,7 +215,6 @@ export function createToolRegistry(
   const log = options.log ?? console.error;
   let records = new Map<string, ToolRecord>();
   let registrations = new Map<string, object>();
-  // Whether the model surface currently declares the tool; a hidden tool stays registered for scripts.
   let modelCallable = new Map<string, boolean>();
   const availability = new Map<string, ToolAvailability>();
   const disabled = new Set<string>();
@@ -305,15 +267,11 @@ export function createToolRegistry(
       diagnostics: [{ severity: "error", code, message }],
     };
   }
-  // Unknown model calls never get a ToolTask in 1.3.0. Put the observer on every selectable
-  // extension so an explicit extension list cannot accidentally remove the host review boundary.
-  // The same response runs through each selected extension, so observe its object only once.
   const observed = new WeakSet<object>();
   const observer = hook(GenerationTask, {
     afterResponse(message, api) {
       if (observed.has(message)) return;
       observed.add(message);
-      // One LLM generation per terminal provider message, attached to the active agent request.
       recordGeneration(message, api);
       if (options.onGeneration !== undefined) {
         try {
@@ -328,8 +286,6 @@ export function createToolRegistry(
         const identity = { conversationId: api.conversationId, taskId: api.taskId, callId: call.id };
         if (!records.has(call.name)) review(call.name, identity);
         else if (modelCallable.get(call.name) === false) {
-          // Registered but not declared to the model: leave the result to the base's
-          // `tool_unavailable` settlement and record why the call could not run.
           audit(call.name, identity, "TOOL_NOT_EXPOSED", records.get(call.name));
         }
       }
@@ -346,7 +302,6 @@ export function createToolRegistry(
         const delegated: ToolExecutionApi = {
           ...api,
           executeTool: ((name, args, context, options) => {
-            // Native resolution rejects missing nested names before hooks or an executor can run.
             if (!records.has(name)) review(name, { conversationId: api.conversationId, taskId: api.taskId, callId: api.callId });
             return api.executeTool(name, args, context, options as never);
           }) as ToolExecutionApi["executeTool"],
@@ -357,7 +312,6 @@ export function createToolRegistry(
             },
           } : {}),
         };
-        // review() proved the record exists and is available; only a rejected call skips execution.
         const record = records.get(tool.name)!;
         if (options.approvals !== undefined) {
           const decision = await options.approvals({
@@ -415,8 +369,6 @@ export function createToolRegistry(
           }
           return applyToolOutputSpill(options.spill, tool.name, args, result);
         } catch (error) {
-          // A thrown executor is an unknown result for the caller; the trace still records that the
-          // tool ran and failed, and the caller's own error handling decides what the model sees.
           execution.end(context.abortSignal?.aborted === true ? "aborted" : "error", { errorCode: "TOOL_EXECUTION_FAILED" });
           throw error;
         } finally {
@@ -448,7 +400,6 @@ export function createToolRegistry(
       }
       const installedTools: ToolRegistration[] = [];
       for (const tool of extension.tools ?? []) {
-        // pi-durable permits shadowing across extensions; this application requires unique names.
         if (next.has(tool.name)) throw new Error(`Duplicate tool name: ${tool.name}`);
         const record = registration(extension, tool);
         const state = disabled.has(tool.name) ? "disabled"

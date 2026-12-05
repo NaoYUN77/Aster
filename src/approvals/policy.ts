@@ -15,7 +15,6 @@ export type ApprovalPolicyContext = {
   readonly workspace: string;
   readonly cwd?: string;
   readonly caller: ApprovalCaller;
-  /** For sub-agents: whether this run holds workspace write authority. Defaults to true for main. */
   readonly workspaceWriteAllowed?: boolean;
 };
 
@@ -49,9 +48,6 @@ const WORKSPACE_MUTATING_TOOLS = new Set(["write", "edit", "bash"]);
 const FILE_WRITE_TOOLS = new Set(["write", "edit"]);
 const BENIGN_REDIRECT_TARGETS = new Set(["/dev/null", "/dev/stdout", "/dev/stderr", "NUL", "nul"]);
 
-// Only commands that cannot execute other programs or write files. `awk`/`env`/`sort`/`tree` are
-// absent on purpose: awk programs can system()/redirect, env runs its operands, and output-file
-// options live behind per-command guards below (sort -o, tree -o, rg --pre, ag --pager).
 const READONLY_SHELL_COMMANDS = new Set([
   "cd", "ls", "ll", "dir", "pwd", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep",
   "stat", "file", "du", "df", "which", "where", "whoami", "id", "date", "uname", "printenv",
@@ -65,20 +61,13 @@ const READONLY_GIT_SUBCOMMANDS = new Set([
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
-/**
- * Prefixes that only wrap another command (`env F=x rm`, `timeout 5 rm`, `xargs rm`, `nice rm`,
- * `command rm`, …). Analysis strips them to reach the payload — otherwise every destructive
- * pattern and every write-command check can be evaded by a one-word prefix.
- */
 const COMMAND_WRAPPERS = new Set([
   "env", "command", "nice", "nohup", "time", "stdbuf", "ionice", "timeout", "xargs",
   "watch", "chrt", "busybox",
 ]);
 
-/** Privilege-escalation prefixes: unwrapped like wrappers, but never read-only themselves. */
 const PRIVILEGED_WRAPPERS = new Set(["sudo", "doas", "su", "pkexec"]);
 
-/** Wrapper options that consume the NEXT token as a value (`env -u NAME`, `sudo -u root`). */
 const WRAPPER_VALUE_OPTS: Readonly<Record<string, readonly string[]>> = {
   env: ["-u", "-C", "-S", "--unset", "--chdir", "--split-string"],
   nice: ["-n", "--adjustment"],
@@ -95,10 +84,8 @@ const WRAPPER_VALUE_OPTS: Readonly<Record<string, readonly string[]>> = {
   time: ["-o", "--output", "-f", "--format"],
 };
 
-/** Wrappers followed by one positional operand before the payload (`timeout DURATION`, `chrt PRIO`). */
 const WRAPPER_POSITIONAL_OPS = new Set(["timeout", "chrt"]);
 
-/** Shells whose `-c`/`/c` argument is an inline script (`bash -c`, `pwsh -c`, `cmd /c`, `su -c`). */
 const INLINE_SHELLS = new Set(["sh", "bash", "dash", "zsh", "ash", "ksh", "pwsh", "powershell", "cmd", "su"]);
 
 const FIND_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
@@ -122,7 +109,6 @@ function stripQuotes(token: string): string {
   return token;
 }
 
-/** Split a shell string into top-level command segments on `&&`, `||`, `;`, `|`, `\n` outside quotes. */
 function splitShellSegments(command: string): string[] {
   const segments: string[] = [];
   let current = "";
@@ -173,7 +159,6 @@ function splitShellSegments(command: string): string[] {
   return segments;
 }
 
-/** Tokenize a single shell command segment respecting single and double quotes. */
 function tokenizeSegment(segment: string): string[] {
   const tokens: string[] = [];
   let current = "";
@@ -214,25 +199,14 @@ function tokenizeSegment(segment: string): string[] {
 }
 
 type SegmentAnalysis = {
-  /** Tokens of the segment as written. */
   readonly tokens: readonly string[];
-  /** Tokens after leading assignments and wrapper prefixes are stripped — the effective command. */
   readonly effective: readonly string[];
-  /** KEY=VALUE assignments found at the head or inside an `env` wrapper (GIT_* side channels). */
   readonly assignments: readonly string[];
-  /** A sudo/doas/su/pkexec prefix was seen while unwrapping. */
   readonly privileged: boolean;
-  /** Option values a wrapper consumed (`time -o FILE`): dropped from tokens but still writes. */
   readonly wrapperOpts: readonly { readonly head: string; readonly opt: string; readonly value: string }[];
-  /** Inline scripts that run their own shell: `sh -c …`, `eval …`, `find -exec …`, `su -c …`. */
   readonly nested: readonly string[];
 };
 
-/**
- * Skip one wrapper command's option surface and return the payload tokens.
- * Option values consumed here (`env -u NAME`, `sudo -u root`) never reach `effective`,
- * but they are recorded in `wrapperOpts` — `time -o FILE` writes even though `time` itself is a wrapper.
- */
 function skipWrapperArgs(
   tokens: readonly string[],
   head: string,
@@ -258,7 +232,6 @@ function skipWrapperArgs(
   return tokens.slice(j);
 }
 
-/** Analyze one command segment: strip env assignments + wrappers, collect inline scripts. */
 function analyzeSegment(segment: string): SegmentAnalysis {
   const tokens = tokenizeSegment(segment);
   const assignments: string[] = [];
@@ -301,10 +274,6 @@ function analyzeSegment(segment: string): SegmentAnalysis {
   return { tokens, effective, assignments, privileged, wrapperOpts, nested };
 }
 
-/**
- * Quote-aware scan for output redirections (`>`, `>>`, `>|`, `2>`, `&>`) in one segment.
- * Unlike a regex pass, this sees `cmd>file` with no preceding space and skips `>` inside quotes.
- */
 function redirectTargets(segment: string, targets: string[]): void {
   let quote: "'" | '"' | null = null;
   let escaped = false;
@@ -337,11 +306,15 @@ function redirectTargets(segment: string, targets: string[]): void {
   }
 }
 
-function collectWriteTargets(command: string, depth: number, targets: string[]): void {
-  for (const segment of splitShellSegments(command)) {
+type AnalyzedSegment = { readonly segment: string; readonly info: SegmentAnalysis };
+
+function analyzedSegments(command: string): AnalyzedSegment[] {
+  return splitShellSegments(command).map((segment) => ({ segment, info: analyzeSegment(segment) }));
+}
+
+function collectWriteTargets(command: string, depth: number, targets: string[], parts?: readonly AnalyzedSegment[]): void {
+  for (const { segment, info } of parts ?? analyzedSegments(command)) {
     redirectTargets(segment, targets);
-    const info = analyzeSegment(segment);
-    // Wrapper options that carry a write destination: `time -o FILE` writes its report there.
     for (const opt of info.wrapperOpts) {
       if (opt.head === "time" && (opt.opt === "-o" || opt.opt === "--output") && !BENIGN_REDIRECT_TARGETS.has(opt.value)) {
         targets.push(opt.value);
@@ -393,12 +366,10 @@ function collectWriteTargets(command: string, depth: number, targets: string[]):
       const hasInPlace = tokens.some((tok) => tok === "-i" || tok.startsWith("-i") || tok === "--in-place");
       if (hasInPlace) {
         const positionals = tokens.slice(1).filter((tok) => !tok.startsWith("-"));
-        // First positional is usually the sed script unless -e was used; check trailing file args.
         const fileArgs = tokens.includes("-e") ? positionals : positionals.slice(1);
         for (const file of fileArgs) targets.push(file);
       }
     } else if (cmd === "sort" || cmd === "tree") {
-      // sort -o FILE, tree -o FILE (tree writes its listing there).
       for (let i = 1; i < tokens.length; i++) {
         const tok = tokens[i]!;
         if (tok === "-o" || tok === "--output") {
@@ -412,7 +383,6 @@ function collectWriteTargets(command: string, depth: number, targets: string[]):
         }
       }
     } else if (cmd === "tar") {
-      // tar -cf FILE … / tar cf FILE … create an archive at FILE.
       for (let i = 1; i < tokens.length; i++) {
         const tok = tokens[i]!;
         if (tok.startsWith("--file=")) {
@@ -425,7 +395,6 @@ function collectWriteTargets(command: string, depth: number, targets: string[]):
         }
       }
     } else if (cmd === "zip") {
-      // zip [-flags] ARCHIVE files… — first positional is the archive being written.
       const archive = tokens.slice(1).find((tok) => !tok.startsWith("-"));
       if (archive !== undefined) targets.push(archive);
     } else if (cmd === "curl" || cmd === "wget") {
@@ -440,7 +409,6 @@ function collectWriteTargets(command: string, depth: number, targets: string[]):
         if (inline?.[1] !== undefined && !BENIGN_REDIRECT_TARGETS.has(inline[1])) targets.push(inline[1]);
       }
     } else if (cmd !== undefined && INLINE_SCRIPT_CMD.test(cmd) && /(?:write|open\(|Path\(|fs\.)/.test(segment)) {
-      // Inline script one-liners writing to explicit external paths (e.g. python3 -c "open('/tmp/x','w')...").
       for (const match of segment.matchAll(/['"]((?:\/|\.\.[/\\]|~[/\\]|[a-zA-Z]:[/\\])[^'"]+)['"]/g)) {
         const p = match[1]?.trim();
         if (p && !BENIGN_REDIRECT_TARGETS.has(p)) targets.push(p);
@@ -452,23 +420,63 @@ function collectWriteTargets(command: string, depth: number, targets: string[]):
   }
 }
 
-/** Extract candidate destination file/directory paths written by a shell command. */
-export function extractShellWriteTargets(command: string): string[] {
-  const targets: string[] = [];
-  collectWriteTargets(command, 0, targets);
-  return targets.map(stripQuotes);
+type CommandAnalysis = {
+  readonly destructiveLabel: () => string | null;
+  readonly writeTargets: () => readonly string[];
+  readonly readOnly: () => boolean;
+};
+
+const ANALYSIS_CACHE_LIMIT = 512;
+const analysisCache = new Map<string, CommandAnalysis>();
+
+function analyzeCommand(command: string): CommandAnalysis {
+  const hit = analysisCache.get(command);
+  if (hit !== undefined) return hit;
+  let parts: AnalyzedSegment[] | undefined;
+  let label: string | null | undefined;
+  let targets: readonly string[] | undefined;
+  let readOnly: boolean | undefined;
+  const sharedParts = (): AnalyzedSegment[] => (parts ??= analyzedSegments(command));
+  const analysis: CommandAnalysis = Object.freeze({
+    destructiveLabel: () => {
+      if (label === undefined) label = destructiveLabel(command, 0, sharedParts());
+      return label;
+    },
+    writeTargets: () => {
+      if (targets === undefined) {
+        const found: string[] = [];
+        collectWriteTargets(command, 0, found, sharedParts());
+        targets = Object.freeze(found.map(stripQuotes));
+      }
+      return targets;
+    },
+    readOnly: () => {
+      if (readOnly === undefined) readOnly = readOnlyShellVerdict(command);
+      return readOnly;
+    },
+  });
+  if (analysisCache.size >= ANALYSIS_CACHE_LIMIT) {
+    const oldest = analysisCache.keys().next().value;
+    if (oldest !== undefined) analysisCache.delete(oldest);
+  }
+  analysisCache.set(command, analysis);
+  return analysis;
 }
 
-/** Destructive-rule label for a command, or null. Sees through wrappers and inline scripts. */
-function destructiveLabel(command: string, depth = 0): string | null {
+export function extractShellWriteTargets(command: string): string[] {
+  return [...analyzeCommand(command).writeTargets()];
+}
+
+export function isSafeReadOnlyShellCommand(command: string): boolean {
+  return analyzeCommand(command).readOnly();
+}
+
+function destructiveLabel(command: string, depth = 0, parts?: readonly AnalyzedSegment[]): string | null {
   for (const { pattern, label } of DESTRUCTIVE_SHELL_PATTERNS) {
     if (pattern.test(command)) return label;
   }
   if (depth >= MAX_ANALYSIS_DEPTH) return null;
-  for (const segment of splitShellSegments(command)) {
-    const info = analyzeSegment(segment);
-    // The effective command text re-anchors `^`-bound patterns after wrappers are stripped:
-    // `env -i rm -rf /` analyzes to `rm -rf /`.
+  for (const { segment, info } of parts ?? analyzedSegments(command)) {
     const effectiveText = info.effective.join(" ").trim();
     if (effectiveText !== "" && effectiveText !== segment.trim()) {
       for (const { pattern, label } of DESTRUCTIVE_SHELL_PATTERNS) {
@@ -483,7 +491,6 @@ function destructiveLabel(command: string, depth = 0): string | null {
   return null;
 }
 
-/** True when a single `sed` command segment is strictly read-only (no in-place edit, file write, or command exec). */
 function isSafeReadOnlySed(tokens: readonly string[]): boolean {
   const expressions: string[] = [];
   let explicitExpr = false;
@@ -503,7 +510,6 @@ function isSafeReadOnlySed(tokens: readonly string[]): boolean {
       continue;
     }
     if (tok.startsWith("-") && !tok.startsWith("--")) {
-      // Short option cluster: reject `-i` (in-place) or `-f` (external script file).
       if (/[if]/.test(tok.slice(1))) return false;
       continue;
     }
@@ -512,7 +518,6 @@ function isSafeReadOnlySed(tokens: readonly string[]): boolean {
     }
   }
   for (const expr of expressions) {
-    // Reject GNU sed `w`/`W` (write to file) and `e` (execute shell command) commands and s///e, s///w flags.
     if (/(?:^|[;\n}])\s*(?:(?:\d+|\$|\/(?:\\.|[^/])*\/)(?:\s*,\s*(?:\d+|\$|\+\d+|\/(?:\\.|[^/])*\/))?\s*!?\s*)?(?:[wW]\s+\S|e(?:\s|$|;))/.test(expr)) {
       return false;
     }
@@ -525,7 +530,6 @@ function isSafeReadOnlySed(tokens: readonly string[]): boolean {
 
 const UNSAFE_FIND_FLAGS = new Set(["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"]);
 
-/** Quote-aware check for process substitution `<(cmd)` / `>(cmd)`, which executes a command. */
 function hasProcessSubstitution(text: string): boolean {
   let quote: "'" | '"' | null = null;
   let escaped = false;
@@ -540,18 +544,14 @@ function hasProcessSubstitution(text: string): boolean {
   return false;
 }
 
-/** True when a shell command is strictly composed of safe read-only operations (no writes/redirections). */
-export function isSafeReadOnlyShellCommand(command: string): boolean {
+function readOnlyShellVerdict(command: string): boolean {
   const trimmed = command.trim();
   if (trimmed === "") return false;
-  // Disallow command substitution or backticks.
   if (trimmed.includes("$(") || trimmed.includes("`")) return false;
-  // Disallow any output redirection other than benign fd/null redirects like 2>/dev/null or 2>&1.
   const strippedBenign = trimmed
     .replace(/\b\d*>&\d+\b/g, "")
     .replace(/\b\d*&?>{1,2}\s*(?:\/dev\/null|\/dev\/stderr|\/dev\/stdout|NUL)\b/gi, "");
   if (/>/.test(strippedBenign)) return false;
-  // Process substitution (<(cmd), >(cmd)) executes its payload — never read-only.
   if (hasProcessSubstitution(strippedBenign)) return false;
 
   const segments = splitShellSegments(strippedBenign);
@@ -559,14 +559,10 @@ export function isSafeReadOnlyShellCommand(command: string): boolean {
 
   for (const segment of segments) {
     const info = analyzeSegment(segment);
-    // Privilege escalation is never read-only.
     if (info.privileged) return false;
-    // A wrapper that writes (`time -o FILE`) is never read-only.
     if (info.wrapperOpts.some((opt) => opt.head === "time" && (opt.opt === "-o" || opt.opt === "--output"))) return false;
-    // Inline scripts run their own parser: re-verify each recursively, then let the outer
-    // command's own verdict stand (`sh`/`eval` are not in the read-only set anyway).
     for (const script of info.nested) {
-      if (!isSafeReadOnlyShellCommand(script)) return false;
+      if (!analyzeCommand(script).readOnly()) return false;
     }
     const tokens = info.effective;
     const cmd = tokens[0];
@@ -583,12 +579,10 @@ export function isSafeReadOnlyShellCommand(command: string): boolean {
     }
 
     if (cmd === "git") {
-      // GIT_EXTERNAL_DIFF / GIT_PAGER-style assignments hand execution to an arbitrary program.
       if (info.assignments.length > 0) return false;
       const sub = tokens[1];
       if (sub === undefined) return false;
       if (READONLY_GIT_SUBCOMMANDS.has(sub)) {
-        // `git diff --output=FILE` (and --output FILE) is a write, not a read.
         if (tokens.some((tok) => tok === "--output" || tok.startsWith("--output="))) return false;
         continue;
       }
@@ -598,7 +592,6 @@ export function isSafeReadOnlyShellCommand(command: string): boolean {
       return false;
     }
 
-    // Write-capable options on otherwise read-only tools.
     if (cmd === "sort") {
       if (tokens.some((tok) => tok === "-o" || tok.startsWith("--output") || tok.startsWith("--compress-program"))) return false;
       continue;
@@ -608,12 +601,10 @@ export function isSafeReadOnlyShellCommand(command: string): boolean {
       continue;
     }
     if (cmd === "rg") {
-      // rg --pre / --pre=COMMAND pipes every file through an arbitrary program.
       if (tokens.some((tok) => tok === "--pre" || tok.startsWith("--pre="))) return false;
       continue;
     }
     if (cmd === "ag") {
-      // ag --pager="cmd" hands output to an arbitrary program.
       if (tokens.some((tok) => tok === "--pager" || tok.startsWith("--pager="))) return false;
       continue;
     }
@@ -624,7 +615,6 @@ export function isSafeReadOnlyShellCommand(command: string): boolean {
   return true;
 }
 
-/** resolve() memoization: isOutsideWorkspace runs per tool call against a tiny key space. */
 const RESOLVE_CACHE_MAX = 256;
 const resolveCache = new Map<string, string>();
 function cachedResolve(base: string, target?: string): string {
@@ -638,7 +628,6 @@ function cachedResolve(base: string, target?: string): string {
   return out;
 }
 
-/** True when `targetPath` resolves strictly outside `workspace`. */
 export function isOutsideWorkspace(workspace: string, cwd: string | undefined, targetPath: string): boolean {
   const trimmed = targetPath.trim();
   if (trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\") || trimmed.startsWith("$HOME") || trimmed.startsWith("${HOME}")) {
@@ -651,21 +640,17 @@ export function isOutsideWorkspace(workspace: string, cwd: string | undefined, t
   return rel === ".." || rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel);
 }
 
-/**
- * Deterministic host-enforced check for whether a tool call requires owner approval.
- * Read-only tools are never intercepted unless they fail another explicit host boundary.
- */
 export function evaluateSensitiveOperation(
   toolName: string,
   args: unknown,
   record: Pick<ToolRecord, "source" | "authz">,
   context: ApprovalPolicyContext,
 ): ApprovalEvaluation {
-  // 1. Destructive shell commands & shell workspace-escape writes (always checked first for bash).
   if (toolName === "bash") {
     const command = extractStringField(args, ["command", "cmd", "script"]);
     if (command !== undefined) {
-      const label = destructiveLabel(command);
+      const shell = analyzeCommand(command);
+      const label = shell.destructiveLabel();
       if (label !== null) {
         return {
           sensitive: true,
@@ -675,7 +660,7 @@ export function evaluateSensitiveOperation(
           summary: `bash: ${command.slice(0, 120)}`,
         };
       }
-      for (const targetPath of extractShellWriteTargets(command)) {
+      for (const targetPath of shell.writeTargets()) {
         if (isOutsideWorkspace(context.workspace, context.cwd, targetPath)) {
           return {
             sensitive: true,
@@ -689,7 +674,6 @@ export function evaluateSensitiveOperation(
     }
   }
 
-  // 2. Workspace escape on file write/edit tools.
   if (FILE_WRITE_TOOLS.has(toolName)) {
     const targetPath = extractStringField(args, ["path", "file_path", "filePath", "target", "targetPath"]);
     if (targetPath !== undefined && isOutsideWorkspace(context.workspace, context.cwd, targetPath)) {
@@ -703,15 +687,13 @@ export function evaluateSensitiveOperation(
     }
   }
 
-  // 3. Sub-agent workspace write escalation (no workspace write authority / mutex).
   if (
     context.caller.kind === "subagent"
     && context.workspaceWriteAllowed === false
     && WORKSPACE_MUTATING_TOOLS.has(toolName)
   ) {
-    // Allow strictly read-only shell commands (e.g. ls, cat, find, git status) without noisy prompts.
     const command = toolName === "bash" ? extractStringField(args, ["command", "cmd", "script"]) : undefined;
-    if (toolName !== "bash" || command === undefined || !isSafeReadOnlyShellCommand(command)) {
+    if (toolName !== "bash" || command === undefined || !analyzeCommand(command).readOnly()) {
       return {
         sensitive: true,
         rule: "subagent_write_escalation",
@@ -722,7 +704,6 @@ export function evaluateSensitiveOperation(
     }
   }
 
-  // 4. Irreversible external write operations (MCP / plugin / connector write tools).
   if (
     record.authz === "write"
     && (record.source.kind !== "builtin" || toolName.startsWith("connector_"))

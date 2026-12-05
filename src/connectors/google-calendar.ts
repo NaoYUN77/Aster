@@ -15,7 +15,6 @@ const MAX_DAYS = 90;
 const MAX_DESCRIPTION_CHARS = 20_000;
 const MAX_SUMMARY = 256;
 const MAX_LOCATION = 500;
-/** RFC 3339 with an explicit UTC offset, or the same shape without one (then time_zone is required). */
 const OFFSET_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const PLAIN_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d{1,9})?$/;
 const TIME_ZONE = /^[A-Za-z][A-Za-z0-9_+/-]{0,63}$/;
@@ -43,7 +42,6 @@ export type CalendarEvent = CalendarEventSummary & {
   readonly attendees: readonly string[];
 };
 
-/** Google Calendar client for the primary calendar: list, read, create and update. No delete exists here. */
 export class GoogleCalendarClient {
   readonly #api: ConnectorApi;
   readonly #now: () => Date;
@@ -102,10 +100,6 @@ export class GoogleCalendarClient {
     };
   }
 
-  /**
-   * Creates an event on the primary calendar. Times must be explicit: either an RFC 3339 stamp
-   * with an offset, or a local stamp plus `timeZone`. No attendees are invited.
-   */
   async createEvent(
     token: string,
     input: {
@@ -135,7 +129,6 @@ export class GoogleCalendarClient {
     return eventIdentity(body);
   }
 
-  /** Patches summary, description, location and/or times. At least one field is required. */
   async updateEvent(
     token: string,
     eventId: string,
@@ -179,7 +172,6 @@ export class GoogleCalendarClient {
 
 }
 
-/** Rejects ambiguous times: an offset is required unless the caller names the time zone. */
 function eventTime(value: string, field: "start" | "end", timeZone: string | undefined): { dateTime: string; timeZone?: string } {
   const stamp = value.trim();
   if (OFFSET_TIME.test(stamp) && Number.isFinite(Date.parse(stamp))) {
@@ -235,10 +227,8 @@ function summaryFrom(value: unknown): CalendarEventSummary | undefined {
   };
 }
 
-/** All-day events carry `date`; timed events carry `dateTime`; both are ISO 8601 strings. */
 function dateTimeOf(value: unknown): string {
   if (!isRecord(value)) return "";
   if (typeof value.dateTime === "string") return value.dateTime;
   return typeof value.date === "string" ? value.date : "";
 }
-

@@ -10,18 +10,21 @@ import type { WebConfig } from "../config.js";
 import type { ApprovalDecision, ApprovalService } from "../approvals/index.js";
 import type { SubagentManager } from "../subagents/index.js";
 import type { UsageLedger, UsageRange, UsageSource } from "../usage/index.js";
-import { ReminderError, type ReminderStore } from "../reminders.js";
+import { ReminderError } from "../errors.js";
+import type { ReminderStore } from "../reminders.js";
 import type { SqliteRoutineStore } from "../routines/store.js";
 import type { WatchersRuntime } from "../watchers/index.js";
 import type { WatchersConfig } from "../watchers/protocol.js";
 import type { SqliteWatchStore } from "../watchers/store.js";
-import { DEFAULT_WATCH_DIGEST_TIME, DEFAULT_WATCH_QUIET_HOURS, DEFAULT_WATCH_TIMEZONE } from "../watchers/triage.js";
+import { DEFAULT_WATCH_DIGEST_TIME, DEFAULT_WATCH_QUIET_HOURS, DEFAULT_WATCH_TIMEZONE } from "../watchers/protocol.js";
 import { ModelSelectionError, type ModelSelectionService } from "../model-control.js";
 import { ConnectorError, connectorCode, safeConnectorMessage } from "../connectors/errors.js";
 import type { ConnectorService } from "../connectors/service.js";
-import { McpOAuthServiceError, type McpOAuthService } from "../mcp-oauth-service.js";
-import { McpManagerError, type McpManager } from "../mcp-manager.js";
-import { SkillError, type SkillIndex } from "../skills.js";
+import { McpManagerError, McpOAuthServiceError } from "../mcp-errors.js";
+import type { McpOAuthService } from "../mcp-oauth-service.js";
+import type { McpManager } from "../mcp-manager.js";
+import { SkillError } from "../errors.js";
+import type { SkillIndex } from "../skills.js";
 import type { BrowserSessionManager, ScreencastFrame } from "../browser/session-manager.js";
 import type { BrowserCursorTelemetry, BrowserHandoffResolveInput, BrowserHandoffView, BrowserInputEvent, BrowserStatusSnapshot } from "../browser/types.js";
 import { acceptWebSocketUpgrade, rejectUpgrade, type WsConnection } from "../browser/ws-stream.js";
@@ -74,13 +77,11 @@ type BrowserHandoffsLike = {
   resolve(handoffId: string, input: BrowserHandoffResolveInput): BrowserHandoffView;
   abortAll(reason?: string): void;
 };
-/** Canonical injection shape: the session manager and the handoff service as separate members. */
 type BrowserServiceBundle = {
   readonly sessions: BrowserSessionsLike;
   readonly handoffs: BrowserHandoffsLike;
   readonly screenshot?: BrowserScreenshotFn;
 };
-/** Flat double shape: every member lives on one object (handoff ops optional). */
 type FlatBrowserRuntime = BrowserSessionsLike & {
   readonly pendingHandoff?: () => BrowserHandoffView | null;
   readonly resolveHandoff?: (handoffId: string, input: BrowserHandoffResolveInput) => BrowserHandoffView;
@@ -91,14 +92,6 @@ import type { UiMessage } from "./projection.js";
 import type { WebRequestStore } from "./store.js";
 import type { RequestWorker, WebAgent } from "./worker.js";
 
-/**
- * Fastify composition for the web adapter.
- *
- * The adapter is one owner and one conversation: it exposes auth, message submission/history,
- * abort, the model catalog and an SSE stream. It never reaches into durable storage directly; the
- * agent offers `reply()` and the read-only `history()`.
- */
-
 export type WebServerOptions = {
   readonly config: WebConfig;
   readonly ownerId: string;
@@ -108,14 +101,11 @@ export type WebServerOptions = {
   readonly worker: RequestWorker;
   readonly agent: WebAgent;
   readonly modelService: ModelSelectionService;
-  /** Multi-vendor provider registry; when absent the provider routes answer 404. */
   readonly modelConfig?: ModelConfigApi;
   readonly modelVersion: () => number;
   readonly connectors?: ConnectorService;
   readonly mcpOAuth?: McpOAuthService;
-  /** Runtime MCP server CRUD + hot reload; when absent the list route falls back to mcpOAuth. */
   readonly mcpManager?: McpManager;
-  /** Installed skills index + its on/off flag; display and management routes. */
   readonly skills?: { readonly index: SkillIndex; readonly enabled: boolean };
   readonly approvals?: ApprovalService;
   readonly subagents?: Pick<SubagentManager, "listSnapshots" | "cancel">;
@@ -134,22 +124,9 @@ export type WebServerOptions = {
     readonly config: WatchersConfig;
   };
   readonly reminders?: ReminderStore;
-  /**
-   * Assembled browser feature; absent when AGENT_BROWSER_CDP is unset. Read routes answer with a
-   * `{configured:false}` snapshot and mutating routes with 503 BROWSER_NOT_CONFIGURED.
-   * The canonical shape is `{sessions, handoffs, screenshot?}`; a flat session-manager-like object
-   * (sessions + handoff methods merged on one surface) is accepted for test doubles.
-   */
   readonly browser?: BrowserServiceBundle | FlatBrowserRuntime;
-  /** Blind secret injection vault; registered independently of the browser. */
   readonly secrets?: { readonly vault: SecretInjectionVault };
-  /** v7 durable runtime host; when absent every /api/v1/runtime/* route answers 503. */
   readonly runtime?: RuntimeHost;
-  /**
-   * One-click eval capture (bad cases & golden set). `memoryDir` is the MemFS repository root;
-   * `MEMORY.md` under it is read to enrich captures with a memory snapshot. When absent every
-   * /api/v1/evals/* route answers 503.
-   */
   readonly evals?: {
     readonly store: EvalCaptureStore;
     readonly memoryDir?: string;
@@ -163,19 +140,16 @@ function errorBody(code: string, message: string): ErrorBody {
   return { error: { code, message } };
 }
 
-/** A 400 for a malformed JSON payload — every mutating route answers it identically. */
 function invalidRequest(reply: FastifyReply): FastifyReply {
   return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
 }
 
-/** A 503 for a feature this host was not configured with. */
 function disabled(reply: FastifyReply, code: string, message: string): FastifyReply {
   return reply.code(503).send(errorBody(code, message));
 }
 
 type RouteHandler = (request: FastifyRequest, reply: FastifyReply) => unknown;
 
-/** Run a route body; a throw is answered by the feature's error mapper, never by Fastify's 500. */
 function guarded(
   mapError: (error: unknown, reply: FastifyReply) => unknown,
   handler: RouteHandler,
@@ -189,11 +163,6 @@ function guarded(
   };
 }
 
-/**
- * CORS headers for a hijacked response. `reply.hijack()` hands the socket to the route, so
- * `@fastify/cors` never sees the response and cannot add `Access-Control-Allow-Origin`. Echo the
- * request origin only when the same `WEB_ALLOWED_ORIGINS` allowlist accepts it.
- */
 function hijackCorsHeaders(
   origin: string | undefined,
   allowedOrigins: readonly string[],
@@ -247,7 +216,6 @@ function skillReply(error: unknown, reply: FastifyReply) {
   return reply.code(500).send(errorBody("SKILL_FAILED", "skill operation failed"));
 }
 
-/** Map every runtime failure class onto the API's error envelope; foreign errors stay opaque. */
 function runtimeReply(error: unknown, reply: FastifyReply) {
   if (error instanceof ArtifactError) {
     const status = error.code === "ARTIFACT_NOT_FOUND" ? 404
@@ -300,11 +268,6 @@ function htmlPage(title: string, detail: string): string {
     + `<h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p></body></html>`;
 }
 
-/**
- * The OAuth success page. By default it simply stays in the browser. Only when the operator sets
- * `CONNECTOR_OAUTH_RETURN_URL` does it offer — and automatically follow — the app URL; the URL
- * carries the slug and status only, never a token.
- */
 function oauthSuccessPage(returnUrl: string | undefined, slug: string, provider: string): string {
   const detail = `${provider} 连接已保存，可以关闭此页面并返回 Aster。`;
   if (returnUrl === undefined) return htmlPage("授权成功", detail);
@@ -320,7 +283,6 @@ function oauthSuccessPage(returnUrl: string | undefined, slug: string, provider:
     + `</body></html>`;
 }
 
-/** Shape of the `req_...` ids the store generates; a malformed path is a client error, not a 404 hunt. */
 const REQUEST_ID = /^req_[A-Za-z0-9_-]{16}$/;
 
 function readLimit(raw: unknown): number | undefined {
@@ -336,8 +298,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   const { config, agent, store, hub, worker, modelService } = options;
   const app = Fastify({
     logger: false,
-    // Large enough that an over-limit text still reaches the route and gets TEXT_TOO_LONG
-    // instead of a transport-level 413; genuinely huge bodies are still refused.
     bodyLimit: 1024 * 1024,
     trustProxy: config.trustProxy,
   });
@@ -348,7 +308,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   });
   await app.register(cors, {
     origin(origin, callback) {
-      // Same-origin requests (and non-browser clients) send no Origin header and need no CORS.
       if (origin === undefined || origin === "") return callback(null, true);
       callback(null, config.allowedOrigins.includes(origin));
     },
@@ -356,24 +315,12 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     allowedHeaders: ["Authorization", "Content-Type", "Cache-Control", "Last-Event-ID", "X-Aster-Client"],
     maxAge: 600,
   });
-  // The route config enables the limiter; the shared error handler turns its 429 into the API's
-  // own `{ error: { code, message } }` envelope.
   await app.register(rateLimit, { global: false });
 
-  // No password, no bearer token (spec 02): the transport boundary is the loopback bind plus
-  // EasyTier network membership (network_name + network_secret). There is no credential to steal,
-  // but a malicious page open in the owner's browser can still fire simple bodyless POSTs at the
-  // local forward URL. Browsers always attach Origin to cross-site POSTs,
-  // so a mutating request carrying an untrusted one is rejected; non-browser clients send none
-  // and are unaffected. Reads stay open: they are CSRF-safe by method.
   app.addHook("preHandler", async (request, reply) => {
     if (request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS") return;
     const origin = request.headers.origin;
     if (origin === undefined || origin === "") return;
-    // Same-origin browser traffic (the hosted web UI at whatever tailnet name the operator uses)
-    // carries an Origin whose host matches the request's Host; anything else must be explicitly
-    // allowlisted (capacitor/tauri WebView origins) or it is cross-site by definition. "null"
-    // origins come from sandboxed frames — a classic CSRF vector — so they are NOT exempt.
     let sameOrigin = false;
     try {
       const host = request.headers.host ?? "";
@@ -386,11 +333,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     }
   });
 
-  // Custom-header proof (spec 02 hardening): mutating requests must carry X-Aster-Client. Browsers
-  // cannot attach custom headers to cross-site simple requests, and the CORS preflight only passes
-  // for allowlisted origins — so even a DNS-rebinding origin whose Host matches (slipping the
-  // same-origin check above) cannot mutate. Non-browser clients add the header trivially. Reads
-  // stay open: they are CSRF-safe by method.
   app.addHook("preHandler", async (request, reply) => {
     if (request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS") return;
     const marker = request.headers["x-aster-client"];
@@ -414,10 +356,8 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return reply.code(500).send(errorBody("INTERNAL_ERROR", "服务内部错误"));
   });
 
-  // ---------------------------------------------------------------- health
   app.get("/api/v1/health", async () => ({ ok: true, version: options.version, serverTime: new Date().toISOString(), latestEventId: hub.latestEventId() }));
 
-  // -------------------------------------------------------------- messages
   app.post("/api/v1/messages", async (request, reply) => {
     const body = request.body as { clientMessageId?: unknown; text?: unknown } | undefined;
     const clientMessageId = body?.clientMessageId;
@@ -523,7 +463,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       : { requestId, mode: "started" });
   });
 
-  // ---------------------------------------------------------------- models
   app.get("/api/v1/models", async () => modelService.catalog());
 
   app.post("/api/v1/models/select", async (request, reply) => {
@@ -537,7 +476,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
         if (typeof body?.modelId !== "string" || body.modelId === "") {
           return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
         }
-        // Dynamic-provider selections carry their provider id; the legacy scope omits it.
         const provider = typeof body?.provider === "string" && body.provider !== "" ? body.provider : undefined;
         modelService.select(body.modelId, provider);
       } else {
@@ -560,9 +498,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { ...modelService.catalog(), effective: running ? "next_request" : "immediate" };
   });
 
-  // ------------------------------------------------------ provider config
-  // The multi-vendor registry owns these routes; its typed errors carry their HTTP status and
-  // everything else is one generic 500 — provider internals and credentials never leave the log.
   const modelConfig = options.modelConfig;
   const modelConfigUnavailable = (reply: FastifyReply) =>
     reply.code(404).send(errorBody("MODEL_CONFIG_UNAVAILABLE", "model configuration is not available"));
@@ -583,7 +518,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
 
   app.get("/api/v1/providers", async (_request, reply) => {
     if (modelConfig === undefined) return modelConfigUnavailable(reply);
-    // ProviderRecordView already masks credentials; views leave the service, never raw records.
     return { items: modelConfig.listProviders() };
   });
 
@@ -609,14 +543,12 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return reply.code(204).send();
   }));
 
-  // Dry-run connectivity probe of a draft: nothing is persisted, diagnostics stay 200.
   app.post("/api/v1/providers/test", guarded(modelConfigReply, async (request, reply) => {
     if (modelConfig === undefined) return modelConfigUnavailable(reply);
     if (!isBodyObject(request.body)) return invalidRequest(reply);
     return await modelConfig.testProvider(request.body as ProviderTestInput);
   }));
 
-  // Connectivity probe of a saved provider, using its stored credential server-side only.
   app.post("/api/v1/providers/:id/test", guarded(modelConfigReply, async (request, reply) => {
     if (modelConfig === undefined) return modelConfigUnavailable(reply);
     const { id } = request.params as { id: string };
@@ -640,13 +572,10 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     if (modelConfig === undefined) return modelConfigUnavailable(reply);
     if (!isBodyObject(request.body)) return invalidRequest(reply);
     const update = await modelConfig.setRouting(request.body as ModelRoutingConfig);
-    // Same running-state rule as /models/select: a request in flight keeps its model; the
-    // new routing takes effect on the next request.
     const running = store.active() !== undefined;
     return { ...update, effective: running ? "next_request" : "immediate" };
   }));
 
-  // ------------------------------------------------------------- connectors
   const connectorView = (connection: {
     readonly id: string; readonly provider: string; readonly slug: string; readonly status: string;
     readonly accountLabel: string | null; readonly scopes: readonly string[];
@@ -697,8 +626,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return await options.connectors.startOAuth(slug);
   }));
 
-  // Public by necessity: the provider redirects the browser here. The state row is one-time and
-  // owner-bound; a replayed or unknown state is refused without revealing which one it was.
   app.get("/api/v1/connectors/oauth/callback", async (request, reply) => {
     reply.type("text/html; charset=utf-8");
     if (options.connectors === undefined) {
@@ -723,25 +650,18 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     }
   });
 
-  /** Masked OAuth-app view for one provider; the client secret never leaves the server. */
   app.get("/api/v1/connectors/:provider/oauth-config", guarded(connectorReply, async (request, reply) => {
     if (options.connectors === undefined) return disabled(reply, "CONNECTORS_DISABLED", "connectors are not enabled");
     const { provider } = request.params as { provider: string };
     return await options.connectors.oauthConfig(provider);
   }));
 
-  /** Store a provider's OAuth app credentials; stored values win over provisioned secret files. */
   app.put("/api/v1/connectors/:provider/oauth-config", guarded(connectorReply, async (request, reply) => {
     if (options.connectors === undefined) return disabled(reply, "CONNECTORS_DISABLED", "connectors are not enabled");
     const { provider } = request.params as { provider: string };
     return await options.connectors.setOAuthConfig(provider, request.body);
   }));
 
-  /**
-   * Manual completion for installs without a public callback: the user pastes the URL the
-   * provider redirected to (or code/state directly) and the session lookup + exchange run exactly
-   * as the redirect route does.
-   */
   app.post("/api/v1/connectors/:provider/oauth/complete", guarded(connectorReply, async (request, reply) => {
     if (options.connectors === undefined) return disabled(reply, "CONNECTORS_DISABLED", "connectors are not enabled");
     const { provider } = request.params as { provider: string };
@@ -749,7 +669,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { connection: connectorView(connection) };
   }));
 
-  // ------------------------------------------------------------------ mcp servers
   app.get("/api/v1/mcp/servers", async (request, reply) => {
     if (options.mcpManager !== undefined) {
       try {
@@ -785,7 +704,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return await options.mcpManager.importServers(body?.rawJson);
   }));
 
-  /** Dry-run connectivity probe; validates and probes without touching mcp.json or the host. */
   app.post("/api/v1/mcp/servers/test", guarded(mcpManagerReply, async (request, reply) => {
     if (options.mcpManager === undefined) return disabled(reply, "MCP_DISABLED", "MCP 管理未启用");
     return await options.mcpManager.test(request.body);
@@ -867,7 +785,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     });
   }));
 
-  // ------------------------------------------------------------------ skills
   const skillsView = async () => {
     const skills = options.skills;
     if (skills === undefined) {
@@ -880,7 +797,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return await skillsView();
   }));
 
-  /** One skill's full SKILL.md body plus bundled-file list; name lookup and confinement live in the index. */
   app.get("/api/v1/skills/:name", guarded(skillReply, async (request, reply) => {
     if (options.skills === undefined) {
       return reply.code(404).send(errorBody("SKILL_NOT_FOUND", "no skill has that name"));
@@ -912,7 +828,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { deleted: true, name, items: view.items };
   }));
 
-  // ------------------------------------------------------------------ approvals
   app.get("/api/v1/approvals", async () => ({
     items: options.approvals?.listPending() ?? [],
   }));
@@ -940,7 +855,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { approval: outcome.approval };
   });
 
-  // ------------------------------------------------------------------ subagents
   app.get("/api/v1/subagents", async () => ({
     items: options.subagents?.listSnapshots() ?? [],
   }));
@@ -957,7 +871,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { id: subagentId, status: outcome.status };
   });
 
-  // ------------------------------------------------------------------ browser
   const unconfiguredBrowserStatus = (): BrowserStatusSnapshot => ({
     configured: false,
     connected: false,
@@ -971,7 +884,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     pendingHandoff: null,
     updatedAt: Date.now(),
   });
-  /** Accepts both the canonical {sessions, handoffs} bundle and a flat session-manager-like double. */
   const browserBundle = (): BrowserServiceBundle | undefined => {
     const injected = options.browser;
     if (injected === undefined) return undefined;
@@ -998,17 +910,13 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     const browser = browserBundle();
     if (browser === undefined) return unconfiguredBrowserStatus();
     const status = browser.sessions.status();
-    // The session snapshot carries the handoff mirror; the service is the source of truth when the
-    // mirror has not been wired (e.g. a bare session manager in tests).
     return { ...status, pendingHandoff: status.pendingHandoff ?? browser.handoffs.pendingHandoff() };
   };
-  /** Mutating browser routes 503 when AGENT_BROWSER_CDP is unset; reads answer `{configured:false}`. */
   const browserConfigured = (reply: FastifyReply): boolean => {
     if (browserBundle() !== undefined) return true;
     void reply.code(503).send(errorBody("BROWSER_NOT_CONFIGURED", "浏览器未配置"));
     return false;
   };
-  /** Human-facing error text never carries secret material; only the code and a safe message leave. */
   const secretErrorReply = (error: unknown, reply: FastifyReply) => {
     const code = typeof (error as { code?: unknown })?.code === "string" ? String((error as { code?: unknown }).code) : "SECRET_FAILED";
     const status = code.endsWith("NOT_FOUND") ? 404
@@ -1036,9 +944,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return Number.isFinite(n) && n >= 320 && n <= 1920 ? n : undefined;
   };
 
-  // Live screencast channel (SSE fallback): frames on demand via sessions.addViewer (ref-counted
-  // screencast lifecycle), status updates via sessions.subscribe, cursor telemetry via
-  // sessions.addCursorListener. No large frames ride the main SSE hub.
   app.get("/api/v1/browser/stream", async (request, reply) => {
     const browser = browserBundle();
     if (browser === undefined) return disabled(reply, "BROWSER_NOT_CONFIGURED", "浏览器未配置");
@@ -1074,7 +979,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       try {
         res.write(`: heartbeat ${Date.now()}\n\n`);
       } catch {
-        // The client is gone; close cleanup handles it.
       }
     }, 15_000);
     heartbeat.unref?.();
@@ -1091,9 +995,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     res.on("error", cleanup);
   });
 
-  // High-throughput binary WebSocket screencast endpoint (/api/v1/browser/ws and Upgrade on
-  // /api/v1/browser/stream): sends raw JPEG Buffer frames (opcode 0x2) + JSON status/cursor
-  // messages (opcode 0x1), with same-origin / allowlisted-origin enforcement against CSWSH.
   const activeWsConnections = new Set<WsConnection>();
   app.server.on("upgrade", (req, socket, head) => {
     let parsedUrl: URL;
@@ -1107,7 +1008,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       rejectUpgrade(socket, 404, "Not Found");
       return;
     }
-    // Same-origin / allowlist guard (same trust boundary as mutating HTTP routes).
     const origin = req.headers.origin;
     if (origin !== undefined && origin !== "") {
       let sameOrigin = false;
@@ -1172,7 +1072,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
           browser.sessions.updateViewerWidth?.(onFrame, msg.maxWidth);
         }
       } catch {
-        // Ignore malformed control frames.
       }
     };
 
@@ -1303,7 +1202,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       await options.subagents.cancel(status.activeSubagentId).catch(() => undefined);
     }
     browser.handoffs.abortAll("Aborted by owner from the browser console");
-    // setMode tolerates invalid transitions; the lease release restores idle on its own anyway.
     browser.sessions.setMode("idle");
     return { ok: true, status: browserStatus() };
   });
@@ -1324,7 +1222,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { ok: true, status: browserStatus() };
   });
 
-  // ------------------------------------------------------------ secret injections
   app.get("/api/v1/secret-injections/pending", async (_request, reply) => {
     if (options.secrets === undefined) return disabled(reply, "SECRETS_DISABLED", "凭据注入服务未启用");
     return { pending: options.secrets.vault.pendingRequests() };
@@ -1350,8 +1247,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       values: values as Record<string, string>,
       ...(body.persist === undefined ? {} : { persist: body.persist }),
     });
-    // Belt-and-braces with the tool-side broadcast: if the originating tool call was aborted
-    // while parked, this still clears the UI's pending injection card.
     hub.broadcast("secret.injection.resolved", { requestId: id, status: "submitted" });
     return { ok: true, secret };
   }));
@@ -1384,7 +1279,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { ok: true, id };
   }));
 
-  // ------------------------------------------------------------------ usage
   const VALID_USAGE_SOURCES = new Set<UsageSource>(["main", "subagent", "dreaming", "routine", "compaction"]);
   app.get("/api/v1/usage", async (request, reply) => {
     if (options.usageLedger === undefined) return disabled(reply, "USAGE_DISABLED", "用量统计服务未启用");
@@ -1425,7 +1319,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { budget: options.usageLedger.setDailyTokenBudget(normalized) };
   });
 
-  // ------------------------------------------------------------------ automations
   const parsePositiveIntId = (raw: string): number | null => {
     if (!/^[1-9]\d*$/.test(raw)) return null;
     const value = Number(raw);
@@ -1577,11 +1470,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     }
   });
 
-  // ------------------------------------------------------------ eval captures
-  // One-click bad-case / golden-set collection. The UI posts a verdict (+tags/note); when it
-  // names a message or the conversation, the server enriches the capture from the durable
-  // transcript and MEMORY.md. The store redacts every string before it reaches disk so an
-  // exported capture can never carry a real credential into evals/cases/.
   const evalCaptures = options.evals;
   const evalsUnavailable = (reply: FastifyReply) =>
     reply.code(503).send(errorBody("EVALS_DISABLED", "eval capture is not enabled"));
@@ -1596,10 +1484,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     }
   };
 
-  /**
-   * Fill the fields the caller left empty from the projected transcript. Best-effort: history
-   * is advisory context for the exporter, so a lookup failure falls back to the payload as-is.
-   */
   const enrichCapture = async (input: EvalCaptureInput): Promise<EvalCaptureInput> => {
     if (input.messageId === undefined && input.conversationId === undefined) return input;
     let messages: readonly UiMessage[] = [];
@@ -1612,10 +1496,8 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       : messages.findIndex((message) => message.id === input.messageId
         || (message.requestId !== null && message.requestId === input.messageId));
     const target = index >= 0 ? messages[index] : undefined;
-    // The judged reply: the targeted assistant message, else the newest plain assistant text.
     const assistant = target?.role === "assistant" ? target
       : [...messages].reverse().find((message) => message.role === "assistant" && message.tool === null);
-    // The prompt being judged: the user message at or before the target, else the newest one.
     const scope = index >= 0 ? messages.slice(0, index + 1) : messages;
     const user = [...scope].reverse().find((message) => message.role === "user");
     const window = messages.slice(-10);
@@ -1752,10 +1634,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { ok: true };
   });
 
-  // --------------------------------------------------------------- v7 runtime
-  // The durable runtime surface: runs, artifacts, approvals, trigger rules and the event box.
-  // Reads are bounded slices and listings; mutations go through the host's own validation, so a
-  // malformed body surfaces as the store's typed error rather than a 500.
   const runtime = options.runtime;
   const runtimeUnavailable = (reply: FastifyReply) =>
     reply.code(503).send(errorBody("RUNTIME_NOT_CONFIGURED", "v7 runtime is not enabled"));
@@ -1888,7 +1766,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { event: runtime.requeueDeadLetter(params.eventId) };
   }));
 
-  // ------------------------------------------------------------------ SSE
   app.get("/api/v1/events", async (request, reply) => {
     reply.hijack();
     const res = reply.raw;
@@ -1901,9 +1778,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     });
     res.flushHeaders?.();
     const active = store.active();
-    // Cursor resume (spec 02 §3.2): Last-Event-ID header or ?after= picks up where the client
-    // dropped. First-time clients carry no cursor and initialize from snapshot.latestEventId,
-    // so they never get a backlog of stale notifications.
     const query = request.query as { after?: unknown };
     const headerCursor = request.headers["last-event-id"];
     const rawCursor = typeof query.after === "string" && /^\d+$/.test(query.after)
@@ -1934,8 +1808,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     }
   });
 
-  // Zero-connection incremental poll (spec 02 §3.2): Android WorkManager fallback and desktop
-  // recovery probes pull missed notification events without holding a long connection.
   app.get("/api/v1/events/poll", async (request, reply) => {
     const query = request.query as { after?: unknown };
     if (typeof query.after !== "string" || !/^\d+$/.test(query.after)) {
@@ -1945,7 +1817,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { latestEventId: hub.latestEventId(), events };
   });
 
-  // --------------------------------------------------------------- static
   const staticRoot = resolve(config.staticDir);
   const hasStatic = existsSync(resolve(staticRoot, "index.html"));
   if (hasStatic) {
@@ -1960,7 +1831,6 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     if (path.startsWith("/api/")) {
       return reply.code(404).send(errorBody("NOT_FOUND", "没有找到该接口"));
     }
-    // SPA fallback: every non-API GET renders the one app.
     if (request.method === "GET" && hasStatic) {
       return reply.sendFile("index.html");
     }

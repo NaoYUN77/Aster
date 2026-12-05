@@ -9,10 +9,6 @@ const SUBAGENT_GOVERNANCE = {
   authz: "read" as const,
 };
 
-/**
- * Static delegation guidelines injected into the root conversation's prompt context.
- * Kept byte-stable across turns so prompt prefix caching stays intact.
- */
 export function buildSubagentsPromptSection(maxConcurrent: number, browserAvailable = false): string {
   return [
     "Sub-agent delegation: before executing a complex request or standing routine yourself, decide whether to delegate to isolated sub-agents via spawn_subagent.",
@@ -60,7 +56,6 @@ const INCOMPLETE_SUBAGENT_WARNING =
   "One or more sub-agents failed, timed out, or were cancelled. Do NOT treat missing results as 'no updates' or 'no releases'; explicitly report which source(s)/subtask(s) failed or were incomplete.";
 
 export type SubagentExtensionOptions = {
-  /** Returns true when the calling conversation is an unattended background routine/dreaming run. */
   readonly isUnattendedConversation?: (conversationId: string) => boolean;
 };
 

@@ -8,10 +8,11 @@
 // rubric so a captured failure is ~80% of a regression case out of the box; a human then
 // reviews the generated file before it is trusted.
 
+import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { EvalCaptureInput, EvalCaptureRecord } from "../src/evals/capture-store.js";
+import { EvalCaptureStore, type EvalCaptureInput, type EvalCaptureRecord } from "../src/evals/capture-store.js";
 import type { EvalCase, EvalExpect, EvalSuite } from "./types.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -206,18 +207,32 @@ export function evalCaseFileName(evalCase: EvalCase): string {
   return `${evalCase.id}.json`;
 }
 
-async function loadCapturesFromDir(dir: string): Promise<EvalCaptureRecord[]> {
+/**
+ * Read both capture layouts: `captures.sqlite` through the store (which also folds in the legacy
+ * files it imported) plus any loose `.json` files still lying around (e.g. dropped there after
+ * the one-shot import ran). Dedupe is by capture id.
+ */
+export async function loadCapturesFromDir(dir: string): Promise<EvalCaptureRecord[]> {
+  const captures = new Map<string, EvalCaptureRecord>();
+  if (existsSync(join(dir, "captures.sqlite"))) {
+    const store = new EvalCaptureStore(dirname(dir), basename(dir));
+    try {
+      for (const record of await store.list()) captures.set(record.id, record);
+    } finally {
+      store.close();
+    }
+  }
   const names = await readdir(dir).catch(() => [] as string[]);
-  const captures: EvalCaptureRecord[] = [];
   for (const name of names.sort()) {
     if (!name.endsWith(".json")) continue;
     try {
-      captures.push(JSON.parse(await readFile(join(dir, name), "utf8")) as EvalCaptureRecord);
+      const record = JSON.parse(await readFile(join(dir, name), "utf8")) as EvalCaptureRecord;
+      if (typeof record?.id === "string" && !captures.has(record.id)) captures.set(record.id, record);
     } catch {
       console.error(`skipping unreadable capture ${name}`);
     }
   }
-  return captures;
+  return [...captures.values()];
 }
 
 async function loadCapturesFromUrl(baseUrl: string): Promise<EvalCaptureRecord[]> {

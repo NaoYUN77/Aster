@@ -10,21 +10,6 @@ import {
   type WorkerOutcome,
 } from "./exit-contract.js";
 
-/**
- * Pure one-shot, stateless worker runner.
- *
- * A run is a cold start: the launch input carries an objective and *pointers*, never conversation
- * history. The run ends in exactly one of four ways — it finishes, it fails, it is cancelled, or it
- * hits a write that needs approval. On approval it does not wait: it persists a checkpoint, emits
- * `onNeedsApproval`, releases every registered teardown resource, and exits. The human's decision
- * later spawns a *new* clean worker via `resumeAfterApproval`, which consumes the checkpoint once
- * so the pending write can never replay under a duplicated grant.
- *
- * Cancellation is kill-then-respawn, not steer: `cancelRun` aborts the signal, revokes the lease
- * and waits for teardown; `cancelAndRespawn` only launches the replacement after the old worker's
- * resources are provably released.
- */
-
 export type ApprovalGrant = {
   readonly approvalId: string;
   readonly decision: CheckpointDecision;
@@ -34,32 +19,24 @@ export type ApprovalGrant = {
 export type OneShotLaunchInput = {
   readonly jobId: string;
   readonly eventId?: string;
-  /** What the worker must achieve — a task statement, not a chat log. */
   readonly objective: string;
   readonly compactSummary?: string;
   readonly artifactPointers?: readonly ArtifactPointer[];
   readonly approvalGrant?: ApprovalGrant;
   readonly modelHint?: string;
   readonly allowedTools?: readonly string[];
-  /** Resources the worker is expected to hold (browser profiles, file locks, …). */
   readonly resourceKeys?: readonly string[];
 };
 
 export type ApprovalRequest = {
-  /** Generated as `apr_*` when absent. */
   readonly approvalId?: string;
   readonly toolName: string;
   readonly summary: string;
   readonly argsPreview?: string;
-  /** Generated deterministically when absent so retry cannot duplicate the write. */
   readonly idempotencyKey?: string;
   readonly completedSteps?: readonly string[];
 };
 
-/**
- * Thrown (or returned as `{ approval }`) by a worker when the next action needs a human decision.
- * The runner treats it as a terminal state for this worker — never as a wait.
- */
 export class ApprovalRequired extends Error {
   constructor(readonly request: ApprovalRequest) {
     super(`approval required: ${request.toolName}`);
@@ -73,14 +50,12 @@ export type OneShotContext = {
   readonly runId: string;
   readonly input: OneShotLaunchInput;
   readonly signal: AbortSignal;
-  /** Present only for a run resumed after approval; already marked consumed. */
   readonly checkpoint?: ApprovalCheckpoint;
   writeArtifact(name: string, content: string | Buffer, kind?: ArtifactKind, hint?: string): ArtifactPointer;
   spillToolOutput(toolName: string, rawText: string, options?: SpillOptions): SpillResult;
   addKeyFact(fact: string): void;
   markStep(step: string): void;
   recordSideEffect(record: SideEffectRecord): void;
-  /** LIFO cleanup that must release exclusive resources (browser, locks) before the run settles. */
   onTeardown(fn: TeardownFn): void;
 };
 
@@ -118,18 +93,14 @@ export type OneShotRunnerDeps = {
   readonly checkpointStore?: CheckpointStore;
   readonly runIdFactory?: () => string;
   readonly now?: () => number;
-  /** Fired exactly once when a run exits for approval; awaited before teardown completes. */
   readonly onNeedsApproval?: (event: NeedsApprovalEvent) => void | Promise<void>;
-  /** Fired once per run after teardown, with the final contract-valid envelope. */
   readonly onFinished?: (envelope: RunExitEnvelope) => void;
-  /** Host hook that revokes whatever lease the run held; invoked once at settle and on cancel. */
   readonly revokeLease?: (runId: string) => void | Promise<void>;
   readonly log?: (line: string) => void;
 };
 
 export type StartedRun = {
   readonly runId: string;
-  /** Resolves with the final envelope for every terminal status; it never rejects. */
   readonly done: Promise<RunExitEnvelope>;
 };
 
@@ -185,7 +156,6 @@ export class OneShotRunner {
     return this.#checkpoints;
   }
 
-  /** Real-time view for the workbench: which workers run, since when, holding what. */
   activeRuns(nowMs?: number): ActiveRunSnapshot[] {
     const now = nowMs ?? this.#now();
     return [...this.#active.values()].map((record) =>
@@ -202,10 +172,6 @@ export class OneShotRunner {
     );
   }
 
-  /**
-   * Cold-start a worker. The launch input is the whole world the worker gets — pointers, not
-   * transcripts. `done` resolves with a contract-valid envelope for every terminal status.
-   */
   startRun(input: OneShotLaunchInput, worker: OneShotWorker, checkpoint?: ApprovalCheckpoint): StartedRun {
     const record: RunRecord = {
       runId: (this.#deps.runIdFactory ?? defaultRunId)(),
@@ -220,7 +186,6 @@ export class OneShotRunner {
       sideEffects: [],
       artifacts: [],
       leaseRevoked: false,
-      // Replaced by the real execution promise before anything can observe the record.
       done: new Promise<RunExitEnvelope>(() => {}),
     };
     this.#active.set(record.runId, record);
@@ -228,11 +193,6 @@ export class OneShotRunner {
     return { runId: record.runId, done: record.done };
   }
 
-  /**
-   * Kill a run: abort the signal, revoke the lease, then wait for the worker's finally path so the
-   * returned promise only resolves after every teardown hook ran. Unknown or already-settled run
-   * ids resolve to `undefined`.
-   */
   async cancelRun(runId: string, reason = "cancelled"): Promise<RunExitEnvelope | undefined> {
     const record = this.#active.get(runId);
     if (record === undefined) return undefined;
@@ -244,10 +204,6 @@ export class OneShotRunner {
     return record.done;
   }
 
-  /**
-   * Interrupt-and-replace: the old worker is fully torn down (locks released, lease revoked)
-   * before the replacement cold-starts, so the new run can take the same resources cleanly.
-   */
   async cancelAndRespawn(
     oldRunId: string,
     nextInput: OneShotLaunchInput,
@@ -258,11 +214,6 @@ export class OneShotRunner {
     return { cancelled, run: this.startRun(nextInput, worker) };
   }
 
-  /**
-   * Launch a fresh worker to finish a run that exited for approval. The checkpoint is consumed
-   * *before* the worker starts — a second call with the same path throws CHECKPOINT_CONSUMED, so a
-   * replayed grant cannot run the pending write twice.
-   */
   async resumeAfterApproval(
     checkpointPath: string,
     grant: ApprovalGrant,
@@ -286,8 +237,6 @@ export class OneShotRunner {
     };
     return { run: this.startRun(input, worker, consumed), checkpoint: consumed };
   }
-
-  // ------------------------------------------------------------------ internals
 
   #now(): number {
     return (this.#deps.now ?? Date.now)();
@@ -352,10 +301,6 @@ export class OneShotRunner {
     return envelope;
   }
 
-  /**
-   * Exit-on-approval: persist the resume checkpoint, emit the event, hand back a needs_approval
-   * envelope. The caller's finally then tears the worker down — approval never suspends a worker.
-   */
   async #approvalExit(record: RunRecord, request: ApprovalRequest): Promise<RunExitEnvelope> {
     const approvalId = request.approvalId ?? `apr_${randomBytes(8).toString("hex")}`;
     const idempotencyKey = request.idempotencyKey ?? `${record.runId}:${request.toolName}:pending`;
@@ -425,7 +370,6 @@ export class OneShotRunner {
     );
   }
 
-  /** Run every teardown hook LIFO; a failing hook is logged, never allowed to break the settle. */
   async #teardown(record: RunRecord): Promise<void> {
     if (!record.leaseRevoked) {
       record.leaseRevoked = true;

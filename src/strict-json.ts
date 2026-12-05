@@ -9,7 +9,6 @@ export class StrictJsonError extends Error {
   }
 }
 
-// JSON.parse discards duplicate keys. Reject them, including escaped aliases, before trusting the result.
 function rejectDuplicateKeys(text: string): void {
   const stack: (Set<string> | null)[] = [];
   const tokens = /"(?:\\.|[^"\\])*"|[{}\[\]]/g;
@@ -27,10 +26,6 @@ function rejectDuplicateKeys(text: string): void {
   }
 }
 
-/**
- * Parse a bounded JSON document for contracts that must reject ambiguous input.
- * Rejects malformed UTF-8 and a BOM rather than hashing or parsing a different representation.
- */
 export function parseStrictJson(bytes: Uint8Array, limit: number): unknown {
   if (bytes.byteLength > limit) throw new StrictJsonError("TOO_LARGE");
   let text: string;

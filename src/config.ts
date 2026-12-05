@@ -4,8 +4,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { ConfigurationError } from "./errors.js";
 import { MODEL_FAILOVER_DEFAULTS, type ModelRef } from "./model-failover.js";
 import type { WatchersConfig } from "./watchers/protocol.js";
-import { MEMORY_LIMITS } from "./memory/fs/contracts.js";
-import { DREAMING_DEFAULTS, type DreamingBehavior, type DreamingConfig } from "./memory/dreaming.js";
+import { DREAMING_DEFAULTS, MEMORY_LIMITS, type DreamingBehavior, type DreamingConfig } from "./memory/fs/contracts.js";
 import { isProviderId, PROVIDER_IDS, providerApiKeyEnv } from "./providers.js";
 import type { CustomProviderDeclaration } from "./provider-config.js";
 import { ROUTINE_DEFAULTS, type RoutinesConfig } from "./routines/protocol.js";
@@ -24,7 +23,6 @@ export { ConfigurationError };
 
 const VAULT_PLACEHOLDER = /^__vault_[A-Z][A-Z0-9_]*__$/;
 
-/** True when value is a well-formed OpenBao/MITM placeholder (`__vault_<NAME>__`). */
 export function isVaultPlaceholder(value: string): boolean {
   return VAULT_PLACEHOLDER.test(value);
 }
@@ -35,7 +33,6 @@ function assertValidCredentialShape(key: string, value: string): void {
   }
 }
 
-/** True when HTTP(S)_PROXY is present in the environment. */
 export function hasProxyEnv(env: NodeJS.ProcessEnv = process.env): boolean {
   return Boolean(
     env.HTTPS_PROXY?.trim() || env.https_proxy?.trim() || env.HTTP_PROXY?.trim() || env.http_proxy?.trim(),
@@ -44,15 +41,8 @@ export function hasProxyEnv(env: NodeJS.ProcessEnv = process.env): boolean {
 
 const PROXY_VARS = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] as const;
 const MITM_TOKEN_FILE = "ASTER_MITM_TOKEN_FILE";
-// Same shape the addon accepts: workable as URL userinfo without percent-encoding surprises.
 const MITM_TOKEN_SHAPE = /^[A-Za-z0-9._~-]{16,256}$/;
 
-/**
- * Adds the MITM proxy credentials from ASTER_MITM_TOKEN_FILE to every configured proxy URL. Node
- * sends URL userinfo as `Proxy-Authorization: Basic ...` on CONNECT, so the app satisfies the proxy's
- * token gate without a token in .env, argv, or tool arguments. An unreadable or malformed token is a
- * startup error: connecting without credentials would only earn a 407 later.
- */
 export function withProxyToken(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const path = env[MITM_TOKEN_FILE]?.trim();
   if (!path) return env;
@@ -98,12 +88,6 @@ function validateProxyEnv(env: NodeJS.ProcessEnv): void {
   }
 }
 
-/**
- * Enable Node's global HTTP(S) proxy dispatcher from the environment when a proxy variable is set.
- * Needed when HTTPS_PROXY is loaded from --env-file=.env after Node startup; safe alongside NODE_USE_ENV_PROXY=1.
- * With ASTER_MITM_TOKEN_FILE set, the effective URLs carry the proxy credentials and are written back
- * so clients that build their own agent from process.env (MCP children) use them too.
- */
 export function configureEnvProxy(env: NodeJS.ProcessEnv = process.env): boolean {
   validateProxyEnv(env);
   if (!hasProxyEnv(env)) return false;
@@ -116,11 +100,6 @@ export function configureEnvProxy(env: NodeJS.ProcessEnv = process.env): boolean
   return true;
 }
 
-/**
- * MCP paths without the bot's own requirements, so the authorization CLI resolves the same file as the
- * running service. The default path is optional: a missing file just means no MCP servers. An explicitly
- * configured path must exist.
- */
 export function resolveMcpConfigPaths(env: NodeJS.ProcessEnv = process.env) {
   const dataDir = resolve(env.DATA_DIR || "data");
   const mcpConfig = env.MCP_CONFIG?.trim();
@@ -131,11 +110,6 @@ export function resolveMcpConfigPaths(env: NodeJS.ProcessEnv = process.env) {
   };
 }
 
-/**
- * Paths for the optional provider declaration file. Resolved from the environment alone, so the
- * provider list is known before MODEL_PROVIDER is validated. A missing default file means only the
- * compiled-in providers exist; an explicitly configured path must exist.
- */
 export function resolveProviderConfigPath(env: NodeJS.ProcessEnv = process.env) {
   const dataDir = resolve(env.DATA_DIR || "data");
   const configured = env.PROVIDERS_CONFIG?.trim();
@@ -153,11 +127,8 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, customProviders
     if (!value) throw new ConfigurationError(`Missing configuration: ${key}`);
     return value;
   };
-  // The web adapter is the only conversation surface, so its owner id is the only channel identity.
   const ownerId = readWebOwnerId(env);
   const provider = required("MODEL_PROVIDER");
-  // A declared provider carries its own credential variable name; either kind resolves to exactly
-  // one environment variable holding one explicit key.
   const providerKeyEnv = providerApiKeyEnv(provider, customProviders);
   if (providerKeyEnv === undefined) {
     const detail = isProviderId(provider) ? "" : "; declared providers come from the provider config file";
@@ -174,8 +145,6 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, customProviders
   const routines = readRoutinesConfig(env);
   const skills = readSkillsConfig(env);
   const browser = readBrowserConfig(env);
-  // The web adapter has no bot credential: the owner authenticates with a password, and the HTTP
-  // layer enforces that. Configuration only names the internal sender id.
   const channel: ChannelConfig = { kind: "web", ownerId };
   const model = required("MODEL_ID");
   const failover = readModelFailoverConfig(
@@ -183,12 +152,10 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, customProviders
     { provider, modelId: model },
     (id) => providerApiKeyEnv(id, customProviders) !== undefined,
   );
-  // Each provider in the chain is a separate credential. A fallback whose key variable is absent
-  // would only fail at the first outage, so it fails startup instead.
   for (const fallbackProvider of new Set(failover?.fallbacks.map((fallback) => fallback.provider) ?? [])) {
     if (fallbackProvider === provider) continue;
     const fallbackKeyEnv = providerApiKeyEnv(fallbackProvider, customProviders);
-    if (fallbackKeyEnv === undefined) continue; // readModelFailoverConfig already rejected this.
+    if (fallbackKeyEnv === undefined) continue;
     const fallbackKey = required(fallbackKeyEnv);
     assertValidCredentialShape(fallbackKeyEnv, fallbackKey);
   }
@@ -208,25 +175,15 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, customProviders
     memoryFs: readMemoryFsConfig(env),
     dreaming: readDreamingConfig(env),
     trace: readTraceConfig(env),
-    // The memory system is always composed; MEMORY_ENABLED is a removed key, reported by name.
     memory: readMemoryConfig(env),
     web: readWebConfig(env),
     connectors: readConnectorsConfig(env),
   };
 }
 
-/**
- * Variables an upgraded deployment may still carry: the Telegram/Slack builds, and the memory
- * switch that no longer exists because the memory system is always composed.
- */
 const REMOVED_ENV_KEYS = ["CHANNEL", "STYLE_LEARNING", "MEMORY_ENABLED", "DREAMING_REVIEW", "DREAMING_TURNS"] as const;
 const REMOVED_ENV_PREFIXES = ["TELEGRAM_", "SLACK_"] as const;
 
-/**
- * The names (never the values) of environment variables this build no longer reads. They are
- * silently ignored so an existing .env keeps booting, but startup says so once so nobody believes
- * a leftover `CHANNEL` or token still does something.
- */
 export function removedConfigKeys(env: NodeJS.ProcessEnv = process.env): readonly string[] {
   return Object.keys(env)
     .filter((key) => (REMOVED_ENV_KEYS as readonly string[]).includes(key)
@@ -234,27 +191,15 @@ export function removedConfigKeys(env: NodeJS.ProcessEnv = process.env): readonl
     .sort();
 }
 
-/** The one startup line printed when {@link removedConfigKeys} finds anything. Names only. */
 export const REMOVED_CONFIG_LINE = "REMOVED_CONFIG: CHANNEL, TELEGRAM_*, SLACK_*, STYLE_LEARNING, MEMORY_ENABLED, DREAMING_REVIEW, DREAMING_TURNS are no longer read";
 
-/** At most this many fallbacks; the first batch intentionally keeps the chain short. */
 const MAX_MODEL_FALLBACKS = 5;
 
-/** Model-provider failover (MODEL_FALLBACKS / MODEL_REQUEST_TIMEOUT_MS). */
 export type ModelFailoverConfig = {
-  /** Models to try, in order, after the primary. Never contains the primary itself. */
   readonly fallbacks: readonly ModelRef[];
-  /** Bound for one model request before the next model takes over. */
   readonly requestTimeoutMs: number;
 };
 
-/**
- * `MODEL_FALLBACKS` is a comma-separated `provider:model` list. An absent or empty value means the
- * feature is off and nothing about the request path changes. Every malformed entry is a startup
- * error: a typo must not silently leave the deployment without a fallback, and a list that repeats
- * the primary would double-count it. Model ids may contain a colon, so the first colon separates
- * provider from model.
- */
 export function readModelFailoverConfig(
   env: NodeJS.ProcessEnv,
   primary: ModelRef,
@@ -314,24 +259,12 @@ export function readModelFailoverConfig(
   };
 }
 
-/** The browser the agent drives, named by the endpoint the host runs it on. */
 export type BrowserConfig = {
-  /** The CDP endpoint as agent-browser accepts it on `--cdp`, such as http://172.18.0.1:9222. */
   readonly cdp: string;
-  /** Optional on-demand browser launcher control endpoint, such as http://127.0.0.1:9223. */
   readonly controlUrl?: string;
-  /** Idle auto-stop timeout in milliseconds (default 180000; 0 disables). */
   readonly idleStopMs?: number;
 };
 
-/**
- * AGENT_BROWSER_CDP names a browser that runs outside this process. The CLI reads the same variable
- * itself, so one setting decides both what the agent can run and whether the system prompt mentions
- * it: with no endpoint the prompt stays silent instead of pointing the model at a command that
- * cannot work. The endpoint is host context, never a model parameter, and it is not a credential —
- * but it is the browser's whole control channel, so an unreachable or public value is a
- * configuration error, not something to discover at request time.
- */
 export function readBrowserConfig(env: NodeJS.ProcessEnv = process.env): BrowserConfig | undefined {
   const raw = env.AGENT_BROWSER_CDP?.trim();
   if (raw === undefined || raw === "") return undefined;
@@ -381,7 +314,6 @@ export function readBrowserConfig(env: NodeJS.ProcessEnv = process.env): Browser
   };
 }
 
-/** One-time reminders (REMINDERS_*). Enabled by default; limits bound each owner's stored rows. */
 export type ReminderConfig = {
   readonly enabled: boolean;
   readonly maxPending: number;
@@ -389,10 +321,6 @@ export type ReminderConfig = {
   readonly horizonDays: number;
 };
 
-/**
- * Every reminder bound is validated even when reminders are disabled, so a malformed value cannot
- * silently take effect after the switch is flipped. Time itself is always resolved by the host.
- */
 export function readReminderConfig(env: NodeJS.ProcessEnv = process.env): ReminderConfig {
   const enabledRaw = env.REMINDERS_ENABLED?.trim();
   if (enabledRaw !== undefined && enabledRaw !== "" && enabledRaw !== "0" && enabledRaw !== "1") {
@@ -406,11 +334,6 @@ export function readReminderConfig(env: NodeJS.ProcessEnv = process.env): Remind
   };
 }
 
-/**
- * Event tracking (WATCHERS_*). On by default, matching `.env.example`: no outbound request is made
- * while no watcher exists. `WATCHERS_ENABLED=0` disables the loop entirely. Every malformed bound
- * fails startup rather than being discovered at the first check.
- */
 export function readWatchersConfig(env: NodeJS.ProcessEnv = process.env): WatchersConfig {
   const enabledRaw = env.WATCHERS_ENABLED?.trim();
   if (enabledRaw !== undefined && enabledRaw !== "" && enabledRaw !== "0" && enabledRaw !== "1") {
@@ -428,8 +351,6 @@ export function readWatchersConfig(env: NodeJS.ProcessEnv = process.env): Watche
   if (githubToken !== undefined && githubToken !== "" && githubToken.length < 16) {
     throw new ConfigurationError("WATCHERS_GITHUB_TOKEN must be at least 16 characters");
   }
-  // Half a relay configuration is a mistake: the URL without a secret would 404 forever, and the
-  // secret without a URL would silently disable GitHub tracking.
   if ((relayUrl === undefined || relayUrl === "") !== (relayToken === undefined || relayToken === "")) {
     throw new ConfigurationError("WATCHERS_RELAY_URL and WATCHERS_RELAY_TOKEN must be set together");
   }
@@ -488,11 +409,6 @@ export function readWatchersConfig(env: NodeJS.ProcessEnv = process.env): Watche
   };
 }
 
-/**
- * Standing tasks (ROUTINES_*). Enabled by default because that is the feature Jay asked for; every
- * bound is validated even when disabled, so flipping the switch cannot surface a malformed value
- * later. `ROUTINES_PAUSED=1` is the process-level kill switch: the scheduler never dispatches.
- */
 export function readRoutinesConfig(env: NodeJS.ProcessEnv = process.env): RoutinesConfig {
   const switchValue = (key: string, fallback: boolean): boolean => {
     const raw = env[key]?.trim();
@@ -516,7 +432,6 @@ export function readRoutinesConfig(env: NodeJS.ProcessEnv = process.env): Routin
     timezone,
     maxPerOwner: boundedInteger(env, "ROUTINES_MAX_PER_OWNER", ROUTINE_DEFAULTS.maxPerOwner, 1, 500),
     minIntervalMinutes: boundedInteger(env, "ROUTINES_MIN_INTERVAL_MINUTES", ROUTINE_DEFAULTS.minIntervalMinutes, 1, 1_440),
-    // 0 is the confirmed default: no hard cap, with the daily summary and anomaly alert as backstops.
     maxRunsPerDay: boundedInteger(env, "ROUTINES_MAX_RUNS_PER_DAY", ROUTINE_DEFAULTS.maxRunsPerDay, 0, 10_000),
     runTimeoutMs: boundedInteger(env, "ROUTINES_RUN_TIMEOUT_MS", ROUTINE_DEFAULTS.runTimeoutMs, 30_000, 3_600_000),
     summaryEnabled: switchValue("ROUTINES_SUMMARY_ENABLED", true),
@@ -525,16 +440,11 @@ export function readRoutinesConfig(env: NodeJS.ProcessEnv = process.env): Routin
   };
 }
 
-/** Skills (SKILLS_*): a directory of procedures indexed at startup; a body is read only on demand. */
 export type SkillsConfig = {
   readonly enabled: boolean;
   readonly dir: string;
 };
 
-/**
- * The directory is resolved once so the index, the loader and an operator looking at the host all
- * agree on one path. A missing directory is an empty index, not a startup failure.
- */
 export function readSkillsConfig(env: NodeJS.ProcessEnv = process.env): SkillsConfig {
   const enabledRaw = env.SKILLS_ENABLED?.trim();
   if (enabledRaw !== undefined && enabledRaw !== "" && enabledRaw !== "0" && enabledRaw !== "1") {
@@ -547,11 +457,6 @@ export function readSkillsConfig(env: NodeJS.ProcessEnv = process.env): SkillsCo
   return { enabled: enabledRaw !== "0", dir };
 }
 
-/**
- * Langfuse Cloud tracing. Off unless both API keys are configured; `LANGFUSE_TRACING_ENABLED=0`
- * switches it off while keeping the keys in place. Tracing is diagnostics: an absent or incomplete
- * configuration disables it instead of failing startup.
- */
 export type TraceConfig = {
   readonly enabled: boolean;
   readonly publicKey?: string;
@@ -559,7 +464,6 @@ export type TraceConfig = {
   readonly baseUrl?: string;
 };
 
-/** Env var names belong to the Langfuse SDK; `LANGFUSE_HOST` is the common self-hosted alias. */
 export function readTraceConfig(env: NodeJS.ProcessEnv = process.env): TraceConfig {
   const raw = env.LANGFUSE_TRACING_ENABLED?.trim().toLowerCase();
   if (raw !== undefined && raw !== "" && !["0", "1", "false", "true"].includes(raw)) {
@@ -591,42 +495,27 @@ function boundedInteger(env: NodeJS.ProcessEnv, key: string, fallback: number, m
   return value;
 }
 
-/**
- * The one conversation surface this process serves. The web adapter is the only entry: one owner,
- * one conversation, no bot credential. The discriminant stays so call sites keep reading the same
- * `kind`, but there is nothing left to switch on.
- */
 export type ChannelConfig = { readonly kind: "web"; readonly ownerId: string };
 
-/** Web adapter runtime settings. */
 export type WebConfig = {
   readonly port: number;
   readonly host: string;
-  /** Origins allowed to call the API from a desktop/mobile WebView. Same-origin needs no entry. */
   readonly allowedOrigins: readonly string[];
-  /** Directory of the built frontend; relative paths resolve from the process working directory. */
   readonly staticDir: string;
-  /** Whether to trust X-Forwarded-For from the local reverse proxy for the login rate limit. */
   readonly trustProxy: boolean;
 };
 
 const WEB_OWNER_ID_SHAPE = /^[A-Za-z0-9._-]{1,64}$/;
-// scheme://authority, no path/query/fragment. Native WebView origins use custom schemes.
 const ORIGIN_SHAPE = /^[a-z][a-z0-9+.-]*:\/\/[^\s/?#]+$/i;
 const DEFAULT_WEB_ORIGINS = [
   "http://localhost",
   "http://localhost:5173",
-  // Capacitor WebView origins used by the native shells.
   "https://localhost",
   "http://tauri.localhost",
   "tauri://localhost",
   "capacitor://localhost",
 ] as const;
 
-/**
- * The web adapter is one owner. `WEB_OWNER_ID` is only the internal sender id the agent sees; it is
- * not a login name and never creates a second user.
- */
 function readWebOwnerId(env: NodeJS.ProcessEnv): string {
   const raw = env.WEB_OWNER_ID?.trim();
   const ownerId = raw === undefined || raw === "" ? "owner" : raw;
@@ -651,8 +540,6 @@ function readOriginList(env: NodeJS.ProcessEnv, key: string): readonly string[] 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 
 export function readWebConfig(env: NodeJS.ProcessEnv = process.env): WebConfig {
-  // Spec 02: the adapter carries no authentication, so the transport boundary is the loopback
-  // bind plus EasyTier network membership. Binding anything else needs an explicit unsafe opt-in.
   const host = env.WEB_HOST?.trim() || "127.0.0.1";
   if (/\s/.test(host)) throw new ConfigurationError("WEB_HOST must not contain whitespace");
   if (!LOOPBACK_HOSTS.has(host) && env.ASTER_ALLOW_UNSAFE_BIND?.trim() !== "1") {
@@ -676,38 +563,24 @@ export function readWebConfig(env: NodeJS.ProcessEnv = process.env): WebConfig {
 
 export type SecretBackend = "file" | "cf";
 
-/** Cloudflare Worker secret broker access: URL plus the Cloudflare Access service token. */
 export type SecretBrokerConfig = {
   readonly url: string;
   readonly accessClientId?: string;
   readonly accessClientSecret?: string;
-  /** Two-line file (client id, client secret); takes precedence over the two env values. */
   readonly accessTokenFile?: string;
 };
 
-/** Connector MVP settings. Secret values come from the file directory or the CF broker. */
 export type ConnectorsConfig = {
   readonly enabled: boolean;
-  /** Directory of read-only secret files, used only when `secretBackend` is `file`. */
   readonly secretDir: string;
-  /** Where connector secrets and OAuth tokens live; `file` (default) or `cf`. */
   readonly secretBackend: SecretBackend;
   readonly broker?: SecretBrokerConfig;
-  /** Public origin the OAuth provider redirects to; the callback path is appended.
-   *  Resolved by {@link resolveDefaultOAuthRedirectBase}: explicit env wins, then the deployment's
-   *  public address, then loopback on the web port. */
   readonly redirectBaseUrl?: string;
-  /**
-   * Optional app URL shown on the OAuth success page. When set, the page offers a button and a
-   * meta refresh to it; when unset (the default) the page stays in the browser.
-   */
   readonly oauthReturnUrl?: string;
-  /** One-shot migration of local ciphertext into the broker at startup. */
   readonly migrateCredentials: boolean;
   readonly httpTimeoutMs: number;
   readonly oauthStateTtlMs: number;
   readonly leaseTtlMs: number;
-  /** Commands allowed for a local `mcp_stdio` connector; empty denies every command. */
   readonly stdioAllowlist: readonly string[];
 };
 
@@ -734,7 +607,6 @@ function readSecretBroker(env: NodeJS.ProcessEnv): SecretBrokerConfig {
   if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new ConfigurationError("ASTER_SECRET_BROKER_URL must be an absolute http(s) URL");
   }
-  // Host secrets and tokens must not travel in clear text; loopback is the local test exception.
   const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
   if (url.protocol === "http:" && !loopback) {
     throw new ConfigurationError("ASTER_SECRET_BROKER_URL must use https outside loopback");
@@ -769,13 +641,8 @@ function readSecretBroker(env: NodeJS.ProcessEnv): SecretBrokerConfig {
   };
 }
 
-/**
- * Hosts that can never be the public callback origin: the peer URL pointing back at the machine
- * itself says nothing about its external address, so these fall through to the loopback default.
- */
 const OAUTH_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "0.0.0.0", "::1", "::"]);
 
-/** Quote a bare IPv6 literal for the authority of a URL; hostnames pass through unchanged. */
 function urlHost(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
@@ -787,7 +654,6 @@ function envPort(env: NodeJS.ProcessEnv, key: string): number | undefined {
   return Number.isSafeInteger(value) && value >= 1 && value <= 65_535 ? value : undefined;
 }
 
-/** The host portion of ASTER_NET_PEER_URL, or null when it is loopback or cannot be parsed. */
 function oauthPeerHost(raw: string | undefined): string | null {
   const value = raw?.trim() ?? "";
   if (value === "") return null;
@@ -802,7 +668,6 @@ function oauthPeerHost(raw: string | undefined): string | null {
   return host;
 }
 
-/** The host named by ASTER_PUBLIC_IP: a bare host, a bracketed IPv6 literal, or host:port. */
 function oauthPublicHost(raw: string | undefined): string | null {
   const value = raw?.trim() ?? "";
   if (value === "" || /\s/.test(value)) return null;
@@ -820,17 +685,6 @@ function oauthPublicHost(raw: string | undefined): string | null {
   return host === "" || /\s/.test(host) ? null : host;
 }
 
-/**
- * The `http://host:port` origin the OAuth callback URL is built on, resolved from the environment
- * alone so `readConnectorsConfig` stays a pure env reader. Priority:
- *   1. `CONNECTOR_OAUTH_REDIRECT_BASE` (explicit operator override, trailing slashes stripped);
- *   2. `ASTER_PUBLIC_IP` (the address the deployment is reachable on);
- *   3. the host of `ASTER_NET_PEER_URL` — the relay address a NATed deployment already publishes,
- *      so the callback URL rides on the same public address;
- *   4. loopback on the web port.
- * `webPort` wins when the caller already resolved the listening port; otherwise ASTER_WEB_PORT
- * (the host-published port compose maps to the container) then WEB_PORT then 8787 decide.
- */
 export function resolveDefaultOAuthRedirectBase(env: NodeJS.ProcessEnv, webPort?: number): string {
   const explicit = env.CONNECTOR_OAUTH_REDIRECT_BASE?.trim();
   if (explicit !== undefined && explicit !== "") return explicit.replace(/\/+$/, "");
@@ -901,7 +755,6 @@ export function readConnectorsConfig(env: NodeJS.ProcessEnv = process.env): Conn
     .map((value) => value.trim())
     .filter((value) => value !== "");
   for (const command of allowlist) {
-    // A relative path would make the basename match ambiguous; only a bare name or absolute path.
     const bareName = /^[A-Za-z0-9._-]{1,256}$/.test(command);
     const absolutePath = command.startsWith("/") && /^[A-Za-z0-9._/-]{1,256}$/.test(command);
     if (!bareName && !absolutePath) {
@@ -922,17 +775,10 @@ export function readConnectorsConfig(env: NodeJS.ProcessEnv = process.env): Conn
     stdioAllowlist: [...new Set(allowlist)],
   };
 }
-/** Memory wiring (MEM-07): budgets, the compaction reserve and the activity timezone. */
 export type MemoryConfig = {
-  /**
-   * Injection-only. `readMemoryConfig` always returns true because the memory system is part of the
-   * product, not a switchable feature; an isolating test sets this to false on the returned section.
-   */
   readonly enabled: boolean;
   readonly budget: MemoryBudget;
-  /** Tokens kept free for the model's answer; the compaction thresholds derive from it. */
   readonly reserveTokens: number;
-  /** Zone activity dates are computed in. Default UTC; never the machine's local zone. */
   readonly timezone: string;
 };
 
@@ -947,15 +793,6 @@ function memoryInteger(env: NodeJS.ProcessEnv, key: string, fallback: number, mi
   return value;
 }
 
-/**
- * Every memory parameter is optional; an explicitly set value must be an integer inside its valid
- * range, and the assembled budget must satisfy the one budget schema (MEM-01) plus the rule that a
- * single retrieval fits inside one request's cumulative retrieval budget. Anything else is a
- * startup configuration error naming the variable, never a silent clamp.
- *
- * There is no environment switch for the memory system itself: it is part of the product. Tests
- * that need to isolate other features inject `enabled: false` into the returned section.
- */
 export function readMemoryConfig(env: NodeJS.ProcessEnv = process.env): MemoryConfig {
   const budget: MemoryBudget = {
     backgroundTargetTokens: memoryInteger(env, "MEMORY_BACKGROUND_TARGET_TOKENS", MEMORY_BUDGET_DEFAULTS.backgroundTargetTokens, 1_024, 1_048_576),
@@ -986,20 +823,12 @@ export function readMemoryConfig(env: NodeJS.ProcessEnv = process.env): MemoryCo
   };
 }
 
-/** MemFS (M1): the git-backed core-memory repository. */
 export type MemoryFsConfig = {
   readonly enabled: boolean;
-  /** Absolute repository path; `main` creates it lazily and fails startup if it cannot. */
   readonly dir: string;
-  /** Token budget for the core section injected into the owner's prompt. */
   readonly coreTokens: number;
 };
 
-/**
- * All MemFS settings are validated even when the switch is off, so a malformed value cannot surface
- * later when somebody flips MEMORY_FS_ENABLED. Relative paths are refused: the repository path is
- * resolved once, at startup, and must not depend on the process working directory.
- */
 export function readMemoryFsConfig(env: NodeJS.ProcessEnv = process.env): MemoryFsConfig {
   const enabledRaw = env.MEMORY_FS_ENABLED?.trim();
   if (enabledRaw !== undefined && enabledRaw !== "" && enabledRaw !== "0" && enabledRaw !== "1") {
@@ -1024,12 +853,6 @@ export function readMemoryFsConfig(env: NodeJS.ProcessEnv = process.env): Memory
   };
 }
 
-/**
- * Dreaming (M2): the background consolidation pass over core memory. Every value is validated even
- * when the pass is disabled, so a malformed setting cannot surface later after DREAMING_ENABLED is
- * flipped. An unknown behavior is a startup error rather than a silent fallback: a reminder-only
- * deployment and an auto-launch one are different promises to the owner.
- */
 export function readDreamingConfig(env: NodeJS.ProcessEnv = process.env): DreamingConfig {
   const flag = (key: string, fallback: boolean): boolean => {
     const raw = env[key]?.trim();
@@ -1043,7 +866,6 @@ export function readDreamingConfig(env: NodeJS.ProcessEnv = process.env): Dreami
     throw new ConfigurationError(`DREAMING_BEHAVIOR must be one of: ${behaviors.join(", ")}`);
   }
   const atRaw = env.DREAMING_AT?.trim();
-  // Strict 24-hour HH:MM: 4:00, 04:60, 24:00 and 04:00:00 are configuration errors, not guesses.
   if (atRaw !== undefined && atRaw !== "" && !/^([01]\d|2[0-3]):[0-5]\d$/u.test(atRaw)) {
     throw new ConfigurationError("DREAMING_AT must be HH:MM on the 24-hour clock");
   }

@@ -1,19 +1,9 @@
 import type { WatchKind } from "./protocol.js";
 
-/**
- * Deterministic message text.
- *
- * Everything that reaches this module came from outside — a feed title, a repository name, a
- * webhook conclusion — so it is treated as data: control characters and line breaks are removed,
- * length is bounded, and links are reduced to a plain public HTTP(S) URL. The result is one line the
- * host can deliver as-is; a model may later rewrite it, but never the other way round.
- */
-
 const MAX_SENTENCE_CHARS = 280;
 const MAX_TITLE_CHARS = 200;
 const MAX_LINK_CHARS = 2_048;
 
-/** Keep one line: strip controls, collapse runs of whitespace, and bound the code-point length. */
 export function oneLine(value: string, maxChars = MAX_SENTENCE_CHARS): string {
   const cleaned = value
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, " ")
@@ -23,7 +13,6 @@ export function oneLine(value: string, maxChars = MAX_SENTENCE_CHARS): string {
   return points.length <= maxChars ? cleaned : `${points.slice(0, Math.max(0, maxChars - 1)).join("")}…`;
 }
 
-/** A link is only useful if it is an absolute public HTTP(S) URL; anything else is dropped. */
 export function safeLink(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const raw = value.trim();
@@ -92,7 +81,6 @@ export function issueText(facts: Readonly<Record<string, string | number | boole
   return withLink(`${repo} issue #${number} 已关闭`, facts);
 }
 
-/** A feed item's title is the whole sentence; the link follows it when it is usable. */
 export function feedText(facts: Readonly<Record<string, string | number | boolean>>): string {
   const title = oneLine(fact(facts, "title") || "新内容", MAX_TITLE_CHARS);
   return withLink(title, facts);
@@ -102,7 +90,6 @@ export function xText(facts: Readonly<Record<string, string | number | boolean>>
   return feedText(facts);
 }
 
-/** The one entry point adapters use, so every kind has a single deterministic line. */
 export function eventText(kind: WatchKind, facts: Readonly<Record<string, string | number | boolean>>): string {
   switch (kind) {
     case "github_run": return runText(facts);
@@ -113,7 +100,6 @@ export function eventText(kind: WatchKind, facts: Readonly<Record<string, string
   }
 }
 
-/** Facts are bounded JSON scalars; the store serializes them and never interprets them. */
 export function boundedFacts(
   facts: Record<string, string | number | boolean | undefined>,
 ): Record<string, string | number | boolean> {

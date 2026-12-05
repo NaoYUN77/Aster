@@ -12,11 +12,6 @@ export type TokenVaultMeta = {
   readonly scopes: readonly string[];
 };
 
-/**
- * Storage for one connection's OAuth token. The local implementation keeps the current encrypted
- * SQLite row; the broker implementation sends the token to the Cloudflare Worker over TLS and lets
- * it handle encryption at rest. Callers never learn which one is in use.
- */
 export type TokenVault = {
   save(connection: ConnectorConnection, token: OAuthToken, meta: TokenVaultMeta): Promise<void>;
   accessToken(connection: ConnectorConnection): Promise<string>;
@@ -27,13 +22,11 @@ export type LocalTokenVaultOptions = {
   readonly store: ConnectorStore;
   readonly secrets: SecretProvider;
   readonly config: ConnectorsConfig;
-  /** Server-side OAuth app registrations consulted before the provisioned secret files. */
   readonly apps?: OAuthAppSource;
   readonly fetch?: typeof fetch;
   readonly now?: () => Date;
 };
 
-/** Existing behavior, unchanged: AES-256-GCM ciphertext in connectors.sqlite. */
 export class LocalTokenVault implements TokenVault {
   readonly #store: ConnectorStore;
   readonly #secrets: SecretProvider;
@@ -93,7 +86,6 @@ export class LocalTokenVault implements TokenVault {
     let headers: Record<string, string>;
     let body: string;
     if (spec.tokenRequest === "json") {
-      // Feishu refresh posts the same JSON envelope as the exchange did.
       headers = { accept: "application/json", "content-type": "application/json" };
       body = JSON.stringify({
         grant_type: "refresh_token",
@@ -108,7 +100,6 @@ export class LocalTokenVault implements TokenVault {
         client_id: clientId,
       });
       if (clientSecret !== undefined) form.set("client_secret", clientSecret);
-      // Google and Microsoft issue a token only for the scopes named here; the broker sends the same set.
       if (spec.refreshScope !== undefined) form.set("scope", spec.refreshScope);
       headers = { accept: "application/json", "content-type": "application/x-www-form-urlencoded" };
       body = form.toString();
@@ -141,12 +132,6 @@ export type BrokerTokenVaultOptions = {
 
 const CACHE_SKEW_MS = 60_000;
 
-/**
- * Tokens live in the broker's Durable Object. Notes:
- * - the access token cache holds values only in process memory until 60s before `expiresAt`;
- * - no master key, no crypto and no ciphertext exist on this host in this mode;
- * - the current access token is the only token value that ever crosses the network.
- */
 export class BrokerTokenVault implements TokenVault {
   readonly #client: BrokerClient;
   readonly #now: () => number;
@@ -161,8 +146,6 @@ export class BrokerTokenVault implements TokenVault {
     if (!isOAuthProvider(connection.provider)) {
       throw new ConnectorError("CONNECTOR_INVALID_PROVIDER", "unsupported connector provider");
     }
-    // GitHub OAuth apps return no refresh token. The field is omitted (never an empty string) so
-    // the broker stores null and serves the access token back without trying to refresh.
     const refreshToken = token.refresh_token === undefined || token.refresh_token === ""
       ? undefined
       : token.refresh_token;
@@ -236,8 +219,6 @@ export class BrokerTokenVault implements TokenVault {
 }
 
 function failBroker(response: Response, operation: "save" | "token" | "remove"): never {
-  // The broker answers 401 CONNECTOR_AUTH_EXPIRED when its refresh fails, and 404 when the slug is
-  // unknown. Any other 401/403 means Access rejected this host's service token: fail closed.
   if (operation === "token" && response.status === 401) {
     throw new ConnectorError("CONNECTOR_AUTH_EXPIRED", "connector authorization expired; reauthorize it");
   }

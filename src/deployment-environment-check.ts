@@ -12,18 +12,6 @@ import {
 import { checkHostResources, HostResourceError } from "./deployment-host-resources.js";
 import { checkRenderedProject, DeploymentRenderError } from "./deployment-render.js";
 
-/**
- * Offline/read-only deployment environment check.
- *
- *   render  render Compose from the environment description and compare every resource
- *   host    inspect Docker for conflicts with this environment (read-only)
- *   compare reject two environments that would collide on one host
- *
- * `render` derives all ASTER_* interpolation values from the description, so the operator cannot
- * pass a resource name that disagrees with the file. Every command is read-only; `host` queries
- * Docker but never changes host state. Exit 0 only means these checks agree; it is not production
- * admission, signature verification or a business acceptance result.
- */
 const help = `Usage: npm run deployment:environment -- <command> [options]
 
   render --environment <file>
@@ -32,7 +20,6 @@ const help = `Usage: npm run deployment:environment -- <command> [options]
 
 Read-only. Exit 0 is not signature verification or production admission.`;
 
-/** The repository root, whether this module runs from `src/` or the built `dist/src/`. */
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
 const root = [resolve(moduleDirectory, ".."), resolve(moduleDirectory, "../..")]
   .find((candidate) => existsSync(join(candidate, "docker-compose.yml"))) ?? resolve(moduleDirectory, "..");
@@ -45,7 +32,6 @@ function requireValue(values: Record<string, unknown>, name: string): string {
   return value;
 }
 
-/** The single mapping from a validated description to the Compose interpolation contract. */
 export function composeEnvironment(environment: DeploymentEnvironment): Record<string, string> {
   return {
     ASTER_APP_VOLUME: environment.volumes.app,
@@ -56,7 +42,6 @@ async function render(values: Record<string, unknown>): Promise<unknown> {
   const environment = await readEnvironment(requireValue(values, "environment"));
   const directory = await mkdtemp(join(tmpdir(), "aster-environment-"));
   try {
-    // The generated env file carries only non-secret resource names; the description is the source.
     const envFile = join(directory, "environment.env");
     const assignments = composeEnvironment(environment);
     await writeFile(envFile, Object.entries(assignments).map(([key, value]) => `${key}=${value}\n`).join(""), { mode: 0o600 });
@@ -66,11 +51,8 @@ async function render(values: Record<string, unknown>): Promise<unknown> {
       "config", "--format", "json",
     ], {
       cwd: root, encoding: "utf8", timeout: 120_000, maxBuffer: 8 * 1024 * 1024,
-      // Inherited ASTER_* values would silently override the env file.
       env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("ASTER_") && !key.startsWith("COMPOSE_"))),
     });
-    // Compose refusing to render is not the same as rendering a project that disagrees with the
-    // description; keep the two apart so the operator knows which side to inspect.
     if (result.error || result.status !== 0) throw new DeploymentRenderError("RENDER_COMPOSE_FAILED");
     return checkRenderedProject(Buffer.from(result.stdout, "utf8"), {
       environment, projectName: environment.composeProject,
@@ -118,7 +100,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const code = error instanceof EnvironmentError || error instanceof DeploymentRenderError
       || error instanceof HostResourceError ? error.code
       : error instanceof ArgumentError ? "ARGUMENTS_INVALID" : "INTERNAL_ERROR";
-    // Never echo paths, rendered values, environment contents or daemon output.
     console.error(JSON.stringify({ status: "environment-check-failed", code, productionAdmission: "not-evaluated" }));
     process.exitCode = 1;
   }

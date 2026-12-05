@@ -39,7 +39,6 @@ export type GithubIssue = {
   readonly body?: string;
 };
 
-/** GitHub REST client. Create, comment and update issues only; it never accepts a token from a model parameter. */
 export class GithubClient {
   readonly #api: ConnectorApi;
 
@@ -104,7 +103,6 @@ export class GithubClient {
     };
   }
 
-  /** Creates an issue. Only the new issue's identity is returned, never the upstream payload. */
   async createIssue(
     token: string,
     repo: string,
@@ -205,4 +203,3 @@ function issueFrom(value: unknown): GithubIssue | undefined {
 function assertRepo(repo: string): void {
   if (!REPO.test(repo)) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "repo must be owner/name");
 }
-

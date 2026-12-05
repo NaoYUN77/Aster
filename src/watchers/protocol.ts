@@ -1,22 +1,17 @@
-/**
- * The seam between the polling half and the push half of the watchers feature.
- *
- * Both halves produce the same thing — a deterministic event key plus one line of text — and the
- * store is the only place that decides whether that key is new. Keeping the seam this small is what
- * lets the delivery path stay identical whether an event arrived by webhook or by polling.
- */
-
 export type WatchKind = "github_run" | "github_pr" | "github_events" | "feed" | "x";
 
-/** `triage` runs new events through a read-only Sub-agent before delivery; `direct` pushes immediately. */
 export type WatchDeliveryMode = "triage" | "direct";
 
 export type WatchTriageAction = "notify" | "digest" | "suppress";
 
-/** `push` sources are never polled; they are reconciled. `poll` sources are driven by nextCheckAt. */
 export type SourceMode = "push" | "poll";
 
 export type SourceStatus = "active" | "backoff" | "error" | "paused" | "stopped";
+
+export const DEFAULT_WATCH_TIMEZONE = "Asia/Shanghai";
+export const DEFAULT_WATCH_QUIET_HOURS = "23:00-08:00";
+export const DEFAULT_WATCH_DIGEST_TIME = "08:30";
+export const DEFAULT_WATCH_TRIAGE_TIMEOUT_MS = 45_000;
 
 export const WATCH_SCHEMA_SQL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS watchers (
@@ -122,15 +117,12 @@ export type SourceRow = {
   readonly lastCheckAt: string | null;
 };
 
-/** One thing that happened. `dedupKey` is semantic (a terminal state), never a delivery id. */
 export type WatchEventInput = {
   readonly dedupKey: string;
   readonly deliveryId?: string;
   readonly kind: string;
   readonly occurredAt: string;
-  /** Structured facts only: identifiers, states, links. Never a body of text to be trusted. */
   readonly facts: Readonly<Record<string, string | number | boolean>>;
-  /** One deterministic line the host composed; the model may later rewrite it, never the reverse. */
   readonly text: string;
 };
 
@@ -175,31 +167,21 @@ export type CreateWatcherInput = {
 };
 
 export interface WatchStore {
-  /** Creates the watcher and its single source row. A live duplicate target is a refusal, not an insert. */
   create(input: CreateWatcherInput): { readonly watcherId: number; readonly sourceId: number };
   list(chatId: string): readonly (WatcherRow & { readonly source: SourceRow })[];
-  /** Stops the watcher and its source; returns false when it was already stopped. */
   stop(chatId: string, watcherId: number, now: string): boolean;
-  /** Claims due poll sources by moving nextCheckAt forward. Empty array means nothing is due. */
   claimDue(now: string, limit: number, leaseSeconds: number): readonly SourceRow[];
-  /** Applies a successful check: inserts new events (dropping duplicates) and returns how many were new. */
   finish(sourceId: number, result: SourceCheckResult, now: string, nextCheckAt: string): number;
-  /** Applies a failed check: counters, reason code and the next attempt time. */
   fail(sourceId: number, code: string, now: string, nextCheckAt: string): void;
-  /** Inserts one event (false when its key already exists) and queues its message in the same transaction. */
   ingest(sourceId: number, event: WatchEventInput, now: string): boolean;
   pending(limit: number): readonly OutboxRow[];
-  /** pending -> sending, so a crash between these two states is visible on the next start. */
   claimOutbox(id: number): boolean;
   sent(id: number, messageId: string, now: string): void;
   failed(id: number, code: string, now: string, uncertain: boolean): void;
-  /** Startup: rows left in `sending` become `uncertain`; returns how many were recovered. */
   recoverInterrupted(now: string): number;
-  /** Sources whose reconcileAt is due; push sources use this, poll sources ignore it. */
   dueReconcile(now: string, limit: number): readonly SourceRow[];
 }
 
-/** One source adapter. It fetches, compares and reports; it never decides what the user sees. */
 export interface SourceCheck {
   check(source: SourceRow, signal: AbortSignal): Promise<SourceCheckResult>;
 }
@@ -226,7 +208,6 @@ export const WATCH_REASON_CODES = [
 
 export type WatchReasonCode = (typeof WATCH_REASON_CODES)[number];
 
-/** Resolved once at startup by the integration layer; adapters receive it, they never read env. */
 export type WatchersConfig = {
   readonly enabled: boolean;
   readonly maxActive: number;
@@ -238,19 +219,13 @@ export type WatchersConfig = {
   readonly relayUrl?: string;
   readonly relayToken?: string;
   readonly githubToken?: string;
-  /** IANA timezone for Quiet Hours & daily digest scheduling (defaults to Asia/Shanghai). */
   readonly timezone?: string;
-  /** Quiet Hours window `HH:MM-HH:MM` (default `23:00-08:00`), or `null` when disabled (`off`). */
   readonly quietHours?: string | null;
-  /** Local wall-clock time `HH:MM` to flush daily queued digest items (default `08:30`). */
   readonly digestTime?: string;
-  /** Optional model override for watcher triage Sub-agent (`provider/model` or `modelId`). */
   readonly triageModel?: string;
-  /** Per-batch timeout for watcher triage Sub-agent (default 45000 ms). */
   readonly triageTimeoutMs?: number;
 };
 
-/** `seconds` after `now` as an ISO instant — every watcher tick computes its next slot this way. */
 export function addSeconds(now: Date, seconds: number): string {
   return new Date(now.getTime() + seconds * 1_000).toISOString();
 }

@@ -22,7 +22,6 @@ const MAX_TEXT_CHARS = 2_000;
 const MODES: readonly RoutineMode[] = ["agent", "notify"];
 const DELIVERIES: readonly RoutineDelivery[] = ["always", "report"];
 
-/** The destination is host configuration, never a tool argument — same rule as reminders. */
 export type RoutineToolOptions = {
   readonly store: SqliteRoutineStore;
   readonly config: RoutinesConfig;
@@ -30,7 +29,6 @@ export type RoutineToolOptions = {
   readonly now?: () => Date;
 };
 
-/** The shape the model may send; exported so the tests exercise the same contract as the tool. */
 export type CreateRoutineArgs = {
   readonly title: string;
   readonly kind: "daily" | "weekly" | "every";
@@ -62,10 +60,6 @@ function visible(view: RoutineView): string {
     + ` | last ${last}${error}`;
 }
 
-/**
- * Host-side validation for one creation. It is separate from the tool wrapper so the same rules are
- * testable without a model or a harness: the model proposes, the host decides.
- */
 export function createRoutineFromArgs(
   store: SqliteRoutineStore,
   config: RoutinesConfig,
@@ -99,8 +93,6 @@ export function createRoutineFromArgs(
     ...(args.every_minutes === undefined ? {} : { everyMinutes: args.every_minutes }),
     ...(args.from === undefined ? {} : { from: args.from }),
     ...(args.to === undefined ? {} : { to: args.to }),
-    // A notify routine only sends text, so the interval floor exists to stop a typo from becoming a
-    // model call — not to ration messages.
   }, mode === "agent" ? config.minIntervalMinutes : 1);
   if (store.countActive(chatId) >= config.maxPerOwner) {
     throw new RoutineError("ROUTINE_LIMIT_EXCEEDED", `at most ${config.maxPerOwner} routines are allowed`);
@@ -118,13 +110,6 @@ export function createRoutineFromArgs(
   });
 }
 
-/**
- * Model-facing routine tools.
- *
- * The model decides *what* to do and *when*; the host owns *who is told* and *which conversation
- * answers*. A scheduled run is a host-initiated agent run, not a fake user message, so it cannot
- * occupy the chat's reply loop or borrow someone else's identity.
- */
 export function createRoutinesExtension(options: RoutineToolOptions): Extension {
   const { store, config, chatId } = options;
   const now = options.now ?? (() => new Date());

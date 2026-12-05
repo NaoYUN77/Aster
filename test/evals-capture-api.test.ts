@@ -88,6 +88,7 @@ test("EvalCaptureStore saves, lists with filters, gets and removes", async () =>
     assert.equal(await store.remove(bad.id), true);
     assert.equal(await store.remove(bad.id), false);
     assert.equal((await store.list()).length, 2);
+    store.close();
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -113,6 +114,7 @@ test("EvalCaptureStore redacts secrets across every free-text field", async () =
     assert.ok(!blob.includes("q9w8"), "bearer token in recentMessages survived");
     const onDisk = await store.get(record.id);
     assert.ok(!JSON.stringify(onDisk).includes(FAKE_OPENAI_KEY), "disk copy is redacted too");
+    store.close();
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -178,6 +180,7 @@ async function startServer(options: { memoryDir?: string } = {}) {
       await worker.stop();
       hub.close();
       store.close();
+      captures.close();
       await rm(fixture.directory, { recursive: true, force: true });
       await rm(directory, { recursive: true, force: true });
     },

@@ -5,15 +5,6 @@ import { DatabaseSync } from "node:sqlite";
 import { stmtCache, type PreparedStatement } from "../../sqlite.js";
 import { requireText as sharedRequireText } from "../../records.js";
 
-/**
- * Persistent trigger rules for the two-level inbox.
- *
- * The user configures rules in natural language through the main agent; this store keeps them in
- * SQLite so a restart cannot drop automation. `matchRules` is deliberately deterministic — exact
- * event-kind plus attribute equality — because the inbox's fast path must never depend on a model
- * call to decide whether a worker wakes up.
- */
-
 export type TriggerDeliveryMode = "notify" | "summary" | "silent_if_empty";
 
 export const TRIGGER_RULES_SCHEMA_SQL: readonly string[] = [
@@ -40,7 +31,6 @@ export type TriggerRule = {
   readonly name: string;
   readonly enabled: boolean;
   readonly eventKind: string;
-  /** Flat attribute equalities an event must satisfy for this rule to fire. */
   readonly sourceFilter: Readonly<Record<string, string>>;
   readonly objectiveTemplate: string;
   readonly allowedTools: readonly string[];
@@ -66,7 +56,6 @@ export type CreateTriggerRuleInput = {
 
 export type UpdateTriggerRuleInput = Partial<Omit<CreateTriggerRuleInput, "ruleId">>;
 
-/** A normalized inbox event; `attributes` carries the flat fields the filter matches against. */
 export type TriggerEvent = {
   readonly kind: string;
   readonly source?: string;
@@ -113,8 +102,6 @@ function parseFilter(json: string): Record<string, string> {
   try {
     const parsed: unknown = JSON.parse(json);
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    // Null-prototype record: a stored "__proto__" key must stay an ordinary own property instead
-    // of silently mutating the map's prototype.
     const out: Record<string, string> = Object.create(null) as Record<string, string>;
     for (const [key, value] of Object.entries(parsed)) {
       if (typeof value === "string") out[key] = value;
@@ -190,7 +177,6 @@ function validateDeliveryMode(mode: TriggerDeliveryMode | undefined): TriggerDel
 
 export class SqliteTriggerRuleStore {
   readonly #db: DatabaseSync;
-  /** kind → enabled rules, in `listRules` order. Rebuilt lazily; cleared on every write. */
   #enabledByKind: Map<string, TriggerRule[]> | null = null;
 
   constructor(path: string) {
@@ -316,11 +302,6 @@ export class SqliteTriggerRuleStore {
     return Number(changes.changes) > 0;
   }
 
-  /**
-   * Deterministic matcher for the inbox fast path: a rule fires when it is enabled, its event kind
-   * equals the event's, and every `sourceFilter` entry equals the event's attribute of the same
-   * key (`source` also resolves the top-level `event.source`).
-   */
   matchRules(event: TriggerEvent): readonly TriggerRule[] {
     if (typeof event.kind !== "string" || event.kind.length === 0) return [];
     const candidates = this.#enabledIndex().get(event.kind);
@@ -333,7 +314,6 @@ export class SqliteTriggerRuleStore {
     );
   }
 
-  /** Enabled rules bucketed by event kind, same order as `listRules`; rebuilt after any write. */
   #enabledIndex(): ReadonlyMap<string, readonly TriggerRule[]> {
     if (this.#enabledByKind === null) {
       const index = new Map<string, TriggerRule[]>();

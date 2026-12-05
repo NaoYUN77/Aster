@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { redactCapture } from "../src/evals/capture-store.js";
+import { extractShellWriteTargets, isSafeReadOnlyShellCommand } from "../src/approvals/policy.js";
+import { EvalCaptureStore, redactCapture } from "../src/evals/capture-store.js";
 import { WebRequestStore } from "../src/http/store.js";
 import { SseEventStore } from "../src/http/event-store.js";
 import { SqliteTriggerRuleStore } from "../src/runtime/oneshot/trigger-rules.js";
+import { UsageLedger } from "../src/usage/ledger.js";
+import { loadCapturesFromDir } from "../evals/import-captures.js";
 
 // Regression coverage for the perf/polish pass: __proto__ key handling in JSON-object
 // rebuilds, idempotent enqueue/claim semantics after the single-statement rewrite, and
@@ -128,4 +135,143 @@ test("SseEventStore.after filters resolved approvals and credentials on replay",
   } finally {
     store.close();
   }
+});
+
+// ------------------------------------------------------------ pass-3 regressions
+
+test("shell analysis cache hands out copies, survives eviction, and keeps identical verdicts", () => {
+  const first = extractShellWriteTargets("echo x >/tmp/cached-target");
+  first.push("POLLUTED");
+  assert.deepEqual(
+    extractShellWriteTargets("echo x >/tmp/cached-target"),
+    ["/tmp/cached-target"],
+    "mutating a returned array must not poison the cached analysis",
+  );
+  // Push the command past the 512-entry FIFO bound, then re-check both verdicts.
+  for (let i = 0; i < 600; i++) {
+    assert.equal(isSafeReadOnlyShellCommand(`echo unique_marker_${i}`), true);
+  }
+  assert.equal(isSafeReadOnlyShellCommand("echo x >/tmp/cached-target"), false);
+  assert.deepEqual(extractShellWriteTargets("echo x >/tmp/cached-target"), ["/tmp/cached-target"]);
+});
+
+test("UsageLedger caches default-now summaries and invalidates them on every write", () => {
+  const ledger = new UsageLedger({ dbPath: ":memory:", timezone: "UTC" });
+  const input = {
+    provider: "p",
+    modelId: "m",
+    inputTokens: 100,
+    outputTokens: 10,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+  } as const;
+  try {
+    ledger.record({ ...input, source: "main", totalTokens: 110 });
+    const first = ledger.querySummary("7d");
+    assert.equal(first.totals.calls, 1);
+    assert.equal(ledger.querySummary("7d"), first, "the same key serves the cached response");
+
+    ledger.record({ ...input, source: "subagent", totalTokens: 15 });
+    const second = ledger.querySummary("7d");
+    assert.equal(second.totals.calls, 2, "record() invalidates the cached summary");
+
+    ledger.setDailyTokenBudget(1_000);
+    assert.equal(ledger.querySummary("7d").budget.dailyTokenBudget, 1_000, "budget writes invalidate");
+
+    ledger.resetMainContext();
+    assert.equal(ledger.querySummary("7d").contextOccupancy.usedTokens, 0, "context reset invalidates");
+
+    // An explicit `now` bypasses the cache and always sees the raw state.
+    assert.equal(ledger.querySummary("7d", { now: Date.now() }).totals.calls, 2);
+    ledger.record({ ...input, source: "main", totalTokens: 5 });
+    assert.equal(ledger.querySummary("7d", { now: Date.now() }).totals.calls, 3);
+  } finally {
+    ledger.close();
+  }
+});
+
+test("EvalCaptureStore writes captures.sqlite and one-shot imports the legacy .json layout", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "aster-evalcap-sqlite-"));
+  try {
+    const capDir = join(dir, "eval-captures");
+    await mkdir(capDir, { recursive: true });
+    // One capture written by the old per-file layout, plus a corrupt stray that must be skipped.
+    await writeFile(
+      join(capDir, "cap_legacy01.json"),
+      `${JSON.stringify({ id: "cap_legacy01", verdict: "bad", capturedAt: "2026-01-01T00:00:00.000Z", note: "from the json era" })}\n`,
+    );
+    await writeFile(join(capDir, "corrupt.json"), "{not json");
+
+    const store = new EvalCaptureStore(dir);
+    const fresh = await store.save({ verdict: "good", note: "fresh" });
+    assert.ok(existsSync(join(capDir, "captures.sqlite")), "captures land in the sqlite file");
+    assert.deepEqual(
+      (await store.list()).map((r) => r.id),
+      [fresh.id, "cap_legacy01"],
+      "newest first, legacy capture imported once",
+    );
+    assert.equal((await store.get("cap_legacy01"))?.note, "from the json era");
+    store.close();
+
+    const reopened = new EvalCaptureStore(dir);
+    assert.equal((await reopened.list()).length, 2, "sqlite rows persist across reopen");
+    assert.equal(await reopened.remove("cap_legacy01"), true);
+    assert.equal((await reopened.list()).length, 1);
+    reopened.close();
+
+    // The --from-dir importer sees sqlite rows and the loose legacy file, deduped by id.
+    const imported = await loadCapturesFromDir(capDir);
+    assert.deepEqual(
+      imported.map((r) => r.id).sort(),
+      [fresh.id, "cap_legacy01"].sort(),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the trace seam never loads OTel/Langfuse statically and no-ops until a runtime registers", async () => {
+  const hookSrc = await readFile(new URL("../src/trace-hook.ts", import.meta.url), "utf8");
+  assert.equal(
+    /^import\s+(?!type\b).*from\s+["']@(opentelemetry|langfuse)/m.test(hookSrc),
+    false,
+    "trace-hook.ts must not statically import the OTel/Langfuse SDK",
+  );
+  for (const file of ["agent.ts", "tools.ts", "loop-guard.ts"]) {
+    const src = await readFile(new URL(`../src/${file}`, import.meta.url), "utf8");
+    assert.equal(/from\s+["']\.\/trace\.js["']/.test(src), false, `${file} must use ./trace-hook.js`);
+  }
+  const mainSrc = await readFile(new URL("../src/main.ts", import.meta.url), "utf8");
+  assert.equal(/import\s*\{[^}]*startTrace/.test(mainSrc), false, "main.ts must not statically import startTrace");
+  assert.ok(mainSrc.includes('await import("./trace.js")'), "main.ts lazy-loads trace.js only when enabled");
+
+  const runWebSrc = await readFile(new URL("../src/http/run-web.ts", import.meta.url), "utf8");
+  assert.equal(
+    /^import\s+(?!type\b)[^;]*from\s+["']\.\.\/connectors\//m.test(runWebSrc),
+    false,
+    "run-web.ts must not statically import the connector stack",
+  );
+  assert.ok(
+    runWebSrc.includes('await import("../connectors/index.js")'),
+    "run-web.ts lazy-loads connectors only when enabled",
+  );
+
+  const hook = await import("../src/trace-hook.js");
+  assert.equal(hook.beginRequest({ conversationId: 4242 }), undefined, "no runtime -> no-op");
+  const calls: string[] = [];
+  hook.setActiveTraceRuntime({
+    beginRequest: () => {
+      calls.push("begin");
+      return undefined;
+    },
+    requestFor: () => undefined,
+    recordGeneration: () => calls.push("gen"),
+    beginToolExecution: () => undefined,
+    recordLoopGuard: () => calls.push("guard"),
+    close: async () => {},
+  });
+  hook.beginRequest({ conversationId: 4242 });
+  assert.deepEqual(calls, ["begin"], "an installed runtime receives the dispatch");
+  hook.setActiveTraceRuntime(undefined);
+  assert.equal(hook.beginRequest({ conversationId: 4242 }), undefined, "uninstalled -> no-op again");
 });

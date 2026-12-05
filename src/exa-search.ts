@@ -14,17 +14,12 @@ import {
 } from "./web-http-shared.js";
 
 const EXA_SEARCH_URL = "https://api.exa.ai/search";
-/**
- * The public base price covers up to 10 results; every result above that is billed separately, so
- * the tool never asks for more.
- */
 const MAX_RESULTS = 10;
 const DEFAULT_MAX_RESULTS = 5;
 const MAX_QUERY_CHARS = 128;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 const MAX_OUTPUT_BYTES = 24 * 1024;
 const DEFAULT_TIMEOUT_MS = 20_000;
-/** Exa's balanced default: it may fetch page content at query time, which highlights need. */
 const SEARCH_TYPE = "auto";
 const SNIPPET_JOINER = " … ";
 
@@ -41,7 +36,6 @@ export type ExaSearchResult = {
   readonly publishedAt: string | null;
 };
 
-/** How the results were produced, written by the provider to be shown to a model. */
 export type ExaSearchNotice = {
   readonly code: string;
   readonly message: string;
@@ -95,7 +89,6 @@ type ExaSearchOptions = {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly fetch?: typeof fetch;
-  /** Tests replace the provider endpoint without making it a deployment setting. */
   readonly endpoint?: string;
 };
 
@@ -113,7 +106,6 @@ const errors: UpstreamErrors<ExaSearchError> = {
     status,
     (code, message, retryable) => new ExaSearchError(code as ExaSearchErrorCode, message, retryable),
     "Exa search",
-    // Vendor meanings: 402 out of credits or over a spending budget; 403 a blocked team.
     (code) => code === 402
       ? new ExaSearchError("PROVIDER_BALANCE_REQUIRED", "Exa search account credits are exhausted.")
       : undefined,
@@ -154,8 +146,6 @@ export async function searchExa(input: unknown, options: ExaSearchOptions = {}):
 }
 
 function normalizeResponse(value: unknown, query: string, maxResults: number): ExaSearchOutput {
-  // A synthesis search answers with prose instead of a result list; this tool only asks for
-  // `type:"auto"`, so a response without `results` is not the answer it requested.
   if (!isRecord(value) || !Array.isArray(value.results)) throw errors.protocol();
   const results = value.results.slice(0, maxResults).map((candidate, index): ExaSearchResult => {
     if (!isRecord(candidate)) throw errors.protocol();
@@ -171,10 +161,6 @@ function normalizeResponse(value: unknown, query: string, maxResults: number): E
   return { ok: true, provider: "exa", query, results, notices: notices(value.notices) };
 }
 
-/**
- * Snippets come from the provider's highlights, which it picks per page; the tool asks for no other
- * content, so a result without them is a normal result with no snippet.
- */
 function highlights(value: unknown): string | undefined {
   if (value === undefined) return "";
   if (!Array.isArray(value)) return undefined;
@@ -187,12 +173,6 @@ function highlights(value: unknown): string | undefined {
   return texts.join(SNIPPET_JOINER);
 }
 
-/**
- * Notices describe how the results were produced — for example that query restrictions matched
- * nothing and were relaxed — so they belong with the results the model reads. An empty or absent
- * code or message says less but is still a notice the provider chose to send, so it normalizes to
- * `""` instead of failing a response whose results are intact.
- */
 function notices(value: unknown): ExaSearchNotice[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) throw errors.protocol();
@@ -205,10 +185,6 @@ function notices(value: unknown): ExaSearchNotice[] {
   });
 }
 
-/**
- * Exa documents `YYYY-MM-DDTHH:mm:ss.sssZ`; a zero offset is accepted too and everything normalizes
- * to UTC. Absent, null and empty dates stay unknown instead of becoming an invented time.
- */
 function publishedDate(value: unknown): string | null | undefined {
   if (value === undefined || value === null || value === "") return null;
   if (typeof value !== "string" || hasUnpairedSurrogate(value)) return undefined;

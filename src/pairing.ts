@@ -1,25 +1,14 @@
-/**
- * EasyTier pairing bootstrap (spec 02): the server is its own relay node. On first start we
- * generate a high-entropy network name + secret, persist them in the data volume, emit the
- * easytier sidecar's config file next to them, and print the pairing link plus a terminal QR so
- * `docker compose logs` is all a fresh operator needs.
- */
 import { createHash, randomBytes } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-// no type declarations ship with qrcode-terminal; it is a tiny two-function module.
 import { createRequire } from "node:module";
-const qrcode = createRequire(import.meta.url)("qrcode-terminal") as {
-  generate(text: string, opts: { small: boolean }, cb: (out: string) => void): void;
-};
+const require_ = createRequire(import.meta.url);
 
 export interface PairingInfo {
   networkName: string;
   networkSecret: string;
-  /** Public URL clients dial, e.g. tcp://vps.example.com:11010 — the server is its own relay. */
   peerUrl: string;
-  /** Virtual IP of the server node inside the EasyTier network. */
   targetVirtualIp: string;
   targetPort: number;
   link: string;
@@ -30,7 +19,6 @@ function randomToken(bytes: number): string {
 }
 
 export function loadOrCreatePairing(dataDir: string, env: NodeJS.ProcessEnv = process.env): PairingInfo | null {
-  // Opt-out: operators who do not want the embedded network (pure loopback setups) skip everything.
   if (env.ASTER_NET_DISABLE === "1") return null;
   const file = join(dataDir, "pairing.json");
   let networkName = env.ASTER_NET_NAME?.trim() ?? "";
@@ -41,7 +29,7 @@ export function loadOrCreatePairing(dataDir: string, env: NodeJS.ProcessEnv = pr
         const saved = JSON.parse(readFileSync(file, "utf8")) as { networkName?: string; networkSecret?: string };
         networkName = networkName || saved.networkName || "";
         networkSecret = networkSecret || saved.networkSecret || "";
-      } catch { /* regenerate below */ }
+      } catch {  }
     }
   }
   if (networkName === "") networkName = `aster-${randomToken(9)}`;
@@ -51,12 +39,8 @@ export function loadOrCreatePairing(dataDir: string, env: NodeJS.ProcessEnv = pr
 
   const targetVirtualIp = env.ASTER_NET_VIRTUAL_IP?.trim() || "10.144.144.1";
   const targetPort = Number(env.WEB_PORT ?? "8787") || 8787;
-  // The public listener clients dial. Defaults to the documented easytier port on the host's
-  // primary address; operators behind NAT or on multi-homed hosts set it explicitly.
   let peerUrl = env.ASTER_NET_PEER_URL?.trim() || "";
   if (peerUrl === "") {
-    // Best-effort default: on a typical VPS the primary interface IS the public address, so the
-    // link works out of the box; NATed/multi-homed hosts override with ASTER_NET_PEER_URL.
     const candidate = firstPublicIpv4();
     if (candidate !== null) peerUrl = `tcp://${candidate}:11010`;
   }
@@ -66,10 +50,7 @@ export function loadOrCreatePairing(dataDir: string, env: NodeJS.ProcessEnv = pr
   return { networkName, networkSecret, peerUrl, targetVirtualIp, targetPort, link };
 }
 
-/** Render the easytier-core server-side config consumed by the compose sidecar. */
 export function renderEasytierServerConfig(info: PairingInfo): string {
-  // Verified against easytier-core v2.6.4: identity keys live under [network_identity]; flat
-  // keys are silently ignored (the node falls back to network "default" with no secret).
   return [
     `ipv4 = "${info.targetVirtualIp}/24"`,
     `listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]`,
@@ -82,9 +63,6 @@ export function renderEasytierServerConfig(info: PairingInfo): string {
   ].join("\n") + "\n";
 }
 
-/** Write the sidecar config into the shared config root (the dedicated easytier volume mount
- *  in compose, or the data dir in local development). The file is a regenerable copy — the
- *  durable source of truth is pairing.json in the data volume. */
 export function writeEasytierServerConfig(configRoot: string, info: PairingInfo): string {
   const dir = join(configRoot, "easytier");
   mkdirSync(dir, { recursive: true });
@@ -97,6 +75,9 @@ export function printPairingBanner(info: PairingInfo, log: (line: string) => voi
   log("┌─ Aster pairing ─────────────────────────────");
   log("│ scan or paste this link in any client:");
   log(`│ ${info.link}`);
+  const qrcode = require_("qrcode-terminal") as {
+    generate(text: string, opts: { small: boolean }, cb: (out: string) => void): void;
+  };
   qrcode.generate(info.link, { small: true }, (out) => {
     for (const line of out.split("\n")) if (line.trim() !== "") log(`│ ${line}`);
   });
@@ -121,7 +102,6 @@ function firstPublicIpv4(): string | null {
   return candidates.length === 1 ? candidates[0]! : null;
 }
 
-/** Stable fingerprint for tests and logs — never exposes the secret itself. */
 export function networkFingerprint(info: PairingInfo): string {
   return createHash("sha256").update(`${info.networkName}:${info.networkSecret}`).digest("hex").slice(0, 12);
 }

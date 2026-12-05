@@ -21,7 +21,6 @@ export type OAuthProvider = (typeof OAUTH_PROVIDERS)[number];
 export const CONNECTOR_PROVIDERS = [...OAUTH_PROVIDERS, "mcp_stdio"] as const;
 export type ConnectorProvider = (typeof CONNECTOR_PROVIDERS)[number];
 
-/** Providers whose tokens are obtained through a browser OAuth flow (everything except stdio). */
 export function isOAuthProvider(value: unknown): value is OAuthProvider {
   return typeof value === "string" && (OAUTH_PROVIDERS as readonly string[]).includes(value);
 }
@@ -41,7 +40,6 @@ export type ConnectorConnection = {
   readonly slug: string;
   readonly ownerId: string;
   readonly status: ConnectorStatus;
-  /** Account label shown in the UI (GitHub login, Gmail address); never a token. */
   readonly accountLabel: string | null;
   readonly scopes: readonly string[];
   readonly createdAt: string;
@@ -69,10 +67,6 @@ const SLUG = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 
 type DefinitionEntry = ConnectorDefinition & { readonly writeTools: readonly string[] };
 
-/**
- * Read and write tools per provider. Deliberately no delete tools: removing mail, files, events
- * or issues is irreversible and needs its own confirmed flow, not a model-selected call.
- */
 const DEFINITIONS: readonly DefinitionEntry[] = [
   {
     provider: "github",
@@ -89,7 +83,6 @@ const DEFINITIONS: readonly DefinitionEntry[] = [
     provider: "gmail",
     displayName: "Gmail",
     transport: "oauth",
-    // gmail.modify covers archive/read/labels; gmail.send covers sending. Never mail.google.com.
     defaultScopes: [
       "https://www.googleapis.com/auth/gmail.modify",
       "https://www.googleapis.com/auth/gmail.send",
@@ -126,8 +119,6 @@ const DEFINITIONS: readonly DefinitionEntry[] = [
     provider: "notion",
     displayName: "Notion",
     transport: "oauth",
-    // Notion has no OAuth scope parameter; Insert content / Update content are chosen in the
-    // integration settings, not in the authorization request.
     defaultScopes: [],
     tools: [
       "connector_notion_search", "connector_notion_get_page",
@@ -150,7 +141,6 @@ const DEFINITIONS: readonly DefinitionEntry[] = [
     provider: "google_drive",
     displayName: "Google Drive",
     transport: "oauth",
-    // drive.file only reaches files Aster created or the user explicitly opened with Aster.
     defaultScopes: ["openid", "email", "https://www.googleapis.com/auth/drive.file"],
     tools: [
       "connector_google_drive_search_files", "connector_google_drive_get_file",
@@ -181,7 +171,6 @@ const DEFINITIONS: readonly DefinitionEntry[] = [
     provider: "slack",
     displayName: "Slack",
     transport: "oauth",
-    // User-token scopes: `user_scope` on the authorize request, applied to authed_user.
     defaultScopes: [
       "channels:read", "channels:history", "groups:read", "groups:history",
       "im:read", "im:history", "mpim:read", "mpim:history",
@@ -238,10 +227,6 @@ const DEFINITIONS: readonly DefinitionEntry[] = [
 
 const WRITE_TOOLS = new Set(DEFINITIONS.flatMap((definition) => definition.writeTools));
 
-/**
- * Per-connection metadata only: enforcement happens in the tool registry, where
- * `src/connectors/tools.ts` marks exactly these names as `authz: write`.
- */
 function writeAuthz(tool: string): "read" | "write" {
   return WRITE_TOOLS.has(tool) ? "write" : "read";
 }
@@ -283,11 +268,6 @@ function parseStringArray(raw: string): string[] {
   }
 }
 
-/**
- * Connector state for one owner. A connection is identified by its generated id everywhere, and by
- * `slug` only inside one owner's UI, so two providers (or two accounts of the same provider) can
- * coexist without using a server/tool name as identity. Credentials are opaque ciphertext here.
- */
 export class ConnectorStore {
   readonly #db: DatabaseSync;
   readonly #now: () => Date;
@@ -362,8 +342,6 @@ export class ConnectorStore {
       CREATE INDEX IF NOT EXISTS credentials_connection ON credentials(connection_id);
     `);
     const createdAt = this.#now().toISOString();
-    // Upsert, not INSERT OR IGNORE: an existing database must pick up newly added providers (for
-    // example outlook/linear) and any corrected tool list without being deleted.
     const insert = this.#db.prepare(`INSERT INTO connector_definitions
       (provider, display_name, transport, default_scopes, tools, created_at) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(provider) DO UPDATE SET display_name = excluded.display_name,
@@ -378,13 +356,9 @@ export class ConnectorStore {
         createdAt,
       );
     }
-    // Existing connections predate newly added tools (for example the write tools) and would
-    // otherwise never get a tool_scopes row. Insert missing rows and correct authz without
-    // touching `enabled`, so an admin's toggle survives.
     this.syncToolScopes();
   }
 
-  /** Adds rows for tools introduced after a connection was created; safe to run on every boot. */
   private syncToolScopes(): void {
     const rows = this.#db.prepare("SELECT id, provider FROM connections").all() as { id: string; provider: string }[];
     const scope = this.#db.prepare(`INSERT INTO tool_scopes (connection_id, tool_name, authz, enabled)
@@ -433,7 +407,6 @@ export class ConnectorStore {
     return row === undefined ? undefined : connection(row);
   }
 
-  /** Creates a connection row and its tool scopes. Repeating the same slug is not a duplicate. */
   create(input: { readonly ownerId: string; readonly provider: ConnectorProvider; readonly slug: string }): {
     readonly connection: ConnectorConnection;
     readonly created: boolean;
@@ -463,14 +436,12 @@ export class ConnectorStore {
     });
   }
 
-  /** A local stdio connector is enabled immediately but starts with the next process boot. */
   #requireSlug(slug: string): void {
     if (!SLUG.test(slug)) {
       throw new ConnectorError("CONNECTOR_INVALID_SLUG", "slug must be 1-48 characters of lowercase letters, digits, '-' or '_'");
     }
   }
 
-  /** The stored connection `slug` already owns, or a conflict when another provider claimed it. */
   #slugOwner(ownerId: string, slug: string, provider: ConnectorProvider | "mcp_stdio"): ConnectorConnection | undefined {
     const existing = this.get(ownerId, slug);
     if (existing !== undefined && existing.provider !== provider) {
@@ -520,7 +491,6 @@ export class ConnectorStore {
           cwd: value.cwd,
         });
       } catch {
-        // A malformed row is skipped; it must not prevent the web adapter from starting.
       }
     }
     return configs;
@@ -538,11 +508,6 @@ export class ConnectorStore {
     });
   }
 
-  /**
-   * Revoke one connection: drop its encrypted credential and mark it `revoked` in one transaction,
-   * so a crash cannot leave a row claiming `connected` without a token. Keeps the row and its tool
-   * scopes so re-authorizing the same slug works and the audit trail survives.
-   */
   disconnect(id: string): boolean {
     return withTransaction(this.#db, () => {
       const row = this.getById(id);
@@ -587,7 +552,6 @@ export class ConnectorStore {
     this.audit(connectionId, "credential.deleted");
   }
 
-  /** Every OAuth credential still held locally, for the one-shot migration to the broker. */
   credentialRows(): { readonly connection: ConnectorConnection; readonly ciphertext: string }[] {
     const rows = this.#db.prepare(
       `SELECT c.*, cr.ciphertext AS credential_ciphertext
@@ -597,7 +561,6 @@ export class ConnectorStore {
     return rows.map((row) => ({ connection: connection(row), ciphertext: row.credential_ciphertext }));
   }
 
-  /** Removes a credential after it was copied elsewhere; the connection row and status stay. */
   clearCredential(connectionId: string): boolean {
     const changed = this.#db.prepare("DELETE FROM credentials WHERE connection_id = ?").run(connectionId);
     if (changed.changes > 0) this.audit(connectionId, "credential.migrated");
@@ -614,7 +577,6 @@ export class ConnectorStore {
     this.audit(session.connectionId, "oauth.session_created");
   }
 
-  /** One-time consumption: a replayed callback (or a second tab) cannot exchange the code again. */
   consumeOAuthSession(state: string): OAuthSession | undefined {
     return withTransaction(this.#db, () => {
       const row = this.#db.prepare("SELECT * FROM oauth_sessions WHERE state = ?").get(state) as {

@@ -6,15 +6,6 @@ import type { SourceMode, WatchDeliveryMode, WatchKind, WatchersConfig } from ".
 import { parseGithubTarget } from "./github.js";
 import { WatchError, watchReasonCode, type WatchRuntimeStore } from "./store.js";
 
-/**
- * Model-facing watcher tools.
- *
- * The model names *what* to watch; the host owns *where the message goes*. A tool call can only
- * create, list or stop watchers for the conversation the harness reported, and the destination is
- * read from the watcher row at delivery time — never from an argument. Targets are parsed here, not
- * fetched here, so a malformed or private address is refused before a source row exists.
- */
-
 const WATCH_KINDS: readonly WatchKind[] = ["github_run", "github_pr", "github_events", "feed", "x"];
 const WATCH_DELIVERY_MODES: readonly WatchDeliveryMode[] = ["triage", "direct"];
 const MAX_TARGET_CHARS = 2_048;
@@ -23,11 +14,8 @@ const MAX_TRIAGE_PROMPT_CHARS = 1_000;
 
 export type WatchToolOptions = {
   readonly config: WatchersConfig;
-  /** Host-resolved conversation; defaults to the harness's conversation id. */
   readonly chatId?: string;
-  /** Host-resolved thread anchor. Never a tool parameter. */
   readonly threadTs?: string;
-  /** Optional host callback for `watch_digest(action="flush")` to immediately deliver queued digest items. */
   readonly flushDigest?: (chatId: string, signal?: AbortSignal) => Promise<{ readonly count: number; readonly text: string }>;
 };
 
@@ -47,7 +35,6 @@ function toolFailure(error: unknown): ToolExecutionResult {
 
 const attempt = (fn: () => Promise<ToolExecutionResult> | ToolExecutionResult) => toolAttempt(toolFailure, fn);
 
-/** A public HTTP(S) URL without credentials, port or local name; DNS is resolved only at fetch time. */
 export function parseFeedTarget(raw: string): string {
   const value = raw.trim();
   if (value === "" || value.length > MAX_TARGET_CHARS) throw new WatchError("WATCH_TARGET_INVALID", "target must be a URL");

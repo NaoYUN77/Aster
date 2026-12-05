@@ -20,17 +20,6 @@ import {
 } from "./protocol.js";
 import { requireText as sharedRequireText } from "../records.js";
 
-/**
- * Durable state for watchers.
- *
- * The scheduler is not the source of truth: every claim is a conditional update inside one immediate
- * transaction, so a slow tick, a restart, or a second process that opened the same file cannot send
- * the same event twice. A source that has never completed a successful check (`last_check_at IS
- * NULL`) is in baseline mode: events are recorded as *seen* but never queued, which is what keeps a
- * newly created watcher — or one recovering from its first failure — from replaying history. Delivery
- * is an outbox, so the same message is produced once whether the event arrived by webhook or polling.
- */
-
 export class WatchError extends Error {
   constructor(readonly code: WatchReasonCode, message: string) {
     super(message);
@@ -38,7 +27,6 @@ export class WatchError extends Error {
   }
 }
 
-/** Any error carrying a reason code this feature understands, or the store fallback. */
 export function watchReasonCode(error: unknown): WatchReasonCode {
   if (error instanceof WatchError) return error.code;
   if (error !== null && typeof error === "object" && "code" in error) {
@@ -136,12 +124,7 @@ const OUTBOX_COLUMNS = `id, watcher_id AS watcherId, event_id AS eventId, chat_i
   thread_ts AS threadTs, text, status, attempts, created_at AS createdAt,
   triage_action AS triageAction, triage_reason AS triageReason, triage_urgent AS triageUrgent`;
 
-/**
- * The runtime's store surface: the protocol's interface plus the operations the scheduler and the
- * delivery loop need but that are not part of the seam between the two halves.
- */
 export interface WatchRuntimeStore extends WatchStore {
-  /** A conditional GET proved reachability without changing the failure state. */
   unchanged(sourceId: number, state: SourceState, now: string, nextCheckAt: string): void;
   getWatcher(id: number): WatcherRow | undefined;
   eventFacts(eventId: number): Readonly<Record<string, string | number | boolean>>;
@@ -168,7 +151,6 @@ export interface WatchRuntimeStore extends WatchStore {
   setMeta(key: string, value: string): void;
 }
 
-/** Lease for a claim: long enough for one fetch, short enough that a crash is retried soon. */
 const CLAIM_LEASE_SECONDS = 120;
 
 export class SqliteWatchStore implements WatchRuntimeStore {
@@ -177,7 +159,6 @@ export class SqliteWatchStore implements WatchRuntimeStore {
   constructor(path: string, options: { readonly readOnly?: boolean } = {}) {
     this.#db = new DatabaseSync(path, options.readOnly === true ? { readOnly: true } : {});
     if (options.readOnly === true) {
-      // The operator CLI never migrates or writes; it only needs a consistent view.
       this.#db.exec("PRAGMA busy_timeout = 5000");
       return;
     }
@@ -233,7 +214,6 @@ export class SqliteWatchStore implements WatchRuntimeStore {
         chatId, input.threadTs ?? null, input.kind, target, label, deliveryMode, triagePrompt, now,
       );
       const watcherId = Number(inserted.lastInsertRowid);
-      // A poll source is due immediately; a push source's first reconcile is its baseline.
       const due = input.mode === "poll" ? now : null;
       const reconcile = input.mode === "push" ? now : null;
       const source = this.#db.prepare(`INSERT INTO sources
@@ -252,7 +232,6 @@ export class SqliteWatchStore implements WatchRuntimeStore {
     return rows.map((row) => ({ ...watcherRow(row), source: sourceRow(row) }));
   }
 
-  /** Operator view, including stopped rows and the source they own. */
   listAll(limit = 200): readonly (WatcherRow & { readonly source: SourceRow })[] {
     const rows = this.#db.prepare(`SELECT ${WATCHER_COLUMNS}, ${SOURCE_COLUMNS}
       FROM watchers w JOIN sources s ON s.watcher_id = w.id
@@ -261,7 +240,6 @@ export class SqliteWatchStore implements WatchRuntimeStore {
     return rows.map((row) => ({ ...watcherRow(row), source: sourceRow(row) }));
   }
 
-  /** Live watcher count for a chat; the tool layer applies `maxActive` with this. */
   liveCount(chatId: string): number {
     return Number((this.#db.prepare(
       "SELECT COUNT(*) AS n FROM watchers WHERE chat_id = ? AND status IN ('active', 'paused')",
@@ -306,8 +284,6 @@ export class SqliteWatchStore implements WatchRuntimeStore {
       const source = this.#requireSource(sourceId);
       const watcher = this.#watcherRow(source.watcherId);
       if (watcher === undefined) throw new WatchError("WATCH_STORE_ERROR", "watch source was not found");
-      // `last_check_at` is written only on success, so a failed first check keeps the source in
-      // baseline mode and its recovery cannot replay history.
       const baseline = source.lastCheckAt === null;
       let added = 0;
       for (const event of result.events) {
@@ -329,10 +305,6 @@ export class SqliteWatchStore implements WatchRuntimeStore {
     });
   }
 
-  /**
-   * A conditional GET answered 304. It proves the source is reachable but carries no change, so it
-   * must not clear a failure counter or a backoff that was already earned.
-   */
   unchanged(sourceId: number, state: SourceState, now: string, nextCheckAt: string): void {
     const at = iso(now);
     const next = iso(nextCheckAt);
@@ -438,7 +410,6 @@ export class SqliteWatchStore implements WatchRuntimeStore {
     });
   }
 
-  /** Sources of one mode, used by the relay to route deliveries and by reconcile to enumerate. */
   sources(mode: SourceMode): readonly SourceRow[] {
     return (this.#db.prepare(`SELECT ${SOURCE_COLUMNS}
       FROM sources s JOIN watchers w ON w.id = s.watcher_id
@@ -446,7 +417,6 @@ export class SqliteWatchStore implements WatchRuntimeStore {
       ORDER BY s.id`).all(mode) as Record<string, unknown>[]).map(sourceRow);
   }
 
-  /** The shared relay cursor. Every push source carries it, so any missing value means a baseline pull. */
   relayCursor(): string | null {
     const rows = this.#db.prepare("SELECT cursor FROM sources WHERE mode = 'push' AND status != 'stopped'")
       .all() as { cursor: string | null }[];
@@ -456,17 +426,12 @@ export class SqliteWatchStore implements WatchRuntimeStore {
     return String(Math.min(...values));
   }
 
-  /**
-   * The relay consumed deliveries through `cursor`. Recording it on every push source keeps the
-   * shared cursor one value, and a successful pull also clears failures the last check left behind.
-   */
   advanceRelay(cursor: string, now: string): void {
     const at = iso(now);
     this.#db.prepare(`UPDATE sources SET cursor = ?, last_check_at = ?, failures = 0, last_error = NULL,
       status = CASE WHEN status = 'stopped' THEN status ELSE 'active' END WHERE mode = 'push'`).run(cursor, at);
   }
 
-  /** A cursor gap means deliveries were lost; the next pull starts from the relay tail and reconcile fills in. */
   resetRelayCursor(): void {
     this.#db.prepare("UPDATE sources SET cursor = NULL WHERE mode = 'push' AND status != 'stopped'").run();
   }
@@ -610,7 +575,6 @@ export class SqliteWatchStore implements WatchRuntimeStore {
       JSON.stringify(event.facts),
     );
     if (inserted.changes !== 1) return false;
-    // Baseline: the key is remembered so it cannot be delivered later, but nothing is queued.
     if (baseline) return true;
     const text = event.text.length > MAX_TEXT_CHARS ? event.text.slice(0, MAX_TEXT_CHARS) : event.text;
     this.#db.prepare(`INSERT INTO outbox

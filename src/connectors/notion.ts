@@ -25,7 +25,6 @@ export type NotionPage = NotionSearchHit & {
   readonly truncated: boolean;
 };
 
-/** Notion client: search, page reads, page creation and block appends. Nothing here deletes or archives. */
 export class NotionClient {
   readonly #api: ConnectorApi;
 
@@ -69,7 +68,6 @@ export class NotionClient {
     };
   }
 
-  /** Walks up to three pages of block children and flattens their plain text. */
   async #pageContent(token: string, id: string): Promise<string> {
     const lines: string[] = [];
     let cursor: string | undefined;
@@ -90,10 +88,6 @@ export class NotionClient {
     return lines.join("\n");
   }
 
-  /**
-   * Creates a page under a parent page or database. The parent kind and, for databases, the title
-   * property are discovered from the API; the caller never supplies raw property payloads.
-   */
   async createPage(
     token: string,
     input: { readonly parentId: string; readonly title: string; readonly content?: string },
@@ -118,7 +112,6 @@ export class NotionClient {
     };
   }
 
-  /** Appends plain paragraphs to a page or block. Each request is capped at 100 blocks. */
   async appendBlocks(
     token: string,
     input: { readonly pageId: string; readonly content: string },
@@ -135,10 +128,6 @@ export class NotionClient {
     return { pageId, blocksAdded: body.results.length };
   }
 
-  /**
-   * Probes databases first, then pages. Notion answers a wrong-kind id either 404 or 400, so a
-   * failed probe is not fatal; auth and scope failures still propagate.
-   */
   async #parentOf(token: string, id: string): Promise<{ readonly type: "database_id" | "page_id"; readonly titleProperty: string }> {
     const database = await this.#probe(token, `/databases/${id}`);
     if (isRecord(database) && database.object === "database" && isRecord(database.properties)) {
@@ -166,7 +155,6 @@ function richTextOf(text: string): unknown[] {
   return [{ type: "text", text: { content: text } }];
 }
 
-/** Notion caps each rich-text node at 2000 characters and each request at 100 blocks. */
 function paragraphBlocks(content: string): unknown[] {
   const paragraphs = content.replace(/\r\n/g, "\n").split("\n").flatMap((line) => {
     const trimmed = line.trim();
@@ -226,7 +214,6 @@ function richText(entries: readonly unknown[]): string {
   return parts.join("").trim();
 }
 
-/** Text of the block types the page summary needs; unsupported blocks are skipped. */
 function blockText(value: unknown): string {
   if (!isRecord(value) || typeof value.type !== "string") return "";
   const payload = isRecord(value[value.type]) ? value[value.type] as Record<string, unknown> : undefined;
@@ -242,4 +229,3 @@ function blockText(value: unknown): string {
   if (typeof payload.text === "string" && payload.text !== "" && value.type === "code") return payload.text;
   return "";
 }
-

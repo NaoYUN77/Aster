@@ -4,28 +4,26 @@ import { defineExtension } from "@earendil-works/pi-durable";
 import { openAgent } from "../agent.js";
 import { buildAgentOptions } from "../agent-options.js";
 import { ApprovalService } from "../approvals/index.js";
-import { CdpBrowserClient } from "../browser/cdp-client.js";
-import { BrowserHandoffService } from "../browser/handoff-service.js";
-import { BrowserSessionManager } from "../browser/session-manager.js";
-import { BROWSER_TOOL_NAMES, createBrowserTools, type BrowserRuntime } from "../browser/index.js";
+import type {
+  BrowserHandoffService,
+  BrowserRuntime,
+  BrowserSessionManager,
+} from "../browser/index.js";
 import { createSecretsExtension } from "../secrets/tools.js";
 import { SecretInjectionVault } from "../secrets/injection-vault.js";
 import type { SubagentRunProvider } from "../subagents/manager.js";
 import { UsageLedger } from "../usage/index.js";
-import { openConnectors, type OpenConnectorsResult } from "../connectors/index.js";
-import { createConnectorExtension } from "../connectors/tools.js";
+import type { OpenConnectorsResult } from "../connectors/index.js";
 import { ConfigurationError, resolveProviderConfigPath, type readConfig, type WebConfig } from "../config.js";
 import { readProviderConfig } from "../provider-config.js";
 import { PROVIDER_IDS } from "../providers.js";
 import { ModelConfigService } from "../model-config/index.js";
-import { ReminderScheduler, ReminderStore } from "../reminders.js";
-import { ensureMemoryFs } from "../memory-fs.js";
-import { createRoutines, type RoutinesRuntime } from "../routines/runtime.js";
-import { SqliteRoutineStore } from "../routines/store.js";
-import { createRoutinesExtension } from "../routines/tools.js";
-import { SkillIndex } from "../skills.js";
-import { createSubagentWatchTriageRunner, createWatchers, type WatchersRuntime } from "../watchers/index.js";
-import { SqliteWatchStore } from "../watchers/store.js";
+import type { ReminderScheduler, ReminderStore } from "../reminders.js";
+import type { ensureMemoryFs } from "../memory-fs.js";
+import type { RoutinesRuntime } from "../routines/runtime.js";
+import type { SqliteRoutineStore } from "../routines/store.js";
+import type { WatchersRuntime } from "../watchers/index.js";
+import type { SqliteWatchStore } from "../watchers/store.js";
 import { AgentGate } from "./agent-gate.js";
 import { WebHostDelivery } from "./host-delivery.js";
 import { SseEventStore } from "./event-store.js";
@@ -42,32 +40,18 @@ import type { ToolOutputSpill } from "../tools.js";
 
 export const WEB_APP_VERSION = "1.0.0";
 
-/**
- * Boot the web adapter, the process's only conversation surface.
- *
- * It never creates a HubStore and never opens another data directory than the one it was
- * configured with. Shutdown drains the worker, ends SSE, and only then closes the agent and SQLite.
- */
 export async function runWebMode(
   config: ReturnType<typeof readConfig>,
   signal: AbortSignal,
 ): Promise<void> {
   const web: WebConfig = config.web;
 
-  // Spec 02: password login is gone. A leftover web-auth.json is harmless — sessions are simply
-  // no longer read — but say so once so nobody believes it still protects anything.
   if (existsSync(join(config.dataDir, "web-auth.json"))) {
     console.info("web-auth.json is deprecated and ignored: Aster now binds loopback behind the EasyTier private network without password login");
   }
 
-  // EasyTier pairing bootstrap: generate or reload the network credentials, emit the sidecar's
-  // server.toml into the shared volume, and print the pairing link + QR once per boot.
   const pairing = loadOrCreatePairing(config.dataDir);
   if (pairing !== null) {
-    // In the compose deployment the sidecar reads its config from the dedicated easytier
-    // volume (never the data volume — a mounted volume counts as in-use and would block
-    // backups, and the sidecar must not see owner data). Local development has no sidecar,
-    // so the data dir fallback keeps the layout unchanged there.
     writeEasytierServerConfig(process.env.ASTER_NET_CONFIG_DIR ?? config.dataDir, pairing);
     printPairingBanner(pairing, (line) => console.info(line));
   }
@@ -93,7 +77,6 @@ export async function runWebMode(
       });
     },
   });
-  // One serialization point for the durable writer: user turns, routine runs and host messages.
   const gate = new AgentGate();
   let agent: Awaited<ReturnType<typeof openAgent>> | undefined;
   let worker: RequestWorker | undefined;
@@ -104,6 +87,7 @@ export async function runWebMode(
   let watchers: WatchersRuntime | undefined;
   let routinesStore: SqliteRoutineStore | undefined;
   let routines: RoutinesRuntime | undefined;
+  let captureStore: EvalCaptureStore | undefined;
   let connectors: OpenConnectorsResult | undefined;
   let vault: SecretInjectionVault | undefined;
   let browser: { sessions: BrowserSessionManager; handoffs: BrowserHandoffService; screenshot: () => Promise<{
@@ -118,25 +102,20 @@ export async function runWebMode(
 
   try {
 
-    // Reminders, watches and routines are only registered when this adapter has a host delivery
-    // path. Without it the tools must not exist: a reminder that can never be pushed is worse than
-    // a missing tool. The adapter always creates one, so every loop below has somewhere to deliver.
     reminders = config.reminders === undefined
       ? undefined
-      : new ReminderStore(join(config.dataDir, "reminders.sqlite"), { limits: config.reminders });
+      : new (await import("../reminders.js")).ReminderStore(join(config.dataDir, "reminders.sqlite"), { limits: config.reminders });
     reminders?.recover();
 
     let memoryFs: Awaited<ReturnType<typeof ensureMemoryFs>> | undefined;
     watchersStore = config.watchers === undefined
       ? undefined
-      : new SqliteWatchStore(join(config.dataDir, "watchers.sqlite"));
-    watchers = watchersStore === undefined || config.watchers === undefined
-      ? undefined
-      : createWatchers({
+      : new (await import("../watchers/store.js")).SqliteWatchStore(join(config.dataDir, "watchers.sqlite"));
+    if (watchersStore !== undefined && config.watchers !== undefined) {
+      const watchersModule = await import("../watchers/index.js");
+      watchers = watchersModule.createWatchers({
           store: watchersStore,
           config: config.watchers,
-          // The runtime is built before the agent so its extension can be registered; delivery
-          // starts only after `host` exists.
           deliver: async (_chatId, text, _threadTs, deliverySignal, deliveryKey) => {
             if (host === undefined) throw new Error("Web host delivery is not ready");
             return (await host.send("watch", text, deliverySignal, deliveryKey)).id;
@@ -149,7 +128,7 @@ export async function runWebMode(
             const code = (error as { code?: unknown } | null)?.code;
             return typeof code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : "HOST_DELIVERY_FAILED";
           },
-          triage: createSubagentWatchTriageRunner({
+          triage: watchersModule.createSubagentWatchTriageRunner({
             subagents: () => agent?.subagents,
             renderMemoryCore: async () => {
               if (memoryFs === undefined) return undefined;
@@ -160,50 +139,49 @@ export async function runWebMode(
             ...(config.watchers.triageModel === undefined ? {} : { triageModel: config.watchers.triageModel }),
             ...(config.watchers.triageTimeoutMs === undefined ? {} : { timeoutMs: config.watchers.triageTimeoutMs }),
           }),
-        });
+      });
+    }
 
     routinesStore = config.routines === undefined
       ? undefined
-      : new SqliteRoutineStore(join(config.dataDir, "routines.sqlite"));
+      : new (await import("../routines/store.js")).SqliteRoutineStore(join(config.dataDir, "routines.sqlite"));
     const routinesExtension = routinesStore === undefined || config.routines === undefined
       ? undefined
-      : createRoutinesExtension({
+      : (await import("../routines/tools.js")).createRoutinesExtension({
           store: routinesStore,
           config: config.routines,
           chatId: ownerId,
         });
     const skills = config.skills === undefined
       ? undefined
-      : await SkillIndex.scan(config.skills.dir, { log: (line) => console.error(line) });
-    connectors = config.connectors === undefined
+      : await (await import("../skills.js")).SkillIndex.scan(config.skills.dir, { log: (line) => console.error(line) });
+    connectors = config.connectors === undefined || !config.connectors.enabled
       ? undefined
-      : openConnectors({
+      : (await import("../connectors/index.js")).openConnectors({
           dataDir: config.dataDir,
           ownerId,
           config: config.connectors,
           hub,
         });
-    // A one-shot, opt-in copy of local ciphertext into the broker; failures abort startup and leave
-    // the local rows untouched. Only counts are logged.
     if (connectors !== undefined && config.connectors?.migrateCredentials === true) {
       const migration = await connectors.migrateCredentials();
       console.info(
         `Connector credential migration: ${migration.migrated}/${migration.total} moved to the secret broker`,
       );
     }
-    const connectorExtension = connectors === undefined ? undefined : createConnectorExtension(connectors.service, ownerId);
-    // Local stdio connectors are host-managed MCP servers: persisted rows are re-validated against the
-    // allowlist and started here, on boot, not per client request.
+    const connectorExtension = connectors === undefined
+      ? undefined
+      : (await import("../connectors/tools.js")).createConnectorExtension(connectors.service, ownerId);
     const stdioServers = connectors === undefined ? [] : await connectors.service.stdioServers();
 
-    // Blind secret injection vault: independent of the browser so http_request works on its own.
     vault = new SecretInjectionVault({ dataDir: config.dataDir });
     const secretsExtension = createSecretsExtension({ vault, hub });
 
-    // Managed browser runtime: Chromium starts on-demand when an agent runs browser_* tools
-    // (via AGENT_BROWSER_CONTROL_URL if configured) and auto-stops on idle while preserving profile.
     let browserRuntime: BrowserRuntime | undefined;
+    let browserModule: typeof import("../browser/index.js") | undefined;
     if (config.browser !== undefined) {
+      browserModule = await import("../browser/index.js");
+      const { CdpBrowserClient, BrowserSessionManager, BrowserHandoffService } = browserModule;
       const browserCdpEndpoint = config.browser.cdp;
       const sessions = new BrowserSessionManager({
         configured: true,
@@ -229,19 +207,17 @@ export async function runWebMode(
       };
     }
 
-    // Run-scoped provider: grants the browser_* tools only to sub-agents that were given them via
-    // tools/extraTools, behind the session manager's exclusive lease (queued access, AC-06).
     const browserRunProvider: SubagentRunProvider | undefined = browserRuntime === undefined
       ? undefined
       : async ({ id, residentToolNames, signal }) => {
-          const granted = BROWSER_TOOL_NAMES.filter((name) => residentToolNames.has(name));
+          const granted = browserModule!.BROWSER_TOOL_NAMES.filter((name) => residentToolNames.has(name));
           if (granted.length === 0) return undefined;
           const { sessions, handoffs, vault } = browserRuntime!;
           const lease = await sessions.acquire(id, signal);
           return {
             extensions: [defineExtension({
               name: "browser",
-              tools: createBrowserTools({
+              tools: browserModule!.createBrowserTools({
                 sessions,
                 handoffs,
                 vault,
@@ -253,7 +229,6 @@ export async function runWebMode(
               try {
                 sessions.setMode("idle", id);
               } catch {
-                // Mode ownership may already have moved on (abort/takeover).
               }
               await Promise.resolve(lease.release()).catch(() => undefined);
             },
@@ -266,11 +241,7 @@ export async function runWebMode(
       ...(connectorExtension === undefined ? [] : [connectorExtension]),
       secretsExtension,
     ];
-    // Core memory is initialized before the agent opens, exactly as the Telegram/Slack entry does:
-    // an unusable directory is a startup error, and MEMORY_FS_ENABLED=0 creates nothing.
-    memoryFs = await ensureMemoryFs(config.memoryFs);
-    // The multi-vendor registry reads the same provider declaration openAgent reads, so the two
-    // can never disagree about which providers exist.
+    memoryFs = await (await import("../memory-fs.js")).ensureMemoryFs(config.memoryFs);
     const providerPaths = resolveProviderConfigPath();
     const declaredProviders = await readProviderConfig(
       providerPaths.providerConfigPath,
@@ -288,13 +259,8 @@ export async function runWebMode(
       },
       signal,
     });
-    // Provider lifecycle events reach every client; a pool/routing rebuild re-announces the
-    // model state through the same `model.changed` broadcast a manual switch uses.
     modelConfig.subscribeProvidersChanged((event) => hub.broadcast("providers.changed", event));
     modelConfig.subscribeReload(() => runtime?.notifyModelChanged());
-    // The v7 durable runtime: one SQLite for events/leases/receipts/trigger rules, one runs tree
-    // under the agent workspace so spilled tool output and worker artifacts stay reachable by the
-    // ordinary file tools. Boot reaps whatever lease rows a crashed predecessor left behind.
     runtimeHost = openRuntimeHost({
       dataDir: config.dataDir,
       workspaceDir: join(config.dataDir, "workspace"),
@@ -313,9 +279,6 @@ export async function runWebMode(
         summary: event.summary,
       }),
       worker: () => {
-        // One-shot runs execute as ordinary sub-agents: write-capable so trigger automations can
-        // act, with the durable approval gate in front of sensitive calls — an approval raised
-        // inside a run is resolved through the existing /api/v1/approvals surface.
         const subagents = agent?.subagents;
         if (subagents === undefined) return undefined;
         const workerImpl: OneShotWorker = async (ctx) => {
@@ -348,9 +311,6 @@ export async function runWebMode(
         return workerImpl;
       },
     });
-    // Large tool outputs spill into the runtime artifact tree (> ASTER_TOOL_SPILL_CHARS, default
-    // 8 KiB): the model keeps a 2 KiB preview plus the pointer and pages the file on demand.
-    // A `read` call on an artifact path is exempt, so paging a spilled file cannot re-spill.
     const spillChars = Number(process.env.ASTER_TOOL_SPILL_CHARS ?? "8192");
     const toolSpill: ToolOutputSpill | undefined = !(Number.isFinite(spillChars) && spillChars > 0)
       ? undefined
@@ -377,18 +337,15 @@ export async function runWebMode(
       usageLedger,
       modelConfig,
       enableSubagents: true,
-      // Pending handoffs and secret injections pause agent/sub-agent timeouts the same way
-      // approvals do: a waiting human must never look like a hung model call.
       waitSources: [vault, ...(browserRuntime === undefined ? [] : [browserRuntime.handoffs])],
       ...(browserRuntime === undefined
         ? {}
-        : { subagentProvidedTools: [{ extension: "browser", tools: BROWSER_TOOL_NAMES }] }),
+        : { subagentProvidedTools: [{ extension: "browser", tools: browserModule!.BROWSER_TOOL_NAMES }] }),
       ...(browserRunProvider === undefined ? {} : { subagentRunProviders: [browserRunProvider] }),
       onModelUsed: (event) => {
         usage.last = event;
       },
       ...(toolSpill === undefined ? {} : { toolSpill }),
-      // A `$model` switch or an automatic sticky fallback reaches every client, not only the caller.
       onModelSelectionChanged: () => {
         runtime?.notifyModelChanged();
       },
@@ -411,6 +368,7 @@ export async function runWebMode(
         ? {}
         : { shutdownTimeoutMs: Number(process.env.WEB_SHUTDOWN_TIMEOUT_MS) }),
     });
+    captureStore = new EvalCaptureStore(config.dataDir);
     app = await createWebServer({
       config: web,
       ownerId,
@@ -449,7 +407,7 @@ export async function runWebMode(
       ...(reminders === undefined ? {} : { reminders }),
       runtime: runtimeHost,
       evals: {
-        store: new EvalCaptureStore(config.dataDir),
+        store: captureStore,
         ...(memoryFs === undefined ? {} : { memoryDir: memoryFs.directory }),
       },
     });
@@ -457,7 +415,7 @@ export async function runWebMode(
     worker.start();
     scheduler = reminders === undefined
       ? undefined
-      : new ReminderScheduler({
+      : new (await import("../reminders.js")).ReminderScheduler({
           store: reminders,
           client: host.reminderChannel(),
           signal,
@@ -465,7 +423,7 @@ export async function runWebMode(
         });
     routines = routinesStore === undefined || config.routines === undefined || host === undefined
       ? undefined
-      : createRoutines({
+      : (await import("../routines/runtime.js")).createRoutines({
           store: routinesStore,
           config: config.routines,
           chatId: ownerId,
@@ -490,8 +448,6 @@ export async function runWebMode(
       else signal.addEventListener("abort", () => resolve(), { once: true });
     });
   } finally {
-    // Stop background senders before the durable writer and SSE hub close. A delivery already in
-    // flight is bounded by the same signal; its store row decides whether it is retried.
     await routines?.stop().catch((error: unknown) => {
       console.error(`Routine stop failed: ${error instanceof Error ? error.message : String(error)}`);
     });
@@ -501,14 +457,12 @@ export async function runWebMode(
     await scheduler?.stop().catch((error: unknown) => {
       console.error(`Reminder stop failed: ${error instanceof Error ? error.message : String(error)}`);
     });
-    // Stop accepting new connections first, then let the worker finish (or bound it), then end SSE.
     const serverClosing = app?.close().catch((error: unknown) => {
       console.error(`Web server close failed: ${error instanceof Error ? error.message : String(error)}`);
     });
     await worker?.stop().catch((error: unknown) => {
       console.error(`Web worker stop failed: ${error instanceof Error ? error.message : String(error)}`);
     });
-    // Runtime teardown comes before the hub dies so its cancel/complete broadcasts still land.
     await runtimeHost?.close().catch((error: unknown) => {
       console.error(`Runtime host close failed: ${error instanceof Error ? error.message : String(error)}`);
     });
@@ -517,13 +471,12 @@ export async function runWebMode(
     await agent?.close().catch((error: unknown) => {
       console.error(`Agent close failed: ${error instanceof Error ? error.message : String(error)}`);
     });
-    // Settle any suspended handoffs before the hub dies, close the CDP socket, then flush the
-    // vault (ephemeral entries are purged; persisted secrets survive for the next boot).
     browser?.handoffs.abortAll("Browser shutting down");
     await browser?.sessions.shutdown().catch((error: unknown) => {
       console.error(`Browser session shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
     });
     vault?.shutdown();
+    captureStore?.close();
     approvals.close();
     usageLedger.close();
     store.close();
@@ -531,7 +484,6 @@ export async function runWebMode(
     watchersStore?.close();
     routinesStore?.close();
     reminders?.close();
-    // `usage` is intentionally unused after shutdown; kept for a future request-scoped reporter.
     void usage.last;
   }
 }

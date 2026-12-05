@@ -40,7 +40,6 @@ export type FeishuEvent = {
   readonly location: string;
 };
 
-/** Feishu REST client. Every call answers `code !== 0` as an upstream failure; bodies stay clipped. */
 export class FeishuClient {
   readonly #api: ConnectorApi;
 
@@ -131,7 +130,6 @@ export class FeishuClient {
     return { documentId, title: name };
   }
 
-  /** Append one paragraph of text to a document. */
   async updateDoc(token: string, documentId: string, text: string): Promise<{ documentId: string; appended: boolean }> {
     assertDoc(documentId);
     const content = nonEmptyText(text, "text", MAX_TEXT);
@@ -206,7 +204,6 @@ export class FeishuClient {
 
 }
 
-/** Feishu answers failures in-band: `{code !== 0}`. */
 function assertOk(body: unknown): Record<string, unknown> {
   if (!isRecord(body)) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Feishu response was invalid");
   const code = typeof body.code === "number" ? body.code : -1;
@@ -225,7 +222,6 @@ function messageText(entry: Record<string, unknown>): string {
     const parsed: unknown = JSON.parse(raw);
     if (isRecord(parsed) && typeof parsed.text === "string") return clip(parsed.text, 2_000);
   } catch {
-    // Non-JSON content (images, cards) reports its envelope as-is.
   }
   return clip(raw, 500);
 }
@@ -242,7 +238,6 @@ function eventTime(value: unknown): string | null {
 function timestampIso(value: unknown): string | null {
   if (typeof value !== "string" || !/^\d+$/.test(value)) return null;
   const ms = Number(value);
-  // Feishu reports milliseconds; a shorter string would be seconds.
   return new Date(value.length <= 10 ? ms * 1_000 : ms).toISOString();
 }
 
@@ -263,4 +258,3 @@ function assertTimestamp(value: string, field: string): void {
     throw new ConnectorError("CONNECTOR_INVALID_INPUT", `${field} must be a unix timestamp in seconds`);
   }
 }
-

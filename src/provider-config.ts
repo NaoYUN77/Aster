@@ -14,10 +14,8 @@ const MAX_COST_PER_MILLION = 1_000_000;
 export const PROVIDER_ID = /^[a-z][a-z0-9-]{0,23}$/;
 export const ENV_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 export const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
-// A key name that reads as a credential, so a value mistakenly pasted here gets a pointed message.
 const SECRET_LOOKING = /(api[-_]?key|apikey|token|secret|password|credential|authorization|bearer)/i;
 
-/** Wire protocols a declared provider may hand to pi-ai; each has a base implementation to dispatch to. */
 export const SUPPORTED_APIS = [
   "openai-completions",
   "openai-responses",
@@ -26,10 +24,6 @@ export const SUPPORTED_APIS = [
 ] as const;
 export type SupportedApi = (typeof SUPPORTED_APIS)[number];
 
-/**
- * Which catalog endpoint implies which protocol. A fetched model advertises the endpoints it serves;
- * the declaration's preference order decides which of them this application uses.
- */
 export const CATALOG_ENDPOINT_APIS: Readonly<Record<string, SupportedApi>> = {
   "/v1/chat/completions": "openai-completions",
   "/v1/responses": "openai-responses",
@@ -37,10 +31,6 @@ export const CATALOG_ENDPOINT_APIS: Readonly<Record<string, SupportedApi>> = {
   "/v1beta/models": "google-generative-ai",
 };
 
-/**
- * Anthropic first, then the OpenAI chat API: a gateway's `/v1/messages` is the native path for
- * Anthropic models, while `/v1/responses` through a proxy is the least standardized of the three.
- */
 export const DEFAULT_CATALOG_API_PREFERENCE: readonly SupportedApi[] = [
   "anthropic-messages",
   "openai-completions",
@@ -50,7 +40,6 @@ export const DEFAULT_CATALOG_API_PREFERENCE: readonly SupportedApi[] = [
 const MODALITIES = ["text", "image"] as const;
 export type ModelModality = (typeof MODALITIES)[number];
 
-/** Cost rates in US dollars per million tokens, the unit pi-ai catalogs and usage accounting use. */
 export type ModelCostDeclaration = {
   readonly input: number;
   readonly output: number;
@@ -58,10 +47,6 @@ export type ModelCostDeclaration = {
   readonly cacheWrite: number;
 };
 
-/**
- * A validated subset of pi-ai's OpenAI compatibility flags. Nested settings (chat templates,
- * OpenRouter routing) are out of scope here; a provider that needs them needs its own factory.
- */
 export type CompatDeclaration = {
   readonly supportsStore?: boolean;
   readonly supportsDeveloperRole?: boolean;
@@ -78,7 +63,6 @@ export type CompatDeclaration = {
     | "openrouter" | "qwen" | "qwen-chat-template" | "string-thinking" | "together" | "zai";
 };
 
-/** One model declared in the file: self-contained, so it never depends on catalog defaults. */
 export type CustomModelDeclaration = {
   readonly id: string;
   readonly name?: string;
@@ -91,16 +75,13 @@ export type CustomModelDeclaration = {
   readonly compat?: CompatDeclaration;
 };
 
-/** Values a fetched catalog entry falls back to when the endpoint omits the field. */
 export type CatalogDefaults = {
-  /** Forces one protocol for every fetched model; without it the endpoint hints decide. */
   readonly api?: SupportedApi;
   readonly contextWindow?: number;
   readonly maxTokens?: number;
   readonly reasoning?: boolean;
   readonly input?: readonly ModelModality[];
   readonly cost?: ModelCostDeclaration;
-  /** Applied only to fetched models whose resolved protocol is `openai-completions`. */
   readonly compat?: CompatDeclaration;
 };
 
@@ -115,13 +96,6 @@ export type CustomProviderDeclaration = {
   readonly id: string;
   readonly label: string;
   readonly baseUrl: string;
-  /**
-   * Address for a protocol whose implementation expects a different one than `baseUrl` states. The
-   * wire protocols disagree about the version segment: the OpenAI and Gemini clients append their
-   * path to a base that already ends in the version (`/v1`, `/v1beta`), while the Anthropic client
-   * adds `/v1/messages` itself and therefore needs the service root. A gateway that serves several
-   * families under one host must state each address it needs.
-   */
   readonly apiBaseUrls?: Readonly<Partial<Record<SupportedApi, string>>>;
   readonly apiKeyEnv: string;
   readonly catalog?: CatalogDeclaration;
@@ -129,7 +103,6 @@ export type CustomProviderDeclaration = {
   readonly models: readonly CustomModelDeclaration[];
 };
 
-/** The address a model with this protocol is reached at, declared per protocol when it differs. */
 export function modelBaseUrl(declaration: CustomProviderDeclaration, api: SupportedApi): string {
   return declaration.apiBaseUrls?.[api] ?? declaration.baseUrl;
 }
@@ -146,12 +119,6 @@ export class ProviderConfigError extends Error {
   }
 }
 
-/**
- * Read and validate the optional provider declaration file. Unlike the MCP file, every problem is a
- * file-level error: a dropped provider silently changes which models exist, and a credential pasted
- * here must fail loudly instead of being ignored. A missing default file means no custom providers;
- * an explicitly configured path must exist.
- */
 export async function readProviderConfig(
   path: string,
   explicit: boolean,
@@ -173,7 +140,6 @@ export async function readProviderConfig(
   return validateProviderConfig(raw, reservedIds);
 }
 
-/** Validate already-parsed JSON. Any problem is the `error`; nothing is partially accepted. */
 export function validateProviderConfig(raw: unknown, reservedIds: readonly string[]): ProviderConfigReadResult {
   try {
     return { providers: collectProviders(raw, reservedIds) };
@@ -221,8 +187,6 @@ function parseProvider(value: unknown, field: string): CustomProviderDeclaration
   const modelDefaults = value.modelDefaults === undefined ? undefined : parseCatalogDefaults(value.modelDefaults, `${field}.modelDefaults`);
   const models = value.models === undefined ? [] : parseModels(value.models, `${field}.models`);
 
-  // Without either source a declared provider can never satisfy MODEL_ID, which is a config mistake
-  // rather than a runtime condition.
   if (catalog === undefined && models.length === 0) {
     throw new ProviderConfigError(`${field} must declare catalog, models, or both`);
   }
@@ -238,7 +202,6 @@ function parseProvider(value: unknown, field: string): CustomProviderDeclaration
   };
 }
 
-/** Per-protocol addresses, keyed by the protocol they replace; every other protocol uses baseUrl. */
 function parseApiBaseUrls(value: unknown, field: string): Partial<Record<SupportedApi, string>> {
   if (!isRecord(value) || Object.keys(value).length === 0) {
     throw new ProviderConfigError(`${field} must be a non-empty object keyed by protocol`);
@@ -268,8 +231,6 @@ export function parseBaseUrl(value: unknown, field: string): string {
   }
   if (url.username || url.password) throw new ProviderConfigError(`${field} must not embed credentials`);
   if (url.search || url.hash) throw new ProviderConfigError(`${field} must not contain a query or fragment`);
-  // https may go anywhere; plain http only where the address cannot leave the host or its private
-  // network. The API key travels in a header, so a public http endpoint is never acceptable here.
   if (url.protocol === "http:" && !isPrivateHost(url.hostname)) {
     throw new ProviderConfigError(`${field} may use http: only for a loopback or private address`);
   }
@@ -397,7 +358,6 @@ function parseCost(value: unknown, field: string): ModelCostDeclaration {
   };
 }
 
-/** Rates are dollars per million tokens; every field must be stated rather than defaulted. */
 function readRate(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > MAX_COST_PER_MILLION) {
     throw new ProviderConfigError(`${field} must be a non-negative number of dollars per million tokens`);
@@ -452,12 +412,6 @@ function unknownKey(field: string, key: string): ProviderConfigError {
   return new ProviderConfigError(`${field}: unknown key ${key}`);
 }
 
-/**
- * Link-local addresses: IPv4 169.254.0.0/16 and IPv6 fe80::/10. `isPrivateHost` admits them for the
- * operator-declared providers.json path, but the remotely writable model-config API rejects
- * http://link-local — cloud metadata endpoints (169.254.169.254) live in this range, and the spec's
- * http allow-list (loopback / RFC1918 / CGNAT) does not include it.
- */
 export function isLinkLocalHost(hostname: string): boolean {
   const host = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
   const lower = host.toLowerCase();
@@ -469,10 +423,6 @@ export function isLinkLocalHost(hostname: string): boolean {
   return /^fe[89ab][0-9a-f]:/.test(lower);
 }
 
-/**
- * True when plain HTTP to this hostname cannot leave the machine or its private network: loopback,
- * RFC 1918, link-local, CGNAT (Tailscale), or an IPv6 unique-local address.
- */
 export function isPrivateHost(hostname: string): boolean {
   const host = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
   const lower = host.toLowerCase();
@@ -491,4 +441,3 @@ export function isPrivateHost(hostname: string): boolean {
   if (/^f[cd][0-9a-f]{2}:/.test(lower) || lower.startsWith("fe80:")) return true;
   return false;
 }
-

@@ -1,12 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 
-/**
- * The two primitives every SQLite store needs: a prepared-statement cache (statements live as
- * long as the store) and an immediate transaction wrapper. Pure sugar over `node:sqlite` — no
- * behaviour beyond what each store used to inline.
- */
-
 export type PreparedStatement = ReturnType<DatabaseSync["prepare"]>;
+
+export const STORE_PRAGMAS = `PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -8000;`;
 
 export function stmtCache(db: DatabaseSync): (sql: string) => PreparedStatement {
   const cache = new Map<string, PreparedStatement>();
@@ -20,7 +19,6 @@ export function stmtCache(db: DatabaseSync): (sql: string) => PreparedStatement 
   };
 }
 
-/** Run `operation` inside BEGIN IMMEDIATE/COMMIT, rolling back when it throws. */
 export function withTransaction<T>(db: DatabaseSync, operation: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try {

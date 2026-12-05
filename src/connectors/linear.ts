@@ -29,7 +29,6 @@ export type LinearIssue = LinearIssueSummary & {
   readonly truncated: boolean;
 };
 
-/** Linear GraphQL client. Issue create/update and comments only; no delete mutation exists here. */
 export class LinearClient {
   readonly #api: ConnectorApi;
 
@@ -124,7 +123,6 @@ export class LinearClient {
     };
   }
 
-  /** Creates an issue in the team identified by its key (e.g. ENG). */
   async createIssue(
     token: string,
     input: { readonly team: string; readonly title: string; readonly description?: string },
@@ -150,7 +148,6 @@ export class LinearClient {
     return { identifier: issue.identifier, title: issue.title, state: issue.state, url: issue.url };
   }
 
-  /** Changes state, title or assignee. Identifiers are resolved server-side; raw ids are never accepted. */
   async updateIssue(
     token: string,
     identifier: string,
@@ -310,7 +307,6 @@ export class LinearClient {
     const body = await this.#api.json(token, "POST", API, { query, variables }, notFound);
     if (!isRecord(body)) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Linear response was invalid");
     if (Array.isArray(body.errors) && body.errors.length > 0) {
-      // GraphQL failures arrive with HTTP 200; the messages can echo query data, so they are dropped.
       throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Linear rejected the connector query");
     }
     return body.data;
@@ -328,8 +324,6 @@ function nodes(data: unknown, limit: number): LinearIssueSummary[] {
   });
 }
 
-
-/** Both issueCreate and issueUpdate answer `{success, issue}`; only the identity fields are kept. */
 function mutationIssue(value: unknown): {
   readonly identifier: string;
   readonly title: string;
@@ -363,4 +357,3 @@ function summaryFrom(value: unknown): LinearIssueSummary | undefined {
     updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : "",
   };
 }
-

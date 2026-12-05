@@ -1,7 +1,3 @@
-/**
- * `setTimeout` as a promise that also resolves on abort — the polling loops and schedulers each
- * used to inline a copy. `wake()` resolves early for hosts that poke their own sleep.
- */
 export function abortableSleep(
   ms: number,
   signal: AbortSignal,

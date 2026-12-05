@@ -2,18 +2,10 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { stmtCache, withTransaction, type PreparedStatement } from "../sqlite.js";
-
-/**
- * `web.sqlite`: session and request state for the web adapter.
- *
- * This database never stores chat history. The durable transcript (`agent.sqlite`) remains the only
- * history source; `web_requests` exists for status, idempotency and short-lived retry state only.
- */
+import { stmtCache, STORE_PRAGMAS, withTransaction, type PreparedStatement } from "../sqlite.js";
 
 export type WebRequestStatus = "queued" | "running" | "promoted" | "done" | "failed" | "aborted";
 
-/** One pending message as `GET /api/v1/queue` and the SSE `queue.changed` event expose it. */
 export type QueuedRequestView = {
   readonly requestId: string;
   readonly clientMessageId: string;
@@ -59,9 +51,7 @@ export class WebRequestStore {
     mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.stmt = stmtCache(this.db);
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
+    this.db.exec(`${STORE_PRAGMAS}
       PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS web_sessions (
@@ -91,8 +81,6 @@ export class WebRequestStore {
       CREATE UNIQUE INDEX IF NOT EXISTS web_requests_client ON web_requests(client_message_id);
       CREATE INDEX IF NOT EXISTS web_requests_status ON web_requests(status, created_at);
     `);
-    // A crash cannot leave a half-finished generation in flight. The durable turn may have completed
-    // partially, so v1 reports it instead of replaying it and risking a duplicate round.
     this.stmt(`
       UPDATE web_requests
          SET status = 'failed', error_code = 'PROCESS_INTERRUPTED',
@@ -108,8 +96,6 @@ export class WebRequestStore {
   enqueue(clientMessageId: string, text: string): { row: WebRequestRow; created: boolean } {
     const requestId = `req_${randomBytes(12).toString("base64url")}`;
     const now = Date.now();
-    // INSERT OR IGNORE + RETURNING collapses the old SELECT-then-INSERT-then-SELECT dance into one
-    // statement on the hot path; a dedupe hit yields no RETURNING row and falls back to the read.
     const inserted = this.stmt(`
       INSERT OR IGNORE INTO web_requests (request_id, client_message_id, text, status, created_at)
       VALUES (?, ?, ?, 'queued', ?)
@@ -120,8 +106,6 @@ export class WebRequestStore {
       | WebRequestRow
       | undefined;
     if (existing !== undefined) return { row: existing, created: false };
-    // The INSERT was ignored but no row matches the dedupe key: request_id collided. Extremely
-    // unlikely (96-bit random id) — retry once with a fresh id rather than silently succeeding.
     return this.enqueue(clientMessageId, text);
   }
 
@@ -131,7 +115,6 @@ export class WebRequestStore {
       | undefined;
   }
 
-  /** The client idempotency key of one request, used to link durable history rows. */
   clientMessageId(requestId: string): string | undefined {
     const row = this.stmt("SELECT client_message_id FROM web_requests WHERE request_id = ?").get(requestId) as
       | { client_message_id: string }
@@ -139,14 +122,12 @@ export class WebRequestStore {
     return row?.client_message_id;
   }
 
-  /** The single running request, if any. Used by the SSE snapshot. */
   active(): WebRequestRow | undefined {
     return this.stmt("SELECT * FROM web_requests WHERE status = 'running' ORDER BY started_at LIMIT 1").get() as
       | WebRequestRow
       | undefined;
   }
 
-  /** The pending queue, in the same order the worker claims it. Oldest first, bounded. */
   listQueued(limit = 100): QueuedRequestView[] {
     const rows = this.stmt(`
       SELECT request_id, client_message_id, text, created_at FROM web_requests
@@ -162,7 +143,6 @@ export class WebRequestStore {
     }));
   }
 
-  /** Move one queued row out of the FIFO without starting it. Idempotent: false means it was not queued. */
   markPromoted(requestId: string): boolean {
     const result = this.stmt(
       "UPDATE web_requests SET status = 'promoted', finished_at = ? WHERE request_id = ? AND status = 'queued'",
@@ -170,14 +150,12 @@ export class WebRequestStore {
     return Number(result.changes) === 1;
   }
 
-  /** Undo `markPromoted` after the injection failed, so a retry can promote the row again. */
   revertPromoted(requestId: string): void {
     this.stmt(
       "UPDATE web_requests SET status = 'queued', finished_at = NULL WHERE request_id = ? AND status = 'promoted'",
     ).run(requestId);
   }
 
-  /** Start one specific row now, skipping older queued rows. Used by promote when nothing is running. */
   startSpecific(requestId: string): WebRequestRow | undefined {
     return this.stmt(`
       UPDATE web_requests SET status = 'running', started_at = ?, finished_at = NULL
@@ -186,10 +164,7 @@ export class WebRequestStore {
     `).get(Date.now(), requestId) as WebRequestRow | undefined;
   }
 
-  /** Claim the oldest queued request for this process. Single process, so no lease is needed. */
   claimNext(): WebRequestRow | undefined {
-    // One statement: the subquery picks the oldest queued row, the UPDATE flips it and RETURNING
-    // hands the row back — the old SELECT + UPDATE + SELECT in an explicit transaction.
     return this.stmt(`
       UPDATE web_requests SET status = 'running', started_at = ?
        WHERE request_id = (
@@ -237,10 +212,6 @@ export class WebRequestStore {
     return Number(result.changes) === 1;
   }
 
-  /**
-   * Mark a request aborted. A queued request is withdrawn; a running one is only marked here so the
-   * worker's late completion cannot turn it into `done`. Returns the status it had, if any.
-   */
   markAborted(requestId: string): { found: boolean; previous: WebRequestStatus | null } {
     return withTransaction(this.db, () => {
       const row = this.get(requestId);
@@ -253,7 +224,6 @@ export class WebRequestStore {
     });
   }
 
-  /** True while the request still holds the running slot (an abort clears it). */
   isRunning(requestId: string): boolean {
     const row = this.stmt("SELECT status FROM web_requests WHERE request_id = ?").get(requestId) as
       | { status: string }
