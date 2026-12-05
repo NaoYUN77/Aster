@@ -1,4 +1,5 @@
-import { arr, bool, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { arr, bool, num, obj, opt, str } from "@earendil-works/pi-schema";
+import { stringEnum } from "../schema-helpers.js";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import type { GovernedTool } from "../tools.js";
 import { SubagentConcurrencyLimitError, SubagentInvalidToolsError, type SubagentManager } from "./manager.js";
@@ -73,8 +74,8 @@ export function createSubagentExtension(
         tools: opt(arr(str(), { description: "Optional strict allowlist (lock-cage mode): removes all unlisted tools including tool_search unless listed. Omit for defaults + tool_search." })),
         extraTools: opt(arr(str(), { description: "Optional additional tool names promoted directly alongside defaults (e.g. specific connector/MCP or write tools) without losing default tools or tool_search." })),
         cwd: opt(str({ description: "Optional subdirectory inside the workspace." })),
-        mode: opt(union([lit("wait"), lit("background")], { description: "Execution mode: 'wait' (default) or 'background'." })),
-        kind: opt(union([lit("readonly"), lit("write")], { description: "Execution class: 'readonly' (default, concurrent pool, read-only tools only, no approval prompts) or 'write' (serial single-writer queue, full approval gate for file edits and shell)." })),
+        mode: opt(stringEnum(["wait", "background"], { description: "Execution mode: 'wait' (default) or 'background'." })),
+        kind: opt(stringEnum(["readonly", "write"], { description: "Execution class: 'readonly' (default, concurrent pool, read-only tools only, no approval prompts) or 'write' (serial single-writer queue, full approval gate for file edits and shell)." })),
         allowWrite: opt(bool({ description: "Whether to request the single-writer workspace lock for code/file edits (automatically adds write/edit to defaults when 'tools' is omitted)." })),
         timeoutMs: opt(num({ description: "Optional execution timeout in milliseconds (defaults to 900000 ms / 15 min, max 1800000 ms; paused while waiting for approval)." })),
       }),

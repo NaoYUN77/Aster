@@ -1,13 +1,14 @@
 import { isIP } from "node:net";
 import { defineExtension, defineTool, type Extension, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { toolText, toolFailure as failureResult, toolAttempt } from "../tool-results.js";
-import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { int, obj, opt, str } from "@earendil-works/pi-schema";
+import { stringEnum } from "../schema-helpers.js";
 import type { SourceMode, WatchDeliveryMode, WatchKind, WatchersConfig } from "./protocol.js";
 import { parseGithubTarget } from "./github.js";
 import { WatchError, watchReasonCode, type WatchRuntimeStore } from "./store.js";
 
-const WATCH_KINDS: readonly WatchKind[] = ["github_run", "github_pr", "github_events", "feed", "x"];
-const WATCH_DELIVERY_MODES: readonly WatchDeliveryMode[] = ["triage", "direct"];
+const WATCH_KINDS = ["github_run", "github_pr", "github_events", "feed", "x"] as const satisfies readonly WatchKind[];
+const WATCH_DELIVERY_MODES = ["triage", "direct"] as const satisfies readonly WatchDeliveryMode[];
 const MAX_TARGET_CHARS = 2_048;
 const MAX_LABEL_CHARS = 200;
 const MAX_TRIAGE_PROMPT_CHARS = 1_000;
@@ -119,10 +120,10 @@ export function createWatchersExtension(store: WatchRuntimeStore, options: Watch
       + "pass deliveryMode='direct' to push raw updates immediately without LLM triage, or pass triagePrompt to specify custom filter criteria. "
       + "The first check is always a silent baseline.",
     parameters: obj({
-      kind: oneOf(WATCH_KINDS),
+      kind: stringEnum(WATCH_KINDS),
       target: str({ minLength: 1, maxLength: MAX_TARGET_CHARS, description: "Feed URL, owner/repo, owner/repo#123, or a GitHub URL" }),
       label: opt(str({ maxLength: MAX_LABEL_CHARS, description: "Short human name shown in watch_list" })),
-      deliveryMode: opt(oneOf(WATCH_DELIVERY_MODES, { description: "Optional delivery mode: 'triage' (default, Sub-agent filters notify/digest/suppress) or 'direct' (push raw events immediately)." })),
+      deliveryMode: opt(stringEnum(WATCH_DELIVERY_MODES, { description: "Optional delivery mode: 'triage' (default, Sub-agent filters notify/digest/suppress) or 'direct' (push raw events immediately)." })),
       triagePrompt: opt(str({ maxLength: MAX_TRIAGE_PROMPT_CHARS, description: "Optional custom filter/priority instructions for the triage Sub-agent (e.g. 'Only notify immediately for major releases or security fixes')." })),
     }),
     replay: "unsafe",
@@ -194,7 +195,7 @@ export function createWatchersExtension(store: WatchRuntimeStore, options: Watch
       "Inspect or immediately flush monitor updates currently queued for the daily watch digest. "
       + "Use action='list' (default) to preview queued items without clearing them, or action='flush' to summarize, deliver, and clear them now.",
     parameters: obj({
-      action: opt(oneOf(["list", "flush"] as const, { description: "'list' (default) or 'flush' to deliver and clear now." })),
+      action: opt(stringEnum(["list", "flush"], { description: "'list' (default) or 'flush' to deliver and clear now." })),
     }),
     replay: "unsafe",
     execute: async (args, api, context) => attempt(async () => {

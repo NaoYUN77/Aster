@@ -1,6 +1,7 @@
 import { defineExtension, defineTool, type Extension, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { toolText, toolFailure as failureResult, toolAttempt } from "../tool-results.js";
-import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { stringEnum } from "../schema-helpers.js";
 import {
   RoutineError,
   WEEKDAYS,
@@ -19,8 +20,8 @@ const MAX_TITLE_CHARS = 120;
 const MAX_BRIEF_CHARS = 4_000;
 const MAX_TEXT_CHARS = 2_000;
 
-const MODES: readonly RoutineMode[] = ["agent", "notify"];
-const DELIVERIES: readonly RoutineDelivery[] = ["always", "report"];
+const MODES = ["agent", "notify"] as const satisfies readonly RoutineMode[];
+const DELIVERIES = ["always", "report"] as const satisfies readonly RoutineDelivery[];
 
 export type RoutineToolOptions = {
   readonly store: SqliteRoutineStore;
@@ -134,15 +135,15 @@ export function createRoutinesExtension(options: RoutineToolOptions): Extension 
       + "The owner's chat and the routine's own conversation are fixed by the host and are not parameters.",
     parameters: obj({
       title: str({ minLength: 1, maxLength: MAX_TITLE_CHARS, description: "Short name shown in routine_list" }),
-      kind: oneOf(["daily", "weekly", "every"] as const),
+      kind: stringEnum(["daily", "weekly", "every"]),
       at: opt(str({ description: "Local wall-clock time HH:MM, for daily and weekly" })),
-      days: opt(arr(oneOf(WEEKDAYS), { maxItems: 7, description: "Weekdays for a weekly routine, e.g. mon,wed,fri" })),
+      days: opt(arr(stringEnum(WEEKDAYS), { maxItems: 7, description: "Weekdays for a weekly routine, e.g. mon,wed,fri" })),
       every_minutes: opt(int({ minimum: 1, maximum: 10_080, description: "Interval for kind=every" })),
       timezone: opt(str({ maxLength: 64, description: "IANA zone; defaults to the host's configured zone" })),
-      mode: opt(oneOf(MODES)),
+      mode: opt(stringEnum(MODES)),
       brief: opt(str({ minLength: 1, maxLength: MAX_BRIEF_CHARS, description: "What the agent should do on each run (agent mode)" })),
       text: opt(str({ minLength: 1, maxLength: MAX_TEXT_CHARS, description: "Message to send as-is (notify mode); supports {{date}}, {{time}}, {{title}}" })),
-      delivery: opt(oneOf(DELIVERIES)),
+      delivery: opt(stringEnum(DELIVERIES)),
       from: opt(str({ description: "Optional window start HH:MM for kind=every" })),
       to: opt(str({ description: "Optional window end HH:MM for kind=every" })),
     }),

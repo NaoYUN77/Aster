@@ -1,5 +1,6 @@
 import { defineExtension, defineTool, type Extension, type ToolExecutionResult } from "@earendil-works/pi-durable";
-import { arr, bool, int, map, obj, opt, str, union, lit } from "@earendil-works/pi-schema";
+import { arr, bool, int, map, obj, opt, str } from "@earendil-works/pi-schema";
+import { stringEnum } from "../schema-helpers.js";
 import type { GovernedTool } from "../tools.js";
 import { errorCode, toolJson, toolFailure } from "../tool-results.js";
 import { assertSafeBrowserUrl } from "../browser/security.js";
@@ -56,7 +57,7 @@ export function createSecretTools(deps: SecretToolDeps): GovernedTool[] {
         maxItems: 10,
         description: "Hostnames the credential may be injected into (exact or subdomain match), e.g. [\"example.com\"]",
       }),
-      usage: union([lit("browser"), lit("http"), lit("both")], {
+      usage: stringEnum(["browser", "http", "both"], {
         description: "Where the secret may be used: browser_type, http_request, or both",
       }),
       fields: arr(obj({
@@ -110,7 +111,7 @@ export function createSecretTools(deps: SecretToolDeps): GovernedTool[] {
       + "reuse in browser_type or http_request.",
     parameters: obj({
       domain: opt(str({ minLength: 1, maxLength: 253, description: "Only secrets allowed on this hostname" })),
-      usage: opt(union([lit("browser"), lit("http"), lit("both")], { description: "Only secrets usable in this channel" })),
+      usage: opt(stringEnum(["browser", "http", "both"], { description: "Only secrets usable in this channel" })),
     }),
     replay: "safe",
     execute: async (args) => {
