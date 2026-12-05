@@ -495,17 +495,22 @@ test("07-B/12: core memory rides the context tail and supersedes in place", { ti
       (await coreMemory()).hash,
     );
 
+    const viewBeforeUpdate = await fixture.root.context(context);
+    const prefixBeforeUpdate = JSON.stringify(viewBeforeUpdate.messages);
+
     memory.text = "## MEMORY.md\n\nDeploy v2.\n";
     fixture.faux.setResponses([fauxAssistantMessage("ok-2")]);
     await driveRequest(fixture, "core-2", "again");
     const second = await allEntries(fixture.harness, fixture.root);
     const updated = second.filter((entry) => entry.kind === "personal.memory.projection");
     assert.equal(updated.length, 2, "a moved hash writes one new tail entry");
-    assert.deepEqual(updated[1]!.edits, [{ target: updated[0]!.id, action: "omit" }]);
+    assert.equal(updated[1]!.edits, undefined, "mid-session memory updates never emit omit edits that break KV prefix cache");
     const view = await fixture.root.context(context);
+    const prefixAfterUpdate = JSON.stringify(view.messages.slice(0, viewBeforeUpdate.messages.length));
+    assert.equal(prefixAfterUpdate, prefixBeforeUpdate, "earlier context prefix stays byte-identical for KV cache reuse");
     const visible = JSON.stringify(view.messages);
+    assert.match(visible, /<system-reminder>/, "mid-session update rides an append-only system-reminder tail");
     assert.match(visible, /Deploy v2\./, "the model reads the rewritten index");
-    assert.doesNotMatch(visible, /Deploy v1\./, "the superseded render left the context");
 
     // An unchanged render writes nothing, and a moved memoryDigest never ended the cycle.
     fixture.faux.setResponses([fauxAssistantMessage("ok-3")]);
