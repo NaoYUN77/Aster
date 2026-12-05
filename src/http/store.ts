@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { stmtCache, withTransaction, type PreparedStatement } from "../sqlite.js";
 
 /**
  * `web.sqlite`: session and request state for the web adapter.
@@ -50,21 +51,14 @@ const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export class WebRequestStore {
   private readonly db: DatabaseSync;
-  private readonly stmts = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
   private closed = false;
 
-  private stmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
-    let prepared = this.stmts.get(sql);
-    if (prepared === undefined) {
-      prepared = this.db.prepare(sql);
-      this.stmts.set(sql, prepared);
-    }
-    return prepared;
-  }
+  private readonly stmt: (sql: string) => PreparedStatement;
 
   constructor(path: string) {
     mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
+    this.stmt = stmtCache(this.db);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -109,18 +103,6 @@ export class WebRequestStore {
 
   get database(): DatabaseSync {
     return this.db;
-  }
-
-  private transaction<T>(work: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const value = work();
-      this.db.exec("COMMIT");
-      return value;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
   }
 
   enqueue(clientMessageId: string, text: string): { row: WebRequestRow; created: boolean } {
@@ -260,7 +242,7 @@ export class WebRequestStore {
    * worker's late completion cannot turn it into `done`. Returns the status it had, if any.
    */
   markAborted(requestId: string): { found: boolean; previous: WebRequestStatus | null } {
-    return this.transaction(() => {
+    return withTransaction(this.db, () => {
       const row = this.get(requestId);
       if (row === undefined) return { found: false, previous: null };
       if (row.status !== "queued" && row.status !== "running") return { found: true, previous: row.status };

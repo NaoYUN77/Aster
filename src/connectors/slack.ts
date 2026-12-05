@@ -1,5 +1,6 @@
 import { ConnectorError } from "./errors.js";
-import { clip, connectorJson, connectorWrite } from "./http.js";
+import { clamp } from "../records.js";
+import { clip, connectorApi, isRecord, nonEmptyText, type ConnectorApi } from "./http.js";
 
 const API = "https://slack.com/api";
 const CHANNEL_ID = /^[A-Z][A-Z0-9]{1,20}$/;
@@ -28,18 +29,19 @@ export type SlackMessage = {
 
 /** Slack Web API client. Slack answers failures in-band as `{ok:false,error}`; the code maps to a status. */
 export class SlackClient {
-  readonly #fetch: typeof fetch;
-  readonly #timeoutMs: number;
+  readonly #api: ConnectorApi;
 
   constructor(options: SlackClientOptions) {
-    this.#fetch = options.fetch;
-    this.#timeoutMs = options.timeoutMs;
+    this.#api = connectorApi(options);
   }
 
   async listChannels(token: string, options: { readonly limit?: number } = {}): Promise<SlackChannel[]> {
     const limit = clamp(options.limit ?? 50, 1, 200);
-    const body = await this.#call(token, "GET",
-      `/conversations.list?types=${encodeURIComponent("public_channel,private_channel,im,mpim")}&limit=${limit}&exclude_archived=true`);
+    const body = assertOk(await this.#api.get(
+      token,
+      `${API}/conversations.list?types=${encodeURIComponent("public_channel,private_channel,im,mpim")}&limit=${limit}&exclude_archived=true`,
+      true,
+    ));
     const channels = Array.isArray(body.channels) ? body.channels : [];
     return channels.flatMap((entry) => {
       if (!isRecord(entry) || typeof entry.id !== "string") return [];
@@ -56,8 +58,11 @@ export class SlackClient {
   async getMessages(token: string, channel: string, options: { readonly limit?: number } = {}): Promise<SlackMessage[]> {
     assertChannel(channel);
     const limit = clamp(options.limit ?? 10, 1, 100);
-    const body = await this.#call(token, "GET",
-      `/conversations.history?channel=${encodeURIComponent(channel)}&limit=${limit}`);
+    const body = assertOk(await this.#api.get(
+      token,
+      `${API}/conversations.history?channel=${encodeURIComponent(channel)}&limit=${limit}`,
+      true,
+    ));
     const messages = Array.isArray(body.messages) ? body.messages : [];
     return messages.flatMap((entry) => {
       if (!isRecord(entry) || typeof entry.ts !== "string") return [];
@@ -73,7 +78,7 @@ export class SlackClient {
 
   async sendMessage(token: string, channel: string, text: string): Promise<{ ts: string; channel: string }> {
     assertChannel(channel);
-    const body = await this.#post(token, "/chat.postMessage", { channel, text: boundedText(text) });
+    const body = assertOk(await this.#api.write(token, "POST", `${API}/chat.postMessage`, { channel, text: nonEmptyText(text, "text", MAX_TEXT) }));
     const ts = typeof body.ts === "string" ? body.ts : undefined;
     if (ts === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Slack response was invalid");
     return { ts, channel };
@@ -82,36 +87,17 @@ export class SlackClient {
   async updateMessage(token: string, channel: string, ts: string, text: string): Promise<{ ts: string }> {
     assertChannel(channel);
     assertTs(ts);
-    await this.#post(token, "/chat.update", { channel, ts, text: boundedText(text) });
+    assertOk(await this.#api.write(token, "POST", `${API}/chat.update`, { channel, ts, text: nonEmptyText(text, "text", MAX_TEXT) }));
     return { ts };
   }
 
   async deleteMessage(token: string, channel: string, ts: string): Promise<{ ts: string; deleted: boolean }> {
     assertChannel(channel);
     assertTs(ts);
-    await this.#post(token, "/chat.delete", { channel, ts });
+    assertOk(await this.#api.write(token, "POST", `${API}/chat.delete`, { channel, ts }));
     return { ts, deleted: true };
   }
 
-  async #call(token: string, method: "GET", path: string): Promise<Record<string, unknown>> {
-    const body = await connectorJson(`${API}${path}`, {
-      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs, notFound: true });
-    return assertOk(body);
-  }
-
-  async #post(token: string, path: string, payload: unknown): Promise<Record<string, unknown>> {
-    const body = await connectorWrite(`${API}${path}`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/json",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs });
-    return assertOk(body);
-  }
 }
 
 function assertOk(body: unknown): Record<string, unknown> {
@@ -144,16 +130,3 @@ function assertTs(ts: string): void {
   }
 }
 
-function boundedText(text: string): string {
-  if (text.trim() === "") throw new ConnectorError("CONNECTOR_INVALID_INPUT", "text must not be empty");
-  if (text.length > MAX_TEXT) throw new ConnectorError("CONNECTOR_INVALID_INPUT", `text must be at most ${MAX_TEXT} characters`);
-  return text;
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, Math.trunc(value)));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}

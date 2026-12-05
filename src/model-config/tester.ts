@@ -6,6 +6,7 @@ import {
 } from "../provider-config.js";
 import { checkedBaseUrl, checkedCatalogPath, ModelConfigError } from "./store.js";
 import type { DynamicModelEntry, ModelModality, ProviderTestResult, SupportedApi } from "./types.js";
+import { isRecord } from "../records.js";
 
 const TEST_TIMEOUT_MS = 10_000;
 const DEFAULT_TEST_PATH = "/models";
@@ -72,9 +73,6 @@ function entryListsModel(entry: unknown, api: SupportedApi, testModelId: string)
   return (entry as { id?: unknown }).id === testModelId;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function readPositiveInteger(...candidates: unknown[]): number | undefined {
   for (const value of candidates) {

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { oneLine, safeLink } from "../../watchers/normalize.js";
 import type { TriggerEvent } from "./index.js";
+import { abortableSleep } from "../../sleep.js";
 
 /**
  * Outbound long-poll client for the public webhook relay (`deploy/cloudflare/webhook-relay`).
@@ -383,18 +384,7 @@ export type WebhookPullLoopOptions = WebhookPullOnceOptions & {
   readonly maxBackoffMs?: number;
 };
 
-function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const finish = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", finish);
-      resolve();
-    };
-    const timer = setTimeout(finish, ms);
-    signal.addEventListener("abort", finish, { once: true });
-  });
-}
+const defaultSleep = (ms: number, signal: AbortSignal): Promise<void> => abortableSleep(ms, signal).promise;
 
 /**
  * The outbound loop. A successful round immediately long-polls again (the relay holds each request

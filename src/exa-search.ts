@@ -1,4 +1,17 @@
-import { parseStrictJson } from "./strict-json.js";
+import {
+  checkedTimeout,
+  hasUnpairedSurrogate,
+  isRecord,
+  postProviderJson,
+  providerText,
+  requireApiKey,
+  safeProviderUrl,
+  searchArgs,
+  upstreamStatus,
+  UpstreamError,
+  utcIsoDate,
+  type UpstreamErrors,
+} from "./web-http-shared.js";
 
 const EXA_SEARCH_URL = "https://api.exa.ai/search";
 /**
@@ -66,15 +79,10 @@ export type ExaSearchFailure = {
   };
 };
 
-export class ExaSearchError extends Error {
-  readonly code: ExaSearchErrorCode;
-  readonly retryable: boolean;
-
+export class ExaSearchError extends UpstreamError<ExaSearchErrorCode> {
   constructor(code: ExaSearchErrorCode, message: string, retryable = false) {
-    super(message);
+    super(code, message, retryable);
     this.name = "ExaSearchError";
-    this.code = code;
-    this.retryable = retryable;
   }
 
   failure(): ExaSearchFailure {
@@ -91,134 +99,72 @@ type ExaSearchOptions = {
   readonly endpoint?: string;
 };
 
+const invalidInput = (message: string) => new ExaSearchError("INVALID_ARGUMENT", message);
+
+const errors: UpstreamErrors<ExaSearchError> = {
+  isOwn: (error): error is ExaSearchError => error instanceof ExaSearchError,
+  cancelled: () => new ExaSearchError("CANCELLED", "Exa search was cancelled."),
+  timeout: () => new ExaSearchError("TIMEOUT", "Exa search timed out.", true),
+  unreachable: () => new ExaSearchError("NETWORK_ERROR", "Exa search could not reach the provider.", true),
+  unreadable: () => new ExaSearchError("NETWORK_ERROR", "Exa search response could not be read.", true),
+  tooLarge: () => new ExaSearchError("RESULT_TOO_LARGE", "Exa search response exceeds the size limit."),
+  protocol: () => new ExaSearchError("UPSTREAM_PROTOCOL_ERROR", "Exa search provider returned an invalid response."),
+  http: (status) => upstreamStatus(
+    status,
+    (code, message, retryable) => new ExaSearchError(code as ExaSearchErrorCode, message, retryable),
+    "Exa search",
+    // Vendor meanings: 402 out of credits or over a spending budget; 403 a blocked team.
+    (code) => code === 402
+      ? new ExaSearchError("PROVIDER_BALANCE_REQUIRED", "Exa search account credits are exhausted.")
+      : undefined,
+  ),
+};
+
 export function parseExaSearchInput(value: unknown): Required<ExaSearchInput> {
-  if (!isRecord(value)) throw invalidInput("Arguments must be an object.");
-  const unknown = Object.keys(value).find((key) => key !== "query" && key !== "maxResults");
-  if (unknown !== undefined) throw invalidInput(`Unknown argument: ${unknown}.`);
-  if (typeof value.query !== "string") throw invalidInput("query must be a string.");
-  const query = value.query.trim();
-  if (!query) throw invalidInput("query must not be empty.");
-  if (hasUnpairedSurrogate(query)) throw invalidInput("query must contain valid Unicode text.");
-  if ([...query].length > MAX_QUERY_CHARS) {
-    throw invalidInput(`query must be at most ${MAX_QUERY_CHARS} characters.`);
-  }
-  const maxResults = Object.hasOwn(value, "maxResults") ? value.maxResults : DEFAULT_MAX_RESULTS;
-  if (!Number.isInteger(maxResults) || (maxResults as number) < 1 || (maxResults as number) > MAX_RESULTS) {
-    throw invalidInput(`maxResults must be an integer between 1 and ${MAX_RESULTS}.`);
-  }
-  return { query, maxResults: maxResults as number };
+  return searchArgs(
+    value,
+    { maxQueryChars: MAX_QUERY_CHARS, maxResults: MAX_RESULTS, defaultMaxResults: DEFAULT_MAX_RESULTS },
+    invalidInput,
+  );
 }
 
 export async function searchExa(input: unknown, options: ExaSearchOptions = {}): Promise<ExaSearchOutput> {
   const parsed = parseExaSearchInput(input);
-  const apiKey = options.apiKey?.trim();
-  if (!apiKey) throw new ExaSearchError("PROVIDER_AUTH_FAILED", "Exa search credentials are not configured.");
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300_000) {
-    throw new ExaSearchError("INVALID_ARGUMENT", "Exa search timeout is invalid.");
+  const apiKey = requireApiKey(options.apiKey, () => new ExaSearchError("PROVIDER_AUTH_FAILED", "Exa search credentials are not configured."));
+  const timeoutMs = checkedTimeout(options.timeoutMs, DEFAULT_TIMEOUT_MS, () => new ExaSearchError("INVALID_ARGUMENT", "Exa search timeout is invalid."));
+  const raw = await postProviderJson(errors, {
+    endpoint: options.endpoint ?? EXA_SEARCH_URL,
+    apiKey,
+    body: {
+      query: parsed.query,
+      type: SEARCH_TYPE,
+      numResults: parsed.maxResults,
+      contents: { highlights: true },
+    },
+    timeoutMs,
+    maxResponseBytes: MAX_RESPONSE_BYTES,
+    signal: options.signal,
+    fetch: options.fetch,
+  });
+  const output = normalizeResponse(raw, parsed.query, parsed.maxResults);
+  if (Buffer.byteLength(JSON.stringify(output)) > MAX_OUTPUT_BYTES) {
+    throw new ExaSearchError("RESULT_TOO_LARGE", "Exa search results exceed the output limit.");
   }
-
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  const signal = options.signal === undefined ? deadline.signal : AbortSignal.any([options.signal, deadline.signal]);
-  try {
-    let response: Response;
-    try {
-      response = await (options.fetch ?? fetch)(options.endpoint ?? EXA_SEARCH_URL, {
-        method: "POST",
-        // Inspect redirects instead of following them, so the Authorization header never reaches another origin.
-        redirect: "manual",
-        headers: {
-          accept: "application/json",
-          authorization: `Bearer ${apiKey}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          query: parsed.query,
-          type: SEARCH_TYPE,
-          numResults: parsed.maxResults,
-          contents: { highlights: true },
-        }),
-        signal,
-      });
-    } catch (error) {
-      if (options.signal?.aborted) throw cancelled();
-      if (deadline.signal.aborted) throw timeout();
-      if (error instanceof ExaSearchError) throw error;
-      throw new ExaSearchError("NETWORK_ERROR", "Exa search could not reach the provider.", true);
-    }
-
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      throw httpError(response.status);
-    }
-    const raw = await readBoundedJson(response, signal).catch((error: unknown) => {
-      if (options.signal?.aborted) throw cancelled();
-      if (deadline.signal.aborted) throw timeout();
-      throw error;
-    });
-    const output = normalizeResponse(raw, parsed.query, parsed.maxResults);
-    if (Buffer.byteLength(JSON.stringify(output)) > MAX_OUTPUT_BYTES) {
-      throw new ExaSearchError("RESULT_TOO_LARGE", "Exa search results exceed the output limit.");
-    }
-    return output;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function readBoundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
-  const length = response.headers.get("content-length");
-  if (length !== null && Number(length) > MAX_RESPONSE_BYTES) {
-    await response.body?.cancel().catch(() => {});
-    throw new ExaSearchError("RESULT_TOO_LARGE", "Exa search response exceeds the size limit.");
-  }
-  if (response.body === null) throw protocolError();
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-  try {
-    while (true) {
-      signal.throwIfAborted();
-      const { value, done } = await reader.read();
-      if (done) break;
-      received += value.byteLength;
-      if (received > MAX_RESPONSE_BYTES) {
-        await reader.cancel().catch(() => {});
-        throw new ExaSearchError("RESULT_TOO_LARGE", "Exa search response exceeds the size limit.");
-      }
-      chunks.push(value);
-    }
-  } catch (error) {
-    if (error instanceof ExaSearchError) throw error;
-    if (signal.aborted) throw signal.reason;
-    throw new ExaSearchError("NETWORK_ERROR", "Exa search response could not be read.", true);
-  }
-  const bytes = new Uint8Array(received);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    return parseStrictJson(bytes, MAX_RESPONSE_BYTES);
-  } catch {
-    throw protocolError();
-  }
+  return output;
 }
 
 function normalizeResponse(value: unknown, query: string, maxResults: number): ExaSearchOutput {
   // A synthesis search answers with prose instead of a result list; this tool only asks for
   // `type:"auto"`, so a response without `results` is not the answer it requested.
-  if (!isRecord(value) || !Array.isArray(value.results)) throw protocolError();
+  if (!isRecord(value) || !Array.isArray(value.results)) throw errors.protocol();
   const results = value.results.slice(0, maxResults).map((candidate, index): ExaSearchResult => {
-    if (!isRecord(candidate)) throw protocolError();
+    if (!isRecord(candidate)) throw errors.protocol();
     const title = providerText(candidate.title);
-    const url = safeUrl(candidate.url);
+    const url = safeProviderUrl(candidate.url);
     const snippet = highlights(candidate.highlights);
     const publishedAt = publishedDate(candidate.publishedDate);
     if (title === undefined || url === undefined || snippet === undefined || publishedAt === undefined) {
-      throw protocolError();
+      throw errors.protocol();
     }
     return { rank: index + 1, title, url, snippet, publishedAt };
   });
@@ -234,9 +180,9 @@ function highlights(value: unknown): string | undefined {
   if (!Array.isArray(value)) return undefined;
   const texts: string[] = [];
   for (const highlight of value) {
-    if (typeof highlight !== "string" || hasUnpairedSurrogate(highlight)) return undefined;
     const text = providerText(highlight);
-    if (text !== undefined && text !== "") texts.push(text);
+    if (typeof highlight !== "string" || text === undefined) return undefined;
+    if (text !== "") texts.push(text);
   }
   return texts.join(SNIPPET_JOINER);
 }
@@ -249,19 +195,14 @@ function highlights(value: unknown): string | undefined {
  */
 function notices(value: unknown): ExaSearchNotice[] {
   if (value === undefined) return [];
-  if (!Array.isArray(value)) throw protocolError();
+  if (!Array.isArray(value)) throw errors.protocol();
   return value.map((candidate): ExaSearchNotice => {
-    if (!isRecord(candidate)) throw protocolError();
+    if (!isRecord(candidate)) throw errors.protocol();
     const code = candidate.code === undefined ? "" : providerText(candidate.code);
     const message = candidate.message === undefined ? "" : providerText(candidate.message);
-    if (code === undefined || message === undefined) throw protocolError();
+    if (code === undefined || message === undefined) throw errors.protocol();
     return { code, message };
   });
-}
-
-function providerText(value: unknown): string | undefined {
-  if (typeof value !== "string" || hasUnpairedSurrogate(value)) return undefined;
-  return value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
 }
 
 /**
@@ -271,72 +212,5 @@ function providerText(value: unknown): string | undefined {
 function publishedDate(value: unknown): string | null | undefined {
   if (value === undefined || value === null || value === "") return null;
   if (typeof value !== "string" || hasUnpairedSurrogate(value)) return undefined;
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(?:Z|\+00:00|-00:00)$/.exec(value);
-  if (match === null) return undefined;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = Number(match[6]);
-  if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()
-    || hour > 23 || minute > 59 || second > 59) return undefined;
-  const date = new Date(value);
-  return Number.isNaN(date.valueOf()) ? undefined : date.toISOString();
-}
-
-function safeUrl(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  try {
-    const url = new URL(value);
-    if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return undefined;
-    return url.toString();
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Vendor meanings: 400 request validation; 401 missing or invalid key; 402 out of credits or over a
- * spending budget; 403 the team is blocked or the feature is disabled; 429 a key, team or network
- * rate limit; 503 over capacity.
- */
-function httpError(status: number): ExaSearchError {
-  if (status === 400 || status === 413) return new ExaSearchError("UPSTREAM_REQUEST_REJECTED", "Exa search request was rejected.");
-  if (status === 401) return new ExaSearchError("PROVIDER_AUTH_FAILED", "Exa search authentication failed.");
-  if (status === 402) return new ExaSearchError("PROVIDER_BALANCE_REQUIRED", "Exa search account credits are exhausted.");
-  if (status === 429) return new ExaSearchError("RATE_LIMITED", "Exa search rate limit exceeded.", true);
-  if (status === 408 || status >= 500) return new ExaSearchError("PROVIDER_UNAVAILABLE", "Exa search provider is temporarily unavailable.", true);
-  return new ExaSearchError("UPSTREAM_HTTP_ERROR", "Exa search provider returned an unexpected status.");
-}
-
-function invalidInput(message: string): ExaSearchError {
-  return new ExaSearchError("INVALID_ARGUMENT", message);
-}
-
-function protocolError(): ExaSearchError {
-  return new ExaSearchError("UPSTREAM_PROTOCOL_ERROR", "Exa search provider returned an invalid response.");
-}
-
-function timeout(): ExaSearchError {
-  return new ExaSearchError("TIMEOUT", "Exa search timed out.", true);
-}
-
-function cancelled(): ExaSearchError {
-  return new ExaSearchError("CANCELLED", "Exa search was cancelled.");
-}
-
-function hasUnpairedSurrogate(value: string): boolean {
-  for (let index = 0; index < value.length; index++) {
-    const unit = value.charCodeAt(index);
-    if (unit >= 0xd800 && unit <= 0xdbff) {
-      const next = value.charCodeAt(++index);
-      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
-    } else if (unit >= 0xdc00 && unit <= 0xdfff) return true;
-  }
-  return false;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  return utcIsoDate(value, true);
 }

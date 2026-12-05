@@ -1,6 +1,7 @@
 import { defineTool, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { bool, int, num, obj, opt, str, union, lit } from "@earendil-works/pi-schema";
 import type { GovernedTool } from "../tools.js";
+import { errorCode, toolJson, toolFailure } from "../tool-results.js";
 import type { SecretInjectionVault } from "../secrets/injection-vault.js";
 import { assertSafeBrowserUrl } from "./security.js";
 import {
@@ -60,25 +61,12 @@ export type BrowserToolDeps = {
 
 type Client = NonNullable<BrowserLease["client"]>;
 
-function success(payload: unknown, details: Record<string, string | number | boolean | null> = {}): ToolExecutionResult {
-  const text = JSON.stringify(payload, null, 2);
-  return {
-    output: [{ type: "text", text: text.length > 24_000 ? `${text.slice(0, 24_000)}\n…[truncated]` : text }],
-    ...(Object.keys(details).length === 0 ? {} : { details }),
-  };
-}
+const success = (payload: unknown, details?: Record<string, string | number | boolean | null>) => toolJson(payload, details);
 
 function failure(error: unknown, fallbackCode = "BROWSER_TOOL_FAILED"): ToolExecutionResult {
-  const code = typeof (error as { code?: unknown })?.code === "string"
-    ? String((error as { code?: unknown }).code)
-    : fallbackCode;
+  const code = errorCode(error, fallbackCode);
   const message = error instanceof Error ? error.message : String(error);
-  return {
-    isError: true,
-    output: [{ type: "text", text: `${code}: ${message}` }],
-    details: { code },
-    diagnostics: [{ severity: "error", code, message }],
-  };
+  return toolFailure(null, code, message);
 }
 
 /** AxElement compact line: `@eN <role> "name" (x,y)` plus an editable value when present. */

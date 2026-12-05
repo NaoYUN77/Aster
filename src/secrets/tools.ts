@@ -1,6 +1,7 @@
 import { defineExtension, defineTool, type Extension, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { arr, bool, int, map, obj, opt, str, union, lit } from "@earendil-works/pi-schema";
 import type { GovernedTool } from "../tools.js";
+import { errorCode, toolJson, toolFailure } from "../tool-results.js";
 import { assertSafeBrowserUrl } from "../browser/security.js";
 import type { SecretInjectionVault } from "./injection-vault.js";
 import type {
@@ -38,27 +39,9 @@ export type SecretToolDeps = {
   readonly hub?: { readonly broadcast: (event: "secret.injection.requested" | "secret.injection.resolved", data: unknown) => void };
 };
 
-function success(payload: unknown, details: Record<string, string | number | boolean | null> = {}): ToolExecutionResult {
-  const text = JSON.stringify(payload, null, 2);
-  return {
-    output: [{ type: "text", text: text.length > 24_000 ? `${text.slice(0, 24_000)}\n…[truncated]` : text }],
-    ...(Object.keys(details).length === 0 ? {} : { details }),
-  };
-}
-
-function failure(code: string, message: string): ToolExecutionResult {
-  return {
-    isError: true,
-    output: [{ type: "text", text: `${code}: ${message}` }],
-    details: { code },
-    diagnostics: [{ severity: "error", code, message }],
-  };
-}
-
-function codeOf(error: unknown, fallback: string): string {
-  const code = (error as { code?: unknown })?.code;
-  return typeof code === "string" ? code : fallback;
-}
+const success = (payload: unknown, details?: Record<string, string | number | boolean | null>) => toolJson(payload, details);
+const failure = (code: string, message: string) => toolFailure(null, code, message);
+const codeOf = errorCode;
 
 export function createSecretTools(deps: SecretToolDeps): GovernedTool[] {
   const fetchImpl = deps.fetchImpl ?? fetch;

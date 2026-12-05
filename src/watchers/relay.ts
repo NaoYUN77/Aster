@@ -1,6 +1,7 @@
 import type { WatchRuntimeStore } from "./store.js";
 import { eventsForSource, normalizeWebhook } from "./github.js";
 import { WatchError } from "./store.js";
+import { abortableSleep } from "../sleep.js";
 
 /**
  * Long-poll client for the public relay.
@@ -217,18 +218,7 @@ export type RelayLoopOptions = RelayTickOptions & {
   readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 };
 
-function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const finish = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", finish);
-      resolve();
-    };
-    const timer = setTimeout(finish, ms);
-    signal.addEventListener("abort", finish, { once: true });
-  });
-}
+const defaultSleep = (ms: number, signal: AbortSignal): Promise<void> => abortableSleep(ms, signal).promise;
 
 /**
  * The relay's own loop. A long poll that returns immediately (baseline pull) is followed by no

@@ -24,6 +24,7 @@ import type {
   ModelRoutingConfig,
   SupportedApi,
 } from "./types.js";
+import { isRecord } from "../records.js";
 
 /**
  * Single failure type for the whole configuration surface. `statusCode` maps each code to the
@@ -87,9 +88,6 @@ const ROUTING_VERSION = 1;
 const MAX_CATALOG_PATH_CHARS = 256;
 const MODALITIES: readonly string[] = ["text", "image"];
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function isApi(value: unknown): value is SupportedApi {
   return typeof value === "string" && (SUPPORTED_APIS as readonly string[]).includes(value);

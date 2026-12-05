@@ -1,4 +1,5 @@
 import { splitReply } from "../messages.js";
+import { abortableSleep } from "../sleep.js";
 import { errorCode } from "../errors.js";
 import { NO_REPORT, ROUTINE_DEFAULTS, type RoutineRow, type RoutineRunRequest, type RoutineRunner, type RoutineTickResult, type RunRow, type RoutinesConfig } from "./protocol.js";
 import { isNoReport, type SqliteRoutineStore } from "./store.js";
@@ -296,18 +297,13 @@ ${report}`;
   }
 
   function sleep(ms: number, runSignal: AbortSignal): Promise<void> {
-    if (runSignal.aborted) return Promise.resolve();
-    return new Promise((resolve) => {
-      const finish = () => {
-        clearTimeout(timer);
-        runSignal.removeEventListener("abort", finish);
-        if (wake === finish) wake = undefined;
-        resolve();
-      };
-      const timer = setTimeout(finish, ms);
-      wake = finish;
-      runSignal.addEventListener("abort", finish, { once: true });
-    });
+    const nap = abortableSleep(ms, runSignal);
+    const finish = () => {
+      if (wake === finish) wake = undefined;
+      nap.wake();
+    };
+    wake = finish;
+    return nap.promise;
   }
 
   async function loopBody(runSignal: AbortSignal): Promise<void> {

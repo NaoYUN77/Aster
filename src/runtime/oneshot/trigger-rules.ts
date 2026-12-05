@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { stmtCache, type PreparedStatement } from "../../sqlite.js";
+import { requireText as sharedRequireText } from "../../records.js";
 
 /**
  * Persistent trigger rules for the two-level inbox.
@@ -104,16 +106,8 @@ type RuleDbRow = {
   updated_at: string;
 };
 
-function requireText(value: string | undefined, field: string): string {
-  const trimmed = typeof value === "string" ? value.trim() : "";
-  if (trimmed.length === 0) {
-    throw new TriggerRuleError("TRIGGER_RULE_INVALID", `${field} must not be empty`);
-  }
-  if (trimmed.length > MAX_TEXT_CHARS) {
-    throw new TriggerRuleError("TRIGGER_RULE_INVALID", `${field} is too long`);
-  }
-  return trimmed;
-}
+const requireText = (value: string | undefined, field: string): string =>
+  sharedRequireText(value, field, MAX_TEXT_CHARS, (message) => new TriggerRuleError("TRIGGER_RULE_INVALID", message));
 
 function parseFilter(json: string): Record<string, string> {
   try {
@@ -196,26 +190,19 @@ function validateDeliveryMode(mode: TriggerDeliveryMode | undefined): TriggerDel
 
 export class SqliteTriggerRuleStore {
   readonly #db: DatabaseSync;
-  readonly #stmts = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
   /** kind → enabled rules, in `listRules` order. Rebuilt lazily; cleared on every write. */
   #enabledByKind: Map<string, TriggerRule[]> | null = null;
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.#db = new DatabaseSync(path);
+    this.#stmt = stmtCache(this.#db);
     this.#db.exec("PRAGMA busy_timeout = 5000");
     this.#db.exec("PRAGMA foreign_keys = ON");
     for (const statement of TRIGGER_RULES_SCHEMA_SQL) this.#db.exec(statement);
   }
 
-  #stmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
-    let stmt = this.#stmts.get(sql);
-    if (stmt === undefined) {
-      stmt = this.#db.prepare(sql);
-      this.#stmts.set(sql, stmt);
-    }
-    return stmt;
-  }
+  readonly #stmt: (sql: string) => PreparedStatement;
 
   close(): void {
     this.#db.close();

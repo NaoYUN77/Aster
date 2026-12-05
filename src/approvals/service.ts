@@ -255,11 +255,7 @@ export class ApprovalService {
     for (const row of rows) {
       const expiresMs = Date.parse(row.expires_at);
       if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
-        this.db.prepare(`
-          UPDATE approval_requests
-          SET status = 'expired', resolved_at = ?, decision_reason = 'Approval request expired while offline'
-          WHERE id = ? AND status = 'pending'
-        `).run(nowIso, row.id);
+        this.updateResolution(row.id, "expired", nowIso, "Approval request expired while offline");
         continue;
       }
       this.durablePending.set(row.id, {
@@ -302,17 +298,8 @@ export class ApprovalService {
         }
         if (!live) {
           this.durablePending.delete(id);
-          this.db.prepare(`
-            UPDATE approval_requests
-            SET status = 'interrupted', resolved_at = ?, decision_reason = 'Durable task ended before approval was resolved'
-            WHERE id = ? AND status = 'pending'
-          `).run(nowIso, id);
-          this.hub?.broadcast("approval.resolved", {
-            ...entry.view,
-            status: "interrupted",
-            resolvedAt: nowIso,
-            decisionReason: "Durable task ended before approval was resolved",
-          });
+          this.updateResolution(id, "interrupted", nowIso, "Durable task ended before approval was resolved");
+          this.resolvedView(entry.view, "interrupted", nowIso, "Durable task ended before approval was resolved");
         }
       }
     }
@@ -385,22 +372,7 @@ export class ApprovalService {
       input.signalKey,
     );
 
-    const view: ApprovalRequestView = {
-      id: input.id,
-      status: "pending",
-      caller: input.caller,
-      toolName: input.toolName,
-      args: parsedArgs,
-      rule: input.evaluation.rule,
-      reason: input.evaluation.reason,
-      categoryKey: input.evaluation.categoryKey,
-      summary: input.evaluation.summary,
-      createdAt,
-      expiresAt,
-      resolvedAt: null,
-      decisionReason: null,
-    };
-
+    const view = this.pendingView(input.id, input, parsedArgs, createdAt, expiresAt);
     const wasEmpty = this.pendingCount === 0;
     this.durablePending.set(input.id, {
       view,
@@ -421,22 +393,59 @@ export class ApprovalService {
       if (entry.taskId !== taskId) continue;
       this.durablePending.delete(id);
       try {
-        this.db.prepare(`
-          UPDATE approval_requests
-          SET status = ?, resolved_at = ?, decision_reason = ?
-          WHERE id = ? AND status = 'pending'
-        `).run(status, nowIso, reason, id);
+        this.updateResolution(id, status, nowIso, reason);
       } catch (error) {
         this.log(`Durable approval settle failed (${id}): ${error instanceof Error ? error.message : String(error)}`);
       }
-      this.hub?.broadcast("approval.resolved", {
-        ...entry.view,
-        status,
-        resolvedAt: nowIso,
-        decisionReason: reason,
-      });
+      this.resolvedView(entry.view, status, nowIso, reason);
     }
     if (this.pendingCount === 0) this.notifyWaitActive(false);
+  }
+
+  /** Persist a resolution. Only a still-pending row is touched; a settled row wins. */
+  private updateResolution(id: string, status: ApprovalStatus, resolvedAt: string, reason: string | null): void {
+    this.db.prepare(`
+      UPDATE approval_requests
+      SET status = ?, resolved_at = ?, decision_reason = ?
+      WHERE id = ? AND status = 'pending'
+    `).run(status, resolvedAt, reason, id);
+  }
+
+  /** Broadcast the settled view; every resolution path ends with the same projection. */
+  private resolvedView(
+    view: ApprovalRequestView,
+    status: Exclude<ApprovalStatus, "pending">,
+    resolvedAt: string,
+    reason: string | null,
+  ): ApprovalRequestView {
+    const updated: ApprovalRequestView = { ...view, status, resolvedAt, decisionReason: reason };
+    this.hub?.broadcast("approval.resolved", updated);
+    return updated;
+  }
+
+  /** The pending view both creation paths build from their input. */
+  private pendingView(
+    id: string,
+    input: RequestApprovalInput,
+    args: unknown,
+    createdAt: string,
+    expiresAt: string,
+  ): ApprovalRequestView {
+    return {
+      id,
+      status: "pending",
+      caller: input.caller,
+      toolName: input.toolName,
+      args,
+      rule: input.evaluation.rule,
+      reason: input.evaluation.reason,
+      categoryKey: input.evaluation.categoryKey,
+      summary: input.evaluation.summary,
+      createdAt,
+      expiresAt,
+      resolvedAt: null,
+      decisionReason: null,
+    };
   }
 
   private allowCategory(runScopeId: string, categoryKey: string): void {
@@ -530,22 +539,7 @@ export class ApprovalService {
       expiresAt,
     );
 
-    const view: ApprovalRequestView = {
-      id,
-      status: "pending",
-      caller: input.caller,
-      toolName: input.toolName,
-      args: parsedArgs,
-      rule: input.evaluation.rule,
-      reason: input.evaluation.reason,
-      categoryKey: input.evaluation.categoryKey,
-      summary: input.evaluation.summary,
-      createdAt,
-      expiresAt,
-      resolvedAt: null,
-      decisionReason: null,
-    };
-
+    const view = this.pendingView(id, input, parsedArgs, createdAt, expiresAt);
     const wasEmpty = this.pendingCount === 0;
 
     return new Promise<ApprovalOutcome>((resolvePromise, rejectPromise) => {
@@ -561,21 +555,11 @@ export class ApprovalService {
         }
         const resolvedAt = new Date().toISOString();
         try {
-          this.db.prepare(`
-            UPDATE approval_requests
-            SET status = ?, resolved_at = ?, decision_reason = ?
-            WHERE id = ? AND status = 'pending'
-          `).run(status, resolvedAt, decisionReason, id);
+          this.updateResolution(id, status, resolvedAt, decisionReason);
         } catch (error) {
           this.log(`Approval update failed (${id}): ${error instanceof Error ? error.message : String(error)}`);
         }
-        const updated: ApprovalRequestView = {
-          ...view,
-          status,
-          resolvedAt,
-          decisionReason,
-        };
-        this.hub?.broadcast("approval.resolved", updated);
+        const updated = this.resolvedView(view, status, resolvedAt, decisionReason);
         if (this.pendingCount === 0) this.notifyWaitActive(false);
         return updated;
       };
@@ -652,24 +636,11 @@ export class ApprovalService {
       waiter.cleanupAbort();
       this.pending.delete(id);
 
-      this.db.prepare(`
-        UPDATE approval_requests
-        SET status = ?, resolved_at = ?, decision_reason = ?
-        WHERE id = ? AND status = 'pending'
-      `).run(status, resolvedAt, trimmedReason, id);
-
+      this.updateResolution(id, status, resolvedAt, trimmedReason);
       if (input.decision === "approve_similar") {
         this.allowCategory(waiter.runScopeId, waiter.view.categoryKey);
       }
-
-      const updated: ApprovalRequestView = {
-        ...waiter.view,
-        status,
-        resolvedAt,
-        decisionReason: trimmedReason,
-      };
-
-      this.hub?.broadcast("approval.resolved", updated);
+      const updated = this.resolvedView(waiter.view, status, resolvedAt, trimmedReason);
       if (this.pendingCount === 0) this.notifyWaitActive(false);
 
       if (input.decision === "deny") {
@@ -685,24 +656,11 @@ export class ApprovalService {
     const entry = durable!;
     this.durablePending.delete(id);
 
-    this.db.prepare(`
-      UPDATE approval_requests
-      SET status = ?, resolved_at = ?, decision_reason = ?
-      WHERE id = ? AND status = 'pending'
-    `).run(status, resolvedAt, trimmedReason, id);
-
+    this.updateResolution(id, status, resolvedAt, trimmedReason);
     if (input.decision === "approve_similar") {
       this.allowCategory(entry.runScopeId, entry.view.categoryKey);
     }
-
-    const updated: ApprovalRequestView = {
-      ...entry.view,
-      status,
-      resolvedAt,
-      decisionReason: trimmedReason,
-    };
-
-    this.hub?.broadcast("approval.resolved", updated);
+    const updated = this.resolvedView(entry.view, status, resolvedAt, trimmedReason);
     if (this.pendingCount === 0) this.notifyWaitActive(false);
 
     const payload: DurableApprovalSignalPayload = input.decision === "deny"
@@ -726,11 +684,7 @@ export class ApprovalService {
       waiter.cleanupAbort();
       this.pending.delete(id);
       try {
-        this.db.prepare(`
-          UPDATE approval_requests
-          SET status = 'interrupted', resolved_at = ?, decision_reason = 'Service shutting down'
-          WHERE id = ? AND status = 'pending'
-        `).run(now, id);
+        this.updateResolution(id, "interrupted", now, "Service shutting down");
       } catch {
         // Best-effort during shutdown.
       }

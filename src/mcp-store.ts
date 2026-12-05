@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { McpConfigError } from "./mcp-config.js";
+import { isRecord } from "./records.js";
 
 /**
  * Raw (unresolved) file access for `mcp.json`. `readMcpConfig` resolves `${ENV}` references at load
@@ -153,6 +154,3 @@ export function describeServerEntry(entry: McpServerEntry | undefined): {
   return out;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}

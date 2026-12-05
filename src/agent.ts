@@ -901,34 +901,43 @@ export async function openAgent(
       liveBridge = await attachLiveStreamBridge(root, options.hub, context, (line) => console.error(line));
     }
 
-    /**
-     * The conversation a standing task lives in: its own history, its own memory, its own workspace.
-     * The instruction and the tool removals are fixed at creation, so a later turn cannot redefine
-     * what the task is or widen what it may do.
-     */
-    async function openRoutineConversation(input: RoutineRunRequest): Promise<Conversation> {
-      const cwd = join(config.dataDir, "workspace", "routines", String(input.routineId));
+    /** The per-routine workspace directory, created on demand. */
+    async function routineWorkspace(routineId: number | string): Promise<string> {
+      const cwd = join(config.dataDir, "workspace", "routines", String(routineId));
       await mkdir(cwd, { recursive: true });
+      return cwd;
+    }
+
+    /**
+     * The agent payload every routine conversation is opened or reconfigured with. Routine runs
+     * ride the chat role: their model follows the routing, not the env pair. The instruction is
+     * fixed at creation, so a later turn cannot redefine what the task is or widen what it may do.
+     */
+    function routineAgentConfig(cwd: string, input: RoutineRunRequest) {
+      return {
+        model: modelConfigService === undefined
+          ? { provider: config.provider, modelId: config.model }
+          : modelConfigService.resolveRole("chat"),
+        cwd,
+        compaction: { enabled: true, backgroundTokens: 0 },
+        instructions: buildRoutineInstructions({
+          workingDirectory: cwd,
+          title: input.title,
+          brief: input.brief,
+          timezone: input.timezone,
+          delivery: input.delivery,
+          browser: config.browser !== undefined,
+          reminders: options.reminderStore !== undefined,
+          ...(options.skills === undefined ? {} : { skills: options.skills.summaries() }),
+        }),
+      };
+    }
+
+    async function openRoutineConversation(input: RoutineRunRequest): Promise<Conversation> {
+      const cwd = await routineWorkspace(input.routineId);
       const conversation = await harness.createConversation({
         ownership: { kind: "ownerless" },
-        agent: {
-          // Routine runs ride the chat role: their model follows the routing, not the env pair.
-          model: modelConfigService === undefined
-            ? { provider: config.provider, modelId: config.model }
-            : modelConfigService.resolveRole("chat"),
-          cwd,
-          compaction: { enabled: true, backgroundTokens: 0 },
-          instructions: buildRoutineInstructions({
-            workingDirectory: cwd,
-            title: input.title,
-            brief: input.brief,
-            timezone: input.timezone,
-            delivery: input.delivery,
-            browser: config.browser !== undefined,
-            reminders: options.reminderStore !== undefined,
-            ...(options.skills === undefined ? {} : { skills: options.skills.summaries() }),
-          }),
-        },
+        agent: routineAgentConfig(cwd, input),
       }, context);
       routineConversationIds.add(String(conversation.id));
       conversationWriteBoundaries.set(String(conversation.id), cwd);
@@ -1427,31 +1436,14 @@ export async function openAgent(
           ? undefined
           : await harness.conversation(input.conversationId as ConversationId, context);
         const target = existing ?? await openRoutineConversation(input);
+        const cwd = await routineWorkspace(input.routineId);
         if (existing !== undefined) {
-          const cwd = join(config.dataDir, "workspace", "routines", String(input.routineId));
-          await mkdir(cwd, { recursive: true });
-          await target.configure({
-            // The same chat-role expression a fresh routine conversation is created with, so a
-            // routing change reaches an existing conversation on its next scheduled run too.
-            model: modelConfigService === undefined
-              ? { provider: config.provider, modelId: config.model }
-              : modelConfigService.resolveRole("chat"),
-            cwd,
-            compaction: { enabled: true, backgroundTokens: 0 },
-            instructions: buildRoutineInstructions({
-              workingDirectory: cwd,
-              title: input.title,
-              brief: input.brief,
-              timezone: input.timezone,
-              delivery: input.delivery,
-              browser: config.browser !== undefined,
-              reminders: options.reminderStore !== undefined,
-              ...(options.skills === undefined ? {} : { skills: options.skills.summaries() }),
-            }),
-          }, context);
+          // The same chat-role expression a fresh routine conversation is created with, so a
+          // routing change reaches an existing conversation on its next scheduled run too.
+          await target.configure(routineAgentConfig(cwd, input), context);
         }
         routineConversationIds.add(String(target.id));
-        conversationWriteBoundaries.set(String(target.id), join(config.dataDir, "workspace", "routines", String(input.routineId)));
+        conversationWriteBoundaries.set(String(target.id), cwd);
         // A scheduled run is its own bounded run; earlier repeats or errors must not halt it.
         loopGuard.reset();
         const requestTrace = beginRequest({

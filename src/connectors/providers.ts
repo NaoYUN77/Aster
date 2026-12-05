@@ -1,4 +1,5 @@
 import { ConnectorError } from "./errors.js";
+import { isRecord } from "./http.js";
 import { isOAuthProvider, type ConnectorProvider, type OAuthProvider } from "./store.js";
 
 /** The provider-independent token shape used by both vaults. Never logged. */
@@ -57,6 +58,42 @@ export type ProviderSpec = {
   readonly profile: (token: string, fetchImpl: typeof fetch, signal: AbortSignal) => Promise<string>;
 };
 
+
+/**
+ * One profile request, one label. Each provider fetches a "who am I" document and picks the
+ * first non-empty candidate field for the connection's display label; a bad response or a
+ * missing label is an upstream failure either way.
+ */
+function profileFrom(
+  name: string,
+  url: string,
+  pick: (body: Record<string, unknown>) => string | undefined,
+  init?: { readonly method?: string; readonly headers?: Readonly<Record<string, string>>; readonly body?: string },
+): ProviderSpec["profile"] {
+  return async (token, fetchImpl, signal) => {
+    const response = await fetchImpl(url, {
+      ...(init?.method === undefined ? {} : { method: init.method }),
+      headers: { authorization: `Bearer ${token}`, accept: "application/json", ...init?.headers },
+      ...(init?.body === undefined ? {} : { body: init.body }),
+      signal,
+    });
+    if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", `${name} profile request failed`);
+    const body = await boundedJson(response);
+    const label = pick(body);
+    if (label === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", `${name} profile response was invalid`);
+    return label;
+  };
+}
+
+const text = (value: unknown): string | undefined =>
+  typeof value === "string" && value !== "" ? value : undefined;
+
+const firstOf = (...values: unknown[]): string | undefined =>
+  values.map(text).find((value) => value !== undefined);
+
+const child = (value: unknown): Record<string, unknown> | undefined =>
+  isRecord(value) ? value : undefined;
+
 export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
   github: {
     authorizeUrl: "https://github.com/login/oauth/authorize",
@@ -64,21 +101,9 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     clientIdSecret: "github_client_id",
     clientSecretSecret: "github_client_secret",
     pkce: true,
-    profile: async (token, fetchImpl, signal) => {
-      const response = await fetchImpl("https://api.github.com/user", {
-        headers: {
-          authorization: `Bearer ${token}`,
-          accept: "application/vnd.github+json",
-          "user-agent": "aster-connector",
-        },
-        signal,
-      });
-      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "GitHub profile request failed");
-      const body = await boundedJson(response);
-      const login = typeof body.login === "string" ? body.login : "";
-      if (login === "") throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "GitHub profile response was invalid");
-      return login;
-    },
+    profile: profileFrom("GitHub", "https://api.github.com/user", (body) => text(body.login), {
+      headers: { accept: "application/vnd.github+json", "user-agent": "aster-connector" },
+    }),
   },
   gmail: {
     authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
@@ -92,17 +117,7 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
       include_granted_scopes: "true",
     },
     refreshScope: "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send",
-    profile: async (token, fetchImpl, signal) => {
-      const response = await fetchImpl("https://gmail.googleapis.com/gmail/v1/users/me/profile", {
-        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-        signal,
-      });
-      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Gmail profile request failed");
-      const body = await boundedJson(response);
-      const address = typeof body.emailAddress === "string" ? body.emailAddress : "";
-      if (address === "") throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Gmail profile response was invalid");
-      return address;
-    },
+    profile: profileFrom("Gmail", "https://gmail.googleapis.com/gmail/v1/users/me/profile", (body) => text(body.emailAddress)),
   },
   outlook: {
     authorizeUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
@@ -114,21 +129,8 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     // or Microsoft returns no refresh token.
     tokenScope: "offline_access User.Read Mail.ReadWrite Mail.Send",
     refreshScope: "offline_access User.Read Mail.ReadWrite Mail.Send",
-    profile: async (token, fetchImpl, signal) => {
-      const response = await fetchImpl(
-        "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName",
-        { headers: { authorization: `Bearer ${token}`, accept: "application/json" }, signal },
-      );
-      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Microsoft Graph profile request failed");
-      const body = await boundedJson(response);
-      const mail = typeof body.mail === "string" && body.mail !== "" ? body.mail : undefined;
-      const principal = typeof body.userPrincipalName === "string" && body.userPrincipalName !== ""
-        ? body.userPrincipalName
-        : undefined;
-      const label = mail ?? principal;
-      if (label === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Microsoft Graph profile response was invalid");
-      return label;
-    },
+    profile: profileFrom("Microsoft Graph", "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName",
+      (body) => firstOf(body.mail, body.userPrincipalName)),
   },
   linear: {
     authorizeUrl: "https://linear.app/oauth/authorize",
@@ -137,32 +139,14 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     clientSecretSecret: "linear_client_secret",
     // Linear documents code_challenge + code_challenge_method=S256 (and code_verifier on exchange).
     pkce: true,
-    profile: async (token, fetchImpl, signal) => {
-      const response = await fetchImpl("https://api.linear.app/graphql", {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          accept: "application/json",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ query: "{ viewer { name email } }" }),
-        signal,
-      });
-      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Linear profile request failed");
-      const body = await boundedJson(response);
-      const data = typeof body.data === "object" && body.data !== null && !Array.isArray(body.data)
-        ? body.data as Record<string, unknown>
-        : undefined;
-      const viewer = data !== undefined && typeof data.viewer === "object" && data.viewer !== null
-        && !Array.isArray(data.viewer)
-        ? data.viewer as Record<string, unknown>
-        : undefined;
-      const name = viewer !== undefined && typeof viewer.name === "string" && viewer.name !== "" ? viewer.name : undefined;
-      const email = viewer !== undefined && typeof viewer.email === "string" && viewer.email !== "" ? viewer.email : undefined;
-      const label = name ?? email;
-      if (label === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Linear profile response was invalid");
-      return label;
-    },
+    profile: profileFrom("Linear", "https://api.linear.app/graphql", (body) => {
+      const viewer = child(child(body.data)?.viewer);
+      return viewer === undefined ? undefined : firstOf(viewer.name, viewer.email);
+    }, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query: "{ viewer { name email } }" }),
+    }),
   },
   notion: {
     authorizeUrl: "https://api.notion.com/v1/oauth/authorize",
@@ -174,28 +158,9 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     sendScope: false,
     authorizeParams: { owner: "user" },
     tokenRequest: "basic-json",
-    profile: async (token, fetchImpl, signal) => {
-      const response = await fetchImpl("https://api.notion.com/v1/users/me", {
-        headers: {
-          authorization: `Bearer ${token}`,
-          "notion-version": "2022-06-28",
-          accept: "application/json",
-        },
-        signal,
-      });
-      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Notion profile request failed");
-      const body = await boundedJson(response);
-      const name = typeof body.name === "string" && body.name !== "" ? body.name : undefined;
-      const bot = typeof body.bot === "object" && body.bot !== null && !Array.isArray(body.bot)
-        ? body.bot as Record<string, unknown>
-        : undefined;
-      const workspace = bot !== undefined && typeof bot.workspace_name === "string" && bot.workspace_name !== ""
-        ? bot.workspace_name
-        : undefined;
-      const label = name ?? workspace;
-      if (label === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Notion profile response was invalid");
-      return label;
-    },
+    profile: profileFrom("Notion", "https://api.notion.com/v1/users/me",
+      (body) => firstOf(body.name, child(body.bot)?.workspace_name),
+      { headers: { "notion-version": "2022-06-28" } }),
   },
   google_calendar: {
     authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
@@ -234,21 +199,10 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     // credentials inside rather than a form post.
     pkce: true,
     tokenRequest: "json",
-    profile: async (token, fetchImpl, signal) => {
-      const response = await fetchImpl("https://open.feishu.cn/open-apis/authen/v1/user_info", {
-        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-        signal,
-      });
-      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Feishu profile request failed");
-      const body = await boundedJson(response);
-      const data = typeof body.data === "object" && body.data !== null && !Array.isArray(body.data)
-        ? body.data as Record<string, unknown>
-        : undefined;
-      const label = [data?.name, data?.en_name, data?.email]
-        .find((value): value is string => typeof value === "string" && value !== "");
-      if (label === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Feishu profile response was invalid");
-      return label;
-    },
+    profile: profileFrom("Feishu", "https://open.feishu.cn/open-apis/authen/v1/user_info", (body) => {
+      const data = child(body.data);
+      return data === undefined ? undefined : firstOf(data.name, data.en_name, data.email);
+    }),
   },
   slack: {
     authorizeUrl: "https://slack.com/oauth/v2/authorize",
@@ -266,21 +220,10 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
       const nested = authed !== undefined && typeof authed.access_token === "string" && authed.access_token !== "";
       return tokenFromJson(nested ? authed : body, nowMs);
     },
-    profile: async (token, fetchImpl, signal) => {
-      const response = await fetchImpl("https://slack.com/api/users.identity", {
-        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-        signal,
-      });
-      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Slack profile request failed");
-      const body = await boundedJson(response);
-      const user = typeof body.user === "object" && body.user !== null && !Array.isArray(body.user)
-        ? body.user as Record<string, unknown>
-        : undefined;
-      const label = [user?.name, user?.email]
-        .find((value): value is string => typeof value === "string" && value !== "");
-      if (label === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Slack profile response was invalid");
-      return label;
-    },
+    profile: profileFrom("Slack", "https://slack.com/api/users.identity", (body) => {
+      const user = child(body.user);
+      return user === undefined ? undefined : firstOf(user.name, user.email);
+    }),
   },
   discord: {
     authorizeUrl: "https://discord.com/oauth2/authorize",
@@ -288,18 +231,7 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     clientIdSecret: "discord_client_id",
     clientSecretSecret: "discord_client_secret",
     pkce: false,
-    profile: async (token, fetchImpl, signal) => {
-      const response = await fetchImpl("https://discord.com/api/users/@me", {
-        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-        signal,
-      });
-      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Discord profile request failed");
-      const body = await boundedJson(response);
-      const label = [body.global_name, body.username]
-        .find((value): value is string => typeof value === "string" && value !== "");
-      if (label === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Discord profile response was invalid");
-      return label;
-    },
+    profile: profileFrom("Discord", "https://discord.com/api/users/@me", (body) => firstOf(body.global_name, body.username)),
   },
   spotify: {
     authorizeUrl: "https://accounts.spotify.com/authorize",
@@ -309,18 +241,7 @@ export const PROVIDERS: Readonly<Record<OAuthProvider, ProviderSpec>> = {
     // Spotify documents S256 PKCE and accepts a secretless exchange for public clients.
     pkce: true,
     secretOptional: true,
-    profile: async (token, fetchImpl, signal) => {
-      const response = await fetchImpl("https://api.spotify.com/v1/me", {
-        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-        signal,
-      });
-      if (!response.ok) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Spotify profile request failed");
-      const body = await boundedJson(response);
-      const label = [body.display_name, body.id, body.email]
-        .find((value): value is string => typeof value === "string" && value !== "");
-      if (label === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Spotify profile response was invalid");
-      return label;
-    },
+    profile: profileFrom("Spotify", "https://api.spotify.com/v1/me", (body) => firstOf(body.display_name, body.id, body.email)),
   },
 };
 

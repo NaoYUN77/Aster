@@ -3,6 +3,7 @@ import type { WatchRuntimeStore } from "./store.js";
 import { FeedCheck } from "./feed.js";
 import { GithubReconcileCheck } from "./github.js";
 import { watchReasonCode } from "./store.js";
+import { addSeconds } from "./protocol.js";
 
 /**
  * The polling half's scheduling loop.
@@ -35,9 +36,6 @@ export function backoffSeconds(intervalSec: number, failuresBefore: number): num
   return Math.min(intervalSec * 2 ** exponent, MAX_BACKOFF_SECONDS);
 }
 
-function addSeconds(now: Date, seconds: number): string {
-  return new Date(now.getTime() + seconds * 1_000).toISOString();
-}
 
 /** Choose the adapter for a source. Unknown kinds are refused rather than fetched blind. */
 export function createSourceCheck(

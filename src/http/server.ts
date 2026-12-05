@@ -163,6 +163,32 @@ function errorBody(code: string, message: string): ErrorBody {
   return { error: { code, message } };
 }
 
+/** A 400 for a malformed JSON payload — every mutating route answers it identically. */
+function invalidRequest(reply: FastifyReply): FastifyReply {
+  return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
+}
+
+/** A 503 for a feature this host was not configured with. */
+function disabled(reply: FastifyReply, code: string, message: string): FastifyReply {
+  return reply.code(503).send(errorBody(code, message));
+}
+
+type RouteHandler = (request: FastifyRequest, reply: FastifyReply) => unknown;
+
+/** Run a route body; a throw is answered by the feature's error mapper, never by Fastify's 500. */
+function guarded(
+  mapError: (error: unknown, reply: FastifyReply) => unknown,
+  handler: RouteHandler,
+): RouteHandler {
+  return async (request, reply) => {
+    try {
+      return await handler(request, reply);
+    } catch (error) {
+      return mapError(error, reply);
+    }
+  };
+}
+
 /**
  * CORS headers for a hijacked response. `reply.hijack()` hands the socket to the route, so
  * `@fastify/cors` never sees the response and cannot add `Access-Control-Allow-Origin`. Echo the
@@ -561,100 +587,64 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { items: modelConfig.listProviders() };
   });
 
-  app.post("/api/v1/providers", async (request, reply) => {
+  app.post("/api/v1/providers", guarded(modelConfigReply, async (request, reply) => {
     if (modelConfig === undefined) return modelConfigUnavailable(reply);
-    if (!isBodyObject(request.body)) {
-      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
-    }
-    try {
-      const provider = await modelConfig.createProvider(request.body as ProviderCreateInput);
-      return reply.code(201).send({ provider });
-    } catch (error) {
-      return modelConfigReply(error, reply);
-    }
-  });
+    if (!isBodyObject(request.body)) return invalidRequest(reply);
+    const provider = await modelConfig.createProvider(request.body as ProviderCreateInput);
+    return reply.code(201).send({ provider });
+  }));
 
-  app.patch("/api/v1/providers/:id", async (request, reply) => {
+  app.patch("/api/v1/providers/:id", guarded(modelConfigReply, async (request, reply) => {
     if (modelConfig === undefined) return modelConfigUnavailable(reply);
-    if (!isBodyObject(request.body)) {
-      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
-    }
+    if (!isBodyObject(request.body)) return invalidRequest(reply);
     const { id } = request.params as { id: string };
-    try {
-      const provider = await modelConfig.updateProvider(id, request.body as ProviderUpdateInput);
-      return { provider };
-    } catch (error) {
-      return modelConfigReply(error, reply);
-    }
-  });
+    const provider = await modelConfig.updateProvider(id, request.body as ProviderUpdateInput);
+    return { provider };
+  }));
 
-  app.delete("/api/v1/providers/:id", async (request, reply) => {
+  app.delete("/api/v1/providers/:id", guarded(modelConfigReply, async (request, reply) => {
     if (modelConfig === undefined) return modelConfigUnavailable(reply);
     const { id } = request.params as { id: string };
-    try {
-      await modelConfig.deleteProvider(id);
-      return reply.code(204).send();
-    } catch (error) {
-      return modelConfigReply(error, reply);
-    }
-  });
+    await modelConfig.deleteProvider(id);
+    return reply.code(204).send();
+  }));
 
   // Dry-run connectivity probe of a draft: nothing is persisted, diagnostics stay 200.
-  app.post("/api/v1/providers/test", async (request, reply) => {
+  app.post("/api/v1/providers/test", guarded(modelConfigReply, async (request, reply) => {
     if (modelConfig === undefined) return modelConfigUnavailable(reply);
-    if (!isBodyObject(request.body)) {
-      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
-    }
-    try {
-      return await modelConfig.testProvider(request.body as ProviderTestInput);
-    } catch (error) {
-      return modelConfigReply(error, reply);
-    }
-  });
+    if (!isBodyObject(request.body)) return invalidRequest(reply);
+    return await modelConfig.testProvider(request.body as ProviderTestInput);
+  }));
 
   // Connectivity probe of a saved provider, using its stored credential server-side only.
-  app.post("/api/v1/providers/:id/test", async (request, reply) => {
+  app.post("/api/v1/providers/:id/test", guarded(modelConfigReply, async (request, reply) => {
     if (modelConfig === undefined) return modelConfigUnavailable(reply);
     const { id } = request.params as { id: string };
     const body = request.body as { modelId?: unknown } | undefined;
     const modelId = typeof body?.modelId === "string" && body.modelId !== "" ? body.modelId : undefined;
-    try {
-      return await modelConfig.testSavedProvider(id, modelId);
-    } catch (error) {
-      return modelConfigReply(error, reply);
-    }
-  });
+    return await modelConfig.testSavedProvider(id, modelId);
+  }));
 
-  app.post("/api/v1/providers/:id/models/refresh", async (request, reply) => {
+  app.post("/api/v1/providers/:id/models/refresh", guarded(modelConfigReply, async (request, reply) => {
     if (modelConfig === undefined) return modelConfigUnavailable(reply);
     const { id } = request.params as { id: string };
-    try {
-      return await modelConfig.refreshProviderModels(id);
-    } catch (error) {
-      return modelConfigReply(error, reply);
-    }
-  });
+    return await modelConfig.refreshProviderModels(id);
+  }));
 
   app.get("/api/v1/model-routing", async (_request, reply) => {
     if (modelConfig === undefined) return modelConfigUnavailable(reply);
     return modelConfig.routing();
   });
 
-  app.put("/api/v1/model-routing", async (request, reply) => {
+  app.put("/api/v1/model-routing", guarded(modelConfigReply, async (request, reply) => {
     if (modelConfig === undefined) return modelConfigUnavailable(reply);
-    if (!isBodyObject(request.body)) {
-      return reply.code(400).send(errorBody("INVALID_REQUEST", "请求参数不合法"));
-    }
-    try {
-      const update = await modelConfig.setRouting(request.body as ModelRoutingConfig);
-      // Same running-state rule as /models/select: a request in flight keeps its model; the
-      // new routing takes effect on the next request.
-      const running = store.active() !== undefined;
-      return { ...update, effective: running ? "next_request" : "immediate" };
-    } catch (error) {
-      return modelConfigReply(error, reply);
-    }
-  });
+    if (!isBodyObject(request.body)) return invalidRequest(reply);
+    const update = await modelConfig.setRouting(request.body as ModelRoutingConfig);
+    // Same running-state rule as /models/select: a request in flight keeps its model; the
+    // new routing takes effect on the next request.
+    const running = store.active() !== undefined;
+    return { ...update, effective: running ? "next_request" : "immediate" };
+  }));
 
   // ------------------------------------------------------------- connectors
   const connectorView = (connection: {
@@ -674,58 +664,38 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   });
 
   app.get("/api/v1/connectors", async (_request, reply) => {
-    if (options.connectors === undefined) {
-      return reply.code(503).send(errorBody("CONNECTORS_DISABLED", "connectors are not enabled"));
-    }
+    if (options.connectors === undefined) return disabled(reply, "CONNECTORS_DISABLED", "connectors are not enabled");
     const { definitions, connections } = options.connectors.list();
     return { providers: definitions, connections: connections.map(connectorView) };
   });
 
-  app.post("/api/v1/connectors", async (request, reply) => {
-    if (options.connectors === undefined) {
-      return reply.code(503).send(errorBody("CONNECTORS_DISABLED", "connectors are not enabled"));
-    }
+  app.post("/api/v1/connectors", guarded(connectorReply, async (request, reply) => {
+    if (options.connectors === undefined) return disabled(reply, "CONNECTORS_DISABLED", "connectors are not enabled");
     const body = request.body as { provider?: unknown; slug?: unknown; command?: unknown; args?: unknown } | undefined;
-    try {
-      const result = options.connectors.create({
-        provider: body?.provider,
-        slug: body?.slug,
-        ...(body?.command === undefined ? {} : { command: body.command }),
-        ...(body?.args === undefined ? {} : { args: body.args }),
-      });
-      return reply.code(result.created ? 201 : 200).send({
-        connection: connectorView(result.connection),
-        created: result.created,
-      });
-    } catch (error) {
-      return connectorReply(error, reply);
-    }
-  });
+    const result = options.connectors.create({
+      provider: body?.provider,
+      slug: body?.slug,
+      ...(body?.command === undefined ? {} : { command: body.command }),
+      ...(body?.args === undefined ? {} : { args: body.args }),
+    });
+    return reply.code(result.created ? 201 : 200).send({
+      connection: connectorView(result.connection),
+      created: result.created,
+    });
+  }));
 
-  app.delete("/api/v1/connectors/:slug", async (request, reply) => {
-    if (options.connectors === undefined) {
-      return reply.code(503).send(errorBody("CONNECTORS_DISABLED", "connectors are not enabled"));
-    }
+  app.delete("/api/v1/connectors/:slug", guarded(connectorReply, async (request, reply) => {
+    if (options.connectors === undefined) return disabled(reply, "CONNECTORS_DISABLED", "connectors are not enabled");
     const { slug } = request.params as { slug: string };
-    try {
-      await options.connectors.disconnect(slug);
-      return reply.code(204).send();
-    } catch (error) {
-      return connectorReply(error, reply);
-    }
-  });
+    await options.connectors.disconnect(slug);
+    return reply.code(204).send();
+  }));
 
-  app.post("/api/v1/connectors/:slug/oauth/start", async (request, reply) => {
-    if (options.connectors === undefined) {
-      return reply.code(503).send(errorBody("CONNECTORS_DISABLED", "connectors are not enabled"));
-    }
+  app.post("/api/v1/connectors/:slug/oauth/start", guarded(connectorReply, async (request, reply) => {
+    if (options.connectors === undefined) return disabled(reply, "CONNECTORS_DISABLED", "connectors are not enabled");
     const { slug } = request.params as { slug: string };
-    try {
-      return await options.connectors.startOAuth(slug);
-    } catch (error) {
-      return connectorReply(error, reply);
-    }
-  });
+    return await options.connectors.startOAuth(slug);
+  }));
 
   // Public by necessity: the provider redirects the browser here. The state row is one-time and
   // owner-bound; a replayed or unknown state is refused without revealing which one it was.
@@ -754,48 +724,30 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   });
 
   /** Masked OAuth-app view for one provider; the client secret never leaves the server. */
-  app.get("/api/v1/connectors/:provider/oauth-config", async (request, reply) => {
-    if (options.connectors === undefined) {
-      return reply.code(503).send(errorBody("CONNECTORS_DISABLED", "connectors are not enabled"));
-    }
+  app.get("/api/v1/connectors/:provider/oauth-config", guarded(connectorReply, async (request, reply) => {
+    if (options.connectors === undefined) return disabled(reply, "CONNECTORS_DISABLED", "connectors are not enabled");
     const { provider } = request.params as { provider: string };
-    try {
-      return await options.connectors.oauthConfig(provider);
-    } catch (error) {
-      return connectorReply(error, reply);
-    }
-  });
+    return await options.connectors.oauthConfig(provider);
+  }));
 
   /** Store a provider's OAuth app credentials; stored values win over provisioned secret files. */
-  app.put("/api/v1/connectors/:provider/oauth-config", async (request, reply) => {
-    if (options.connectors === undefined) {
-      return reply.code(503).send(errorBody("CONNECTORS_DISABLED", "connectors are not enabled"));
-    }
+  app.put("/api/v1/connectors/:provider/oauth-config", guarded(connectorReply, async (request, reply) => {
+    if (options.connectors === undefined) return disabled(reply, "CONNECTORS_DISABLED", "connectors are not enabled");
     const { provider } = request.params as { provider: string };
-    try {
-      return await options.connectors.setOAuthConfig(provider, request.body);
-    } catch (error) {
-      return connectorReply(error, reply);
-    }
-  });
+    return await options.connectors.setOAuthConfig(provider, request.body);
+  }));
 
   /**
    * Manual completion for installs without a public callback: the user pastes the URL the
    * provider redirected to (or code/state directly) and the session lookup + exchange run exactly
    * as the redirect route does.
    */
-  app.post("/api/v1/connectors/:provider/oauth/complete", async (request, reply) => {
-    if (options.connectors === undefined) {
-      return reply.code(503).send(errorBody("CONNECTORS_DISABLED", "connectors are not enabled"));
-    }
+  app.post("/api/v1/connectors/:provider/oauth/complete", guarded(connectorReply, async (request, reply) => {
+    if (options.connectors === undefined) return disabled(reply, "CONNECTORS_DISABLED", "connectors are not enabled");
     const { provider } = request.params as { provider: string };
-    try {
-      const connection = await options.connectors.completeOAuthUrl(provider, request.body);
-      return { connection: connectorView(connection) };
-    } catch (error) {
-      return connectorReply(error, reply);
-    }
-  });
+    const connection = await options.connectors.completeOAuthUrl(provider, request.body);
+    return { connection: connectorView(connection) };
+  }));
 
   // ------------------------------------------------------------------ mcp servers
   app.get("/api/v1/mcp/servers", async (request, reply) => {
@@ -809,101 +761,65 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { items: options.mcpOAuth === undefined ? [] : await options.mcpOAuth.listServers() };
   });
 
-  app.post("/api/v1/mcp/servers", async (request, reply) => {
-    if (options.mcpManager === undefined) {
-      return reply.code(503).send(errorBody("MCP_DISABLED", "MCP 管理未启用"));
-    }
-    try {
-      const result = await options.mcpManager.create(request.body);
-      return reply.code(201).send(result);
-    } catch (error) {
-      return mcpManagerReply(error, reply);
-    }
-  });
+  app.post("/api/v1/mcp/servers", guarded(mcpManagerReply, async (request, reply) => {
+    if (options.mcpManager === undefined) return disabled(reply, "MCP_DISABLED", "MCP 管理未启用");
+    const result = await options.mcpManager.create(request.body);
+    return reply.code(201).send(result);
+  }));
 
-  app.patch("/api/v1/mcp/servers/:name", async (request, reply) => {
-    if (options.mcpManager === undefined) {
-      return reply.code(503).send(errorBody("MCP_DISABLED", "MCP 管理未启用"));
-    }
+  app.patch("/api/v1/mcp/servers/:name", guarded(mcpManagerReply, async (request, reply) => {
+    if (options.mcpManager === undefined) return disabled(reply, "MCP_DISABLED", "MCP 管理未启用");
     const { name } = request.params as { name: string };
-    try {
-      return await options.mcpManager.update(name, request.body);
-    } catch (error) {
-      return mcpManagerReply(error, reply);
-    }
-  });
+    return await options.mcpManager.update(name, request.body);
+  }));
 
-  app.delete("/api/v1/mcp/servers/:name", async (request, reply) => {
-    if (options.mcpManager === undefined) {
-      return reply.code(503).send(errorBody("MCP_DISABLED", "MCP 管理未启用"));
-    }
+  app.delete("/api/v1/mcp/servers/:name", guarded(mcpManagerReply, async (request, reply) => {
+    if (options.mcpManager === undefined) return disabled(reply, "MCP_DISABLED", "MCP 管理未启用");
     const { name } = request.params as { name: string };
-    try {
-      return await options.mcpManager.remove(name);
-    } catch (error) {
-      return mcpManagerReply(error, reply);
-    }
-  });
+    return await options.mcpManager.remove(name);
+  }));
 
-  app.post("/api/v1/mcp/servers/import", async (request, reply) => {
-    if (options.mcpManager === undefined) {
-      return reply.code(503).send(errorBody("MCP_DISABLED", "MCP 管理未启用"));
-    }
+  app.post("/api/v1/mcp/servers/import", guarded(mcpManagerReply, async (request, reply) => {
+    if (options.mcpManager === undefined) return disabled(reply, "MCP_DISABLED", "MCP 管理未启用");
     const body = request.body as { rawJson?: unknown } | undefined;
-    try {
-      return await options.mcpManager.importServers(body?.rawJson);
-    } catch (error) {
-      return mcpManagerReply(error, reply);
-    }
-  });
+    return await options.mcpManager.importServers(body?.rawJson);
+  }));
 
   /** Dry-run connectivity probe; validates and probes without touching mcp.json or the host. */
-  app.post("/api/v1/mcp/servers/test", async (request, reply) => {
-    if (options.mcpManager === undefined) {
-      return reply.code(503).send(errorBody("MCP_DISABLED", "MCP 管理未启用"));
-    }
-    try {
-      return await options.mcpManager.test(request.body);
-    } catch (error) {
-      return mcpManagerReply(error, reply);
-    }
-  });
+  app.post("/api/v1/mcp/servers/test", guarded(mcpManagerReply, async (request, reply) => {
+    if (options.mcpManager === undefined) return disabled(reply, "MCP_DISABLED", "MCP 管理未启用");
+    return await options.mcpManager.test(request.body);
+  }));
 
-  app.post("/api/v1/mcp/servers/:name/oauth/start", async (request, reply) => {
-    if (options.mcpOAuth === undefined) {
-      return reply.code(503).send(errorBody("MCP_OAUTH_DISABLED", "MCP OAuth 服务未启用"));
-    }
+  app.post("/api/v1/mcp/servers/:name/oauth/start", guarded(mcpOAuthReply, async (request, reply) => {
+    if (options.mcpOAuth === undefined) return disabled(reply, "MCP_OAUTH_DISABLED", "MCP OAuth 服务未启用");
     const { name } = request.params as { name: string };
     const body = request.body as { mode?: unknown; redirectUrl?: unknown } | undefined;
     const mode = body?.mode;
     if (mode !== undefined && mode !== "web" && mode !== "loopback") {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "无效的 OAuth 模式，仅支持 web 或 loopback"));
     }
-    try {
-      const server = options.mcpOAuth.getOAuthServer(name);
-      let redirectUrl: string;
-      if (typeof body?.redirectUrl === "string" && body.redirectUrl.trim() !== "") {
-        const candidate = body.redirectUrl.trim();
-        if (!isSafeRedirectUrl(candidate)) {
-          return reply.code(400).send(errorBody("INVALID_REQUEST", "redirectUrl 必须为 https 或本机 loopback 地址"));
-        }
-        redirectUrl = candidate;
-      } else if (mode === "loopback") {
-        redirectUrl = server.auth.callbackUrl ?? `http://127.0.0.1:${server.auth.redirectPort}/callback`;
-      } else if (server.auth.callbackUrl !== undefined) {
-        redirectUrl = server.auth.callbackUrl;
-      } else {
-        const host = typeof request.headers.host === "string" && request.headers.host !== ""
-          ? request.headers.host
-          : `${config.host}:${config.port}`;
-        const proto = request.protocol === "https" ? "https" : "http";
-        redirectUrl = `${proto}://${host}/api/v1/mcp/oauth/callback`;
+    const server = options.mcpOAuth.getOAuthServer(name);
+    let redirectUrl: string;
+    if (typeof body?.redirectUrl === "string" && body.redirectUrl.trim() !== "") {
+      const candidate = body.redirectUrl.trim();
+      if (!isSafeRedirectUrl(candidate)) {
+        return reply.code(400).send(errorBody("INVALID_REQUEST", "redirectUrl 必须为 https 或本机 loopback 地址"));
       }
-      return await options.mcpOAuth.startSignIn(name, { redirectUrl });
-    } catch (error) {
-      return mcpOAuthReply(error, reply);
+      redirectUrl = candidate;
+    } else if (mode === "loopback") {
+      redirectUrl = server.auth.callbackUrl ?? `http://127.0.0.1:${server.auth.redirectPort}/callback`;
+    } else if (server.auth.callbackUrl !== undefined) {
+      redirectUrl = server.auth.callbackUrl;
+    } else {
+      const host = typeof request.headers.host === "string" && request.headers.host !== ""
+        ? request.headers.host
+        : `${config.host}:${config.port}`;
+      const proto = request.protocol === "https" ? "https" : "http";
+      redirectUrl = `${proto}://${host}/api/v1/mcp/oauth/callback`;
     }
-  });
+    return await options.mcpOAuth.startSignIn(name, { redirectUrl });
+  }));
 
   app.get("/api/v1/mcp/oauth/callback", async (request, reply) => {
     reply.type("text/html; charset=utf-8");
@@ -936,26 +852,20 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     }
   });
 
-  app.post("/api/v1/mcp/servers/:name/oauth/complete", async (request, reply) => {
-    if (options.mcpOAuth === undefined) {
-      return reply.code(503).send(errorBody("MCP_OAUTH_DISABLED", "MCP OAuth 服务未启用"));
-    }
+  app.post("/api/v1/mcp/servers/:name/oauth/complete", guarded(mcpOAuthReply, async (request, reply) => {
+    if (options.mcpOAuth === undefined) return disabled(reply, "MCP_OAUTH_DISABLED", "MCP OAuth 服务未启用");
     const { name } = request.params as { name: string };
     const body = request.body as { state?: unknown; redirectUrl?: unknown } | undefined;
     if (typeof body?.state !== "string" || body.state === ""
       || typeof body?.redirectUrl !== "string" || body.redirectUrl.trim() === "") {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "缺少 state 或 redirectUrl 参数"));
     }
-    try {
-      return await options.mcpOAuth.completePastedUrl({
-        serverName: name,
-        state: body.state,
-        pastedUrl: body.redirectUrl.trim(),
-      });
-    } catch (error) {
-      return mcpOAuthReply(error, reply);
-    }
-  });
+    return await options.mcpOAuth.completePastedUrl({
+      serverName: name,
+      state: body.state,
+      pastedUrl: body.redirectUrl.trim(),
+    });
+  }));
 
   // ------------------------------------------------------------------ skills
   const skillsView = async () => {
@@ -966,61 +876,41 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { enabled: skills.enabled, dir: skills.index.root, items: await skills.index.items() };
   };
 
-  app.get("/api/v1/skills", async (_request, reply) => {
-    try {
-      return await skillsView();
-    } catch (error) {
-      return skillReply(error, reply);
-    }
-  });
+  app.get("/api/v1/skills", guarded(skillReply, async (_request, reply) => {
+    return await skillsView();
+  }));
 
   /** One skill's full SKILL.md body plus bundled-file list; name lookup and confinement live in the index. */
-  app.get("/api/v1/skills/:name", async (request, reply) => {
+  app.get("/api/v1/skills/:name", guarded(skillReply, async (request, reply) => {
     if (options.skills === undefined) {
       return reply.code(404).send(errorBody("SKILL_NOT_FOUND", "no skill has that name"));
     }
     const { name } = request.params as { name: string };
-    try {
-      const skill = await options.skills.index.load(name);
-      return {
-        name: skill.name,
-        description: skill.description,
-        body: skill.body,
-        files: skill.files,
-        updatedAt: skill.updatedAt,
-      };
-    } catch (error) {
-      return skillReply(error, reply);
-    }
-  });
+    const skill = await options.skills.index.load(name);
+    return {
+      name: skill.name,
+      description: skill.description,
+      body: skill.body,
+      files: skill.files,
+      updatedAt: skill.updatedAt,
+    };
+  }));
 
-  app.post("/api/v1/skills/reload", async (_request, reply) => {
-    if (options.skills === undefined) {
-      return reply.code(503).send(errorBody("SKILLS_DISABLED", "skills are not enabled"));
-    }
-    try {
-      await options.skills.index.reload();
-      hub.broadcast("skills.changed", {});
-      return await skillsView();
-    } catch (error) {
-      return skillReply(error, reply);
-    }
-  });
+  app.post("/api/v1/skills/reload", guarded(skillReply, async (_request, reply) => {
+    if (options.skills === undefined) return disabled(reply, "SKILLS_DISABLED", "skills are not enabled");
+    await options.skills.index.reload();
+    hub.broadcast("skills.changed", {});
+    return await skillsView();
+  }));
 
-  app.delete("/api/v1/skills/:name", async (request, reply) => {
-    if (options.skills === undefined) {
-      return reply.code(503).send(errorBody("SKILLS_DISABLED", "skills are not enabled"));
-    }
+  app.delete("/api/v1/skills/:name", guarded(skillReply, async (request, reply) => {
+    if (options.skills === undefined) return disabled(reply, "SKILLS_DISABLED", "skills are not enabled");
     const { name } = request.params as { name: string };
-    try {
-      await options.skills.index.remove(name);
-      hub.broadcast("skills.changed", { deleted: name });
-      const view = await skillsView();
-      return { deleted: true, name, items: view.items };
-    } catch (error) {
-      return skillReply(error, reply);
-    }
-  });
+    await options.skills.index.remove(name);
+    hub.broadcast("skills.changed", { deleted: name });
+    const view = await skillsView();
+    return { deleted: true, name, items: view.items };
+  }));
 
   // ------------------------------------------------------------------ approvals
   app.get("/api/v1/approvals", async () => ({
@@ -1028,9 +918,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   }));
 
   app.post("/api/v1/approvals/:approvalId/resolve", async (request, reply) => {
-    if (options.approvals === undefined) {
-      return reply.code(503).send(errorBody("APPROVALS_DISABLED", "审批服务未启用"));
-    }
+    if (options.approvals === undefined) return disabled(reply, "APPROVALS_DISABLED", "审批服务未启用");
     const { approvalId } = request.params as { approvalId: string };
     const body = request.body as { decision?: unknown; reason?: unknown } | undefined;
     const decision = body?.decision;
@@ -1058,9 +946,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   }));
 
   app.post("/api/v1/subagents/:subagentId/cancel", async (request, reply) => {
-    if (options.subagents === undefined) {
-      return reply.code(503).send(errorBody("SUBAGENTS_DISABLED", "子任务服务未启用"));
-    }
+    if (options.subagents === undefined) return disabled(reply, "SUBAGENTS_DISABLED", "子任务服务未启用");
     const { subagentId } = request.params as { subagentId: string };
     const outcome = await options.subagents.cancel(subagentId);
     if (!outcome.ok) {
@@ -1138,13 +1024,9 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   app.get("/api/v1/browser/screenshot", async (_request, reply) => {
     const browser = browserBundle();
     if (browser === undefined) return { configured: false };
-    if (browser.screenshot === undefined) {
-      return reply.code(503).send(errorBody("BROWSER_NOT_CONNECTED", "浏览器尚未连接"));
-    }
+    if (browser.screenshot === undefined) return disabled(reply, "BROWSER_NOT_CONNECTED", "浏览器尚未连接");
     const shot = await browser.screenshot().catch(() => null);
-    if (shot === null) {
-      return reply.code(503).send(errorBody("BROWSER_NOT_CONNECTED", "浏览器尚未连接"));
-    }
+    if (shot === null) return disabled(reply, "BROWSER_NOT_CONNECTED", "浏览器尚未连接");
     return { ...shot, capturedAt: Date.now() };
   });
 
@@ -1159,9 +1041,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   // sessions.addCursorListener. No large frames ride the main SSE hub.
   app.get("/api/v1/browser/stream", async (request, reply) => {
     const browser = browserBundle();
-    if (browser === undefined) {
-      return reply.code(503).send(errorBody("BROWSER_NOT_CONFIGURED", "浏览器未配置"));
-    }
+    if (browser === undefined) return disabled(reply, "BROWSER_NOT_CONFIGURED", "浏览器未配置");
     const query = request.query as { maxWidth?: unknown } | undefined;
     const maxWidth = parseViewerWidth(query?.maxWidth);
     reply.hijack();
@@ -1446,16 +1326,12 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
 
   // ------------------------------------------------------------ secret injections
   app.get("/api/v1/secret-injections/pending", async (_request, reply) => {
-    if (options.secrets === undefined) {
-      return reply.code(503).send(errorBody("SECRETS_DISABLED", "凭据注入服务未启用"));
-    }
+    if (options.secrets === undefined) return disabled(reply, "SECRETS_DISABLED", "凭据注入服务未启用");
     return { pending: options.secrets.vault.pendingRequests() };
   });
 
-  app.post("/api/v1/secret-injections/:id/submit", async (request, reply) => {
-    if (options.secrets === undefined) {
-      return reply.code(503).send(errorBody("SECRETS_DISABLED", "凭据注入服务未启用"));
-    }
+  app.post("/api/v1/secret-injections/:id/submit", guarded(secretErrorReply, async (request, reply) => {
+    if (options.secrets === undefined) return disabled(reply, "SECRETS_DISABLED", "凭据注入服务未启用");
     const { id } = request.params as { id: string };
     const body = request.body as { values?: unknown; persist?: unknown } | undefined;
     if (body?.values === null || typeof body?.values !== "object" || Array.isArray(body.values)) {
@@ -1470,68 +1346,48 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     if (body.persist !== undefined && typeof body.persist !== "boolean") {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "persist 必须为布尔值"));
     }
-    try {
-      const secret = options.secrets.vault.submit(id, {
-        values: values as Record<string, string>,
-        ...(body.persist === undefined ? {} : { persist: body.persist }),
-      });
-      // Belt-and-braces with the tool-side broadcast: if the originating tool call was aborted
-      // while parked, this still clears the UI's pending injection card.
-      hub.broadcast("secret.injection.resolved", { requestId: id, status: "submitted" });
-      return { ok: true, secret };
-    } catch (error) {
-      return secretErrorReply(error, reply);
-    }
-  });
+    const secret = options.secrets.vault.submit(id, {
+      values: values as Record<string, string>,
+      ...(body.persist === undefined ? {} : { persist: body.persist }),
+    });
+    // Belt-and-braces with the tool-side broadcast: if the originating tool call was aborted
+    // while parked, this still clears the UI's pending injection card.
+    hub.broadcast("secret.injection.resolved", { requestId: id, status: "submitted" });
+    return { ok: true, secret };
+  }));
 
-  app.post("/api/v1/secret-injections/:id/cancel", async (request, reply) => {
-    if (options.secrets === undefined) {
-      return reply.code(503).send(errorBody("SECRETS_DISABLED", "凭据注入服务未启用"));
-    }
+  app.post("/api/v1/secret-injections/:id/cancel", guarded(secretErrorReply, async (request, reply) => {
+    if (options.secrets === undefined) return disabled(reply, "SECRETS_DISABLED", "凭据注入服务未启用");
     const { id } = request.params as { id: string };
     const body = request.body as { reason?: unknown } | undefined;
     const reason = body?.reason;
     if (reason !== undefined && reason !== "denied" && reason !== "cancelled" && reason !== "timeout") {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "无效的取消原因"));
     }
-    try {
-      options.secrets.vault.cancel(id, { ...(reason === undefined ? {} : { reason }) });
-      hub.broadcast("secret.injection.resolved", { requestId: id, status: reason ?? "cancelled" });
-      return { ok: true };
-    } catch (error) {
-      return secretErrorReply(error, reply);
-    }
-  });
+    options.secrets.vault.cancel(id, { ...(reason === undefined ? {} : { reason }) });
+    hub.broadcast("secret.injection.resolved", { requestId: id, status: reason ?? "cancelled" });
+    return { ok: true };
+  }));
 
   app.get("/api/v1/secrets", async (_request, reply) => {
-    if (options.secrets === undefined) {
-      return reply.code(503).send(errorBody("SECRETS_DISABLED", "凭据注入服务未启用"));
-    }
+    if (options.secrets === undefined) return disabled(reply, "SECRETS_DISABLED", "凭据注入服务未启用");
     return { secrets: options.secrets.vault.listMetadata() };
   });
 
-  app.delete("/api/v1/secrets/:id", async (request, reply) => {
-    if (options.secrets === undefined) {
-      return reply.code(503).send(errorBody("SECRETS_DISABLED", "凭据注入服务未启用"));
-    }
+  app.delete("/api/v1/secrets/:id", guarded(secretErrorReply, async (request, reply) => {
+    if (options.secrets === undefined) return disabled(reply, "SECRETS_DISABLED", "凭据注入服务未启用");
     const { id } = request.params as { id: string };
-    try {
-      const removed = options.secrets.vault.revoke(id);
-      if (!removed) {
-        return reply.code(404).send(errorBody("SECRET_NOT_FOUND", "凭据不存在或已删除"));
-      }
-      return { ok: true, id };
-    } catch (error) {
-      return secretErrorReply(error, reply);
+    const removed = options.secrets.vault.revoke(id);
+    if (!removed) {
+      return reply.code(404).send(errorBody("SECRET_NOT_FOUND", "凭据不存在或已删除"));
     }
-  });
+    return { ok: true, id };
+  }));
 
   // ------------------------------------------------------------------ usage
   const VALID_USAGE_SOURCES = new Set<UsageSource>(["main", "subagent", "dreaming", "routine", "compaction"]);
   app.get("/api/v1/usage", async (request, reply) => {
-    if (options.usageLedger === undefined) {
-      return reply.code(503).send(errorBody("USAGE_DISABLED", "用量统计服务未启用"));
-    }
+    if (options.usageLedger === undefined) return disabled(reply, "USAGE_DISABLED", "用量统计服务未启用");
     const query = request.query as { range?: unknown; model?: unknown; source?: unknown };
     const rawRange = query.range === undefined || query.range === "" ? "7d" : query.range;
     if (rawRange !== "1d" && rawRange !== "7d" && rawRange !== "30d") {
@@ -1555,9 +1411,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   });
 
   app.post("/api/v1/usage/budget", async (request, reply) => {
-    if (options.usageLedger === undefined) {
-      return reply.code(503).send(errorBody("USAGE_DISABLED", "用量统计服务未启用"));
-    }
+    if (options.usageLedger === undefined) return disabled(reply, "USAGE_DISABLED", "用量统计服务未启用");
     const body = request.body as { dailyTokenBudget?: unknown } | undefined;
     const raw = body?.dailyTokenBudget;
     let normalized: number | null;
@@ -1621,9 +1475,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   });
 
   app.post("/api/v1/routines/:id/pause", async (request, reply) => {
-    if (options.routines === undefined) {
-      return reply.code(503).send(errorBody("ROUTINES_DISABLED", "定时任务服务未启用"));
-    }
+    if (options.routines === undefined) return disabled(reply, "ROUTINES_DISABLED", "定时任务服务未启用");
     const id = parsePositiveIntId((request.params as { id: string }).id);
     if (id === null) {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "无效的定时任务 ID"));
@@ -1637,9 +1489,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   });
 
   app.post("/api/v1/routines/:id/resume", async (request, reply) => {
-    if (options.routines === undefined) {
-      return reply.code(503).send(errorBody("ROUTINES_DISABLED", "定时任务服务未启用"));
-    }
+    if (options.routines === undefined) return disabled(reply, "ROUTINES_DISABLED", "定时任务服务未启用");
     const id = parsePositiveIntId((request.params as { id: string }).id);
     if (id === null) {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "无效的定时任务 ID"));
@@ -1653,9 +1503,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   });
 
   app.post("/api/v1/routines/:id/run-now", async (request, reply) => {
-    if (options.routines === undefined) {
-      return reply.code(503).send(errorBody("ROUTINES_DISABLED", "定时任务服务未启用"));
-    }
+    if (options.routines === undefined) return disabled(reply, "ROUTINES_DISABLED", "定时任务服务未启用");
     const id = parsePositiveIntId((request.params as { id: string }).id);
     if (id === null) {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "无效的定时任务 ID"));
@@ -1675,9 +1523,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   });
 
   app.delete("/api/v1/routines/:id", async (request, reply) => {
-    if (options.routines === undefined) {
-      return reply.code(503).send(errorBody("ROUTINES_DISABLED", "定时任务服务未启用"));
-    }
+    if (options.routines === undefined) return disabled(reply, "ROUTINES_DISABLED", "定时任务服务未启用");
     const id = parsePositiveIntId((request.params as { id: string }).id);
     if (id === null) {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "无效的定时任务 ID"));
@@ -1691,9 +1537,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   });
 
   app.post("/api/v1/watchers/:id/stop", async (request, reply) => {
-    if (options.watchers === undefined) {
-      return reply.code(503).send(errorBody("WATCHERS_DISABLED", "监控任务服务未启用"));
-    }
+    if (options.watchers === undefined) return disabled(reply, "WATCHERS_DISABLED", "监控任务服务未启用");
     const id = parsePositiveIntId((request.params as { id: string }).id);
     if (id === null) {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "无效的监控任务 ID"));
@@ -1706,17 +1550,13 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
   });
 
   app.post("/api/v1/watchers/digest/flush", async (_request, reply) => {
-    if (options.watchers?.runtime === undefined) {
-      return reply.code(503).send(errorBody("WATCHERS_DISABLED", "监控任务服务未启用"));
-    }
+    if (options.watchers?.runtime === undefined) return disabled(reply, "WATCHERS_DISABLED", "监控任务服务未启用");
     const result = await options.watchers.runtime.flushDigest(options.ownerId);
     return { count: result.count, text: result.text };
   });
 
   app.post("/api/v1/reminders/:id/cancel", async (request, reply) => {
-    if (options.reminders === undefined) {
-      return reply.code(503).send(errorBody("REMINDERS_DISABLED", "提醒服务未启用"));
-    }
+    if (options.reminders === undefined) return disabled(reply, "REMINDERS_DISABLED", "提醒服务未启用");
     const id = parsePositiveIntId((request.params as { id: string }).id);
     if (id === null) {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "无效的提醒 ID"));
@@ -1931,7 +1771,7 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { runs: runtime.listRuns(readLimit(query.limit) ?? 50) };
   });
 
-  app.get("/api/v1/runtime/runs/:runId/artifacts/:name", async (request, reply) => {
+  app.get("/api/v1/runtime/runs/:runId/artifacts/:name", guarded(runtimeReply, async (request, reply) => {
     if (runtime === undefined) return runtimeUnavailable(reply);
     const params = request.params as { runId: string; name: string };
     const query = request.query as { offsetLines?: unknown; maxLines?: unknown; maxChars?: unknown };
@@ -1940,50 +1780,38 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       const value = Number(raw);
       return Number.isSafeInteger(value) ? value : undefined;
     };
-    try {
-      return runtime.readArtifactSlice(params.runId, params.name, {
-        ...(numeric(query.offsetLines) === undefined ? {} : { offsetLines: numeric(query.offsetLines) }),
-        ...(numeric(query.maxLines) === undefined ? {} : { maxLines: numeric(query.maxLines) }),
-        ...(numeric(query.maxChars) === undefined ? {} : { maxChars: numeric(query.maxChars) }),
-      });
-    } catch (error) {
-      return runtimeReply(error, reply);
-    }
-  });
+    return runtime.readArtifactSlice(params.runId, params.name, {
+      ...(numeric(query.offsetLines) === undefined ? {} : { offsetLines: numeric(query.offsetLines) }),
+      ...(numeric(query.maxLines) === undefined ? {} : { maxLines: numeric(query.maxLines) }),
+      ...(numeric(query.maxChars) === undefined ? {} : { maxChars: numeric(query.maxChars) }),
+    });
+  }));
 
-  app.post("/api/v1/runtime/runs/:runId/cancel", async (request, reply) => {
+  app.post("/api/v1/runtime/runs/:runId/cancel", guarded(runtimeReply, async (request, reply) => {
     if (runtime === undefined) return runtimeUnavailable(reply);
     const params = request.params as { runId: string };
-    try {
-      return { envelope: await runtime.cancelRun(params.runId) };
-    } catch (error) {
-      return runtimeReply(error, reply);
-    }
-  });
+    return { envelope: await runtime.cancelRun(params.runId) };
+  }));
 
-  app.post("/api/v1/runtime/approvals/:approvalId/resolve", async (request, reply) => {
+  app.post("/api/v1/runtime/approvals/:approvalId/resolve", guarded(runtimeReply, async (request, reply) => {
     if (runtime === undefined) return runtimeUnavailable(reply);
     const params = request.params as { approvalId: string };
     const body = request.body as { decision?: unknown } | undefined;
     if (body?.decision !== "approve" && body?.decision !== "reject") {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "decision must be approve or reject"));
     }
-    try {
-      return await runtime.resolveApproval(
-        params.approvalId,
-        body.decision === "approve" ? "approved" : "denied",
-      );
-    } catch (error) {
-      return runtimeReply(error, reply);
-    }
-  });
+    return await runtime.resolveApproval(
+      params.approvalId,
+      body.decision === "approve" ? "approved" : "denied",
+    );
+  }));
 
   app.get("/api/v1/runtime/triggers", async (_request, reply) => {
     if (runtime === undefined) return runtimeUnavailable(reply);
     return { rules: runtime.triggerRules.listRules() };
   });
 
-  app.post("/api/v1/runtime/triggers", async (request, reply) => {
+  app.post("/api/v1/runtime/triggers", guarded(runtimeReply, async (request, reply) => {
     if (runtime === undefined) return runtimeUnavailable(reply);
     const body = request.body as Partial<CreateTriggerRuleInput> | undefined;
     if (body === null || typeof body !== "object"
@@ -1991,26 +1819,18 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
       || typeof body.objectiveTemplate !== "string") {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "name, eventKind and objectiveTemplate are required strings"));
     }
-    try {
-      return reply.code(201).send({ rule: runtime.createTriggerRule(body as CreateTriggerRuleInput) });
-    } catch (error) {
-      return runtimeReply(error, reply);
-    }
-  });
+    return reply.code(201).send({ rule: runtime.createTriggerRule(body as CreateTriggerRuleInput) });
+  }));
 
-  app.patch("/api/v1/runtime/triggers/:ruleId", async (request, reply) => {
+  app.patch("/api/v1/runtime/triggers/:ruleId", guarded(runtimeReply, async (request, reply) => {
     if (runtime === undefined) return runtimeUnavailable(reply);
     const params = request.params as { ruleId: string };
     const body = request.body as UpdateTriggerRuleInput | undefined;
     if (body === null || typeof body !== "object" || Array.isArray(body)) {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "a trigger-rule patch object is required"));
     }
-    try {
-      return { rule: runtime.updateTriggerRule(params.ruleId, body) };
-    } catch (error) {
-      return runtimeReply(error, reply);
-    }
-  });
+    return { rule: runtime.updateTriggerRule(params.ruleId, body) };
+  }));
 
   app.delete("/api/v1/runtime/triggers/:ruleId", async (request, reply) => {
     if (runtime === undefined) return runtimeUnavailable(reply);
@@ -2021,25 +1841,21 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     return { deleted: true };
   });
 
-  app.post("/api/v1/runtime/triggers/:ruleId/run-now", async (request, reply) => {
+  app.post("/api/v1/runtime/triggers/:ruleId/run-now", guarded(runtimeReply, async (request, reply) => {
     if (runtime === undefined) return runtimeUnavailable(reply);
     const params = request.params as { ruleId: string };
     const query = request.query as { waitMs?: unknown };
     const waitMs = typeof query.waitMs === "string" && /^\d+$/.test(query.waitMs)
       ? Math.min(Number(query.waitMs), 120_000)
       : 0;
-    try {
-      const { runId } = runtime.triggerRuleNow(params.ruleId);
-      if (waitMs <= 0) return { runId };
-      const waited = await runtime.waitRun(runId, waitMs);
-      if (waited === undefined) return { runId };
-      return waited.timedOut ? { runId, timedOut: true } : { runId, envelope: waited.envelope };
-    } catch (error) {
-      return runtimeReply(error, reply);
-    }
-  });
+    const { runId } = runtime.triggerRuleNow(params.ruleId);
+    if (waitMs <= 0) return { runId };
+    const waited = await runtime.waitRun(runId, waitMs);
+    if (waited === undefined) return { runId };
+    return waited.timedOut ? { runId, timedOut: true } : { runId, envelope: waited.envelope };
+  }));
 
-  app.post("/api/v1/runtime/events", async (request, reply) => {
+  app.post("/api/v1/runtime/events", guarded(runtimeReply, async (request, reply) => {
     if (runtime === undefined) return runtimeUnavailable(reply);
     const body = request.body as {
       kind?: unknown; source?: unknown; dedupeKey?: unknown; payload?: unknown;
@@ -2054,31 +1870,23 @@ export async function createWebServer(options: WebServerOptions): Promise<Fastif
     if (priority !== undefined && (priority < 0 || priority > 2)) {
       return reply.code(400).send(errorBody("INVALID_REQUEST", "priority must be 0, 1 or 2"));
     }
-    try {
-      return runtime.ingestEvent({
-        kind: body.kind as EventKind,
-        source: body.source,
-        ...(typeof body.dedupeKey === "string" && body.dedupeKey.trim() !== ""
-          ? { dedupeKey: body.dedupeKey } : {}),
-        ...(body.payload === undefined ? {} : { payload: body.payload as JsonValue }),
-        ...(priority === undefined ? {} : { priority: priority as 0 | 1 | 2 }),
-        ...(Number.isInteger(body.maxAttempts) ? { maxAttempts: Number(body.maxAttempts) } : {}),
-        ...(typeof body.notBefore === "number" ? { notBefore: body.notBefore } : {}),
-      });
-    } catch (error) {
-      return runtimeReply(error, reply);
-    }
-  });
+    return runtime.ingestEvent({
+      kind: body.kind as EventKind,
+      source: body.source,
+      ...(typeof body.dedupeKey === "string" && body.dedupeKey.trim() !== ""
+        ? { dedupeKey: body.dedupeKey } : {}),
+      ...(body.payload === undefined ? {} : { payload: body.payload as JsonValue }),
+      ...(priority === undefined ? {} : { priority: priority as 0 | 1 | 2 }),
+      ...(Number.isInteger(body.maxAttempts) ? { maxAttempts: Number(body.maxAttempts) } : {}),
+      ...(typeof body.notBefore === "number" ? { notBefore: body.notBefore } : {}),
+    });
+  }));
 
-  app.post("/api/v1/runtime/events/:eventId/requeue", async (request, reply) => {
+  app.post("/api/v1/runtime/events/:eventId/requeue", guarded(runtimeReply, async (request, reply) => {
     if (runtime === undefined) return runtimeUnavailable(reply);
     const params = request.params as { eventId: string };
-    try {
-      return { event: runtime.requeueDeadLetter(params.eventId) };
-    } catch (error) {
-      return runtimeReply(error, reply);
-    }
-  });
+    return { event: runtime.requeueDeadLetter(params.eventId) };
+  }));
 
   // ------------------------------------------------------------------ SSE
   app.get("/api/v1/events", async (request, reply) => {

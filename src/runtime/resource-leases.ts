@@ -1,10 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
+import { withTransaction } from "../sqlite.js";
 import { errorCode } from "../errors.js";
 import {
   RuntimeError,
   type JsonValue,
   type ResourceLease,
 } from "./contracts.js";
+import { requireText as sharedRequireText } from "../records.js";
 
 /**
  * Exclusive resource leases with TTL, fencing tokens and teardown hooks. A lease grants one run
@@ -42,14 +44,8 @@ function leaseRow(record: Record<string, unknown>): ResourceLease {
   });
 }
 
-function requireText(value: string, field: string, max: number): string {
-  const trimmed = value.trim();
-  if (trimmed.length === 0) {
-    throw new RuntimeError("LEASE_INPUT_INVALID", `${field} must not be empty`);
-  }
-  if (trimmed.length > max) throw new RuntimeError("LEASE_INPUT_INVALID", `${field} is too long`);
-  return trimmed;
-}
+const requireText = (value: string, field: string, max: number): string =>
+  sharedRequireText(value, field, max, (message) => new RuntimeError("LEASE_INPUT_INVALID", message));
 
 function requireTtl(ttlMs: number): number {
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
@@ -124,7 +120,7 @@ export class SqliteResourceLeaseStore {
     const ttl = requireTtl(ttlMs);
     const at = requireEpoch(now);
     const metadataJson = metadata === null ? null : JSON.stringify(metadata);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const existing = this.#lease(key);
       if (existing !== undefined && existing.expiresAt > at && existing.ownerRunId !== owner) {
         return { ok: false, holderRunId: existing.ownerRunId, expiresAt: existing.expiresAt };
@@ -160,7 +156,7 @@ export class SqliteResourceLeaseStore {
     const owner = requireText(runId, "runId", 256);
     const ttl = requireTtl(ttlMs);
     const at = requireEpoch(now);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const changed = this.#db.prepare(`UPDATE runtime_resource_leases SET expires_at = ?
         WHERE resource_key = ? AND owner_run_id = ? AND fencing_token = ?`)
         .run(at + ttl, key, owner, fencingToken);
@@ -188,7 +184,7 @@ export class SqliteResourceLeaseStore {
   /** Voluntary release with ownership proof; bound teardowns still run so nothing leaks. */
   release(resourceKey: string, runId: string, fencingToken: number): boolean {
     const key = requireText(resourceKey, "resourceKey", 256);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const row = this.#lease(key);
       if (row === undefined || row.ownerRunId !== runId || row.fencingToken !== fencingToken) {
         return false;
@@ -202,7 +198,7 @@ export class SqliteResourceLeaseStore {
   /** Force-revoke every lease a run holds — run finished, failed, or was killed. */
   revokeByRun(runId: string): ReapReport {
     const owner = requireText(runId, "runId", 256);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const rows = this.#db.prepare(`SELECT ${LEASE_COLUMNS} FROM runtime_resource_leases
         WHERE owner_run_id = ?`).all(owner) as Record<string, unknown>[];
       return this.#reap(rows.map(leaseRow));
@@ -212,7 +208,7 @@ export class SqliteResourceLeaseStore {
   /** Reclaim every lease whose TTL has elapsed; each row's bound teardowns run before deletion. */
   reapExpired(now: number): ReapReport {
     const at = requireEpoch(now);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const rows = this.#db.prepare(`SELECT ${LEASE_COLUMNS} FROM runtime_resource_leases
         WHERE expires_at <= ?`).all(at) as Record<string, unknown>[];
       return this.#reap(rows.map(leaseRow));
@@ -224,7 +220,7 @@ export class SqliteResourceLeaseStore {
    * every one is torn down and deleted before the runtime accepts work.
    */
   reapAllOnBoot(): ReapReport {
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const rows = this.#db.prepare(`SELECT ${LEASE_COLUMNS} FROM runtime_resource_leases`)
         .all() as Record<string, unknown>[];
       return this.#reap(rows.map(leaseRow));

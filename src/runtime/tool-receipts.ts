@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { withTransaction } from "../sqlite.js";
 import {
   RuntimeError,
   type JsonValue,
   type ToolReceipt,
   type ToolReceiptStatus,
 } from "./contracts.js";
+import { requireText as sharedRequireText } from "../records.js";
 
 /**
  * Cross-run side-effect receipts. One-shot workers die and get replaced mid-job; the receipt for
@@ -51,14 +53,8 @@ function receiptRow(record: Record<string, unknown>): ToolReceipt {
   });
 }
 
-function requireText(value: string, field: string, max: number): string {
-  const trimmed = value.trim();
-  if (trimmed.length === 0) {
-    throw new RuntimeError("RECEIPT_INPUT_INVALID", `${field} must not be empty`);
-  }
-  if (trimmed.length > max) throw new RuntimeError("RECEIPT_INPUT_INVALID", `${field} is too long`);
-  return trimmed;
-}
+const requireText = (value: string, field: string, max: number): string =>
+  sharedRequireText(value, field, max, (message) => new RuntimeError("RECEIPT_INPUT_INVALID", message));
 
 function requireEpoch(value: number, field: string): number {
   if (!Number.isFinite(value)) {
@@ -156,7 +152,7 @@ export class SqliteToolReceiptStore {
     }
     const at = requireEpoch(input.now, "now");
     const key = computeIdempotencyKey({ jobId, stepKey, toolName, canonicalArgs: input.canonicalArgs });
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const existing = this.#receipt(key);
       if (existing !== undefined && existing.status === "succeeded") {
         return { decision: "replay_cached", receipt: existing, result: existing.result };
@@ -187,7 +183,7 @@ export class SqliteToolReceiptStore {
   /** The owning run reports the tool call landed; the result becomes replayable. */
   markSucceeded(idempotencyKey: string, runId: string, result: JsonValue | null, now: number): ToolReceipt {
     const at = requireEpoch(now, "now");
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       this.#guardOwned(idempotencyKey, runId);
       this.#db.prepare(`UPDATE runtime_tool_receipts SET status = 'succeeded', result_json = ?,
         error_code = NULL, updated_at = ? WHERE idempotency_key = ?`)
@@ -200,7 +196,7 @@ export class SqliteToolReceiptStore {
   markFailed(idempotencyKey: string, runId: string, error: string, now: number): ToolReceipt {
     const at = requireEpoch(now, "now");
     const code = requireText(error, "error", 128);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       this.#guardOwned(idempotencyKey, runId);
       this.#db.prepare(`UPDATE runtime_tool_receipts SET status = 'failed', result_json = NULL,
         error_code = ?, updated_at = ? WHERE idempotency_key = ?`).run(code, at, idempotencyKey);
@@ -212,7 +208,7 @@ export class SqliteToolReceiptStore {
   markUncertain(idempotencyKey: string, runId: string, error: string | null, now: number): ToolReceipt {
     const at = requireEpoch(now, "now");
     const code = error === null ? null : requireText(error, "error", 128);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       this.#guardOwned(idempotencyKey, runId);
       this.#db.prepare(`UPDATE runtime_tool_receipts SET status = 'uncertain', error_code = ?,
         updated_at = ? WHERE idempotency_key = ?`).run(code, at, idempotencyKey);
@@ -231,7 +227,7 @@ export class SqliteToolReceiptStore {
       throw new RuntimeError("RECEIPT_INPUT_INVALID", "outcome must be succeeded or failed");
     }
     const code = outcome.errorCode === undefined ? null : requireText(outcome.errorCode, "errorCode", 128);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const changed = this.#db.prepare(`UPDATE runtime_tool_receipts SET status = ?,
         result_json = ?, error_code = ?, updated_at = ? WHERE idempotency_key = ?`)
         .run(

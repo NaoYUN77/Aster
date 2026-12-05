@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { stmtCache, type PreparedStatement } from "../sqlite.js";
 
 export type UsageSource = "main" | "subagent" | "dreaming" | "routine" | "compaction";
 export type UsageRange = "1d" | "7d" | "30d";
@@ -260,7 +261,6 @@ export class UsageLedger {
   private readonly db: DatabaseSync;
   private readonly timezone: string;
   private readonly onDailyBudgetCrossed: ((event: DailyBudgetCrossedEvent) => void) | undefined;
-  private readonly stmts = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
   /** Lazily hydrated settings values; this process owns the file, so own writes keep it true. */
   private readonly settings = new Map<string, string | null>();
   /** Lazily hydrated `SUM(total_tokens)` per `local_date`; `record` increments its own entry. */
@@ -283,6 +283,7 @@ export class UsageLedger {
       mkdirSync(dirname(options.dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(options.dbPath);
+    this.stmt = stmtCache(this.db);
     this.timezone = options.timezone ?? "UTC";
     this.onDailyBudgetCrossed = options.onDailyBudgetCrossed;
     this.initSchema();
@@ -357,14 +358,7 @@ export class UsageLedger {
     }
   }
 
-  private stmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
-    let prepared = this.stmts.get(sql);
-    if (prepared === undefined) {
-      prepared = this.db.prepare(sql);
-      this.stmts.set(sql, prepared);
-    }
-    return prepared;
-  }
+  private readonly stmt: (sql: string) => PreparedStatement;
 
   private getSetting(key: string): string | null {
     const cached = this.settings.get(key);

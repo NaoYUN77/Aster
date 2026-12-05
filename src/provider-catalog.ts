@@ -8,6 +8,7 @@ import {
   type SupportedApi,
 } from "./provider-config.js";
 import { parseStrictJson } from "./strict-json.js";
+import { isRecord } from "./records.js";
 
 /** A model list is small; anything larger is a wrong endpoint or a hostile response. */
 const MAX_CATALOG_BYTES = 512 * 1024;
@@ -254,6 +255,3 @@ function readPositiveInteger(value: unknown): number | undefined {
   return Number.isInteger(value) && (value as number) > 0 ? (value as number) : undefined;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}

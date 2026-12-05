@@ -62,6 +62,7 @@ import type {
   ProvidersChangedEvent,
   SupportedApi,
 } from "./types.js";
+import { isRecord } from "../records.js";
 
 // `ModelConfigError` lives in store.ts (persistence needs it without a cycle); re-export so the
 // documented import path — the barrel and this module — both work.
@@ -156,9 +157,6 @@ function copyConfigured(model: ConfiguredModel): ConfiguredModel {
   };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /**
  * Runtime guard for the auth block. Handlers cast request bodies to the input types, so a

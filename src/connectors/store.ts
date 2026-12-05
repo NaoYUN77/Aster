@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { withTransaction } from "../sqlite.js";
 import { ConnectorError } from "./errors.js";
 
 export const OAUTH_PROVIDERS = [
@@ -437,21 +438,14 @@ export class ConnectorStore {
     readonly connection: ConnectorConnection;
     readonly created: boolean;
   } {
-    if (!SLUG.test(input.slug)) {
-      throw new ConnectorError("CONNECTOR_INVALID_SLUG", "slug must be 1-48 characters of lowercase letters, digits, '-' or '_'");
-    }
+    this.#requireSlug(input.slug);
     const definition = this.definition(input.provider);
     if (definition === undefined || input.provider === "mcp_stdio") {
       throw new ConnectorError("CONNECTOR_INVALID_PROVIDER", "unsupported connector provider");
     }
-    return this.transaction(() => {
-      const existing = this.get(input.ownerId, input.slug);
-      if (existing !== undefined) {
-        if (existing.provider !== input.provider) {
-          throw new ConnectorError("CONNECTOR_ALREADY_EXISTS", "this slug belongs to another provider");
-        }
-        return { connection: existing, created: false };
-      }
+    return withTransaction(this.#db, () => {
+      const existing = this.#slugOwner(input.ownerId, input.slug, input.provider);
+      if (existing !== undefined) return { connection: existing, created: false };
       const id = randomUUID();
       const now = this.#now().toISOString();
       this.#db.prepare(`INSERT INTO connections
@@ -470,6 +464,21 @@ export class ConnectorStore {
   }
 
   /** A local stdio connector is enabled immediately but starts with the next process boot. */
+  #requireSlug(slug: string): void {
+    if (!SLUG.test(slug)) {
+      throw new ConnectorError("CONNECTOR_INVALID_SLUG", "slug must be 1-48 characters of lowercase letters, digits, '-' or '_'");
+    }
+  }
+
+  /** The stored connection `slug` already owns, or a conflict when another provider claimed it. */
+  #slugOwner(ownerId: string, slug: string, provider: ConnectorProvider | "mcp_stdio"): ConnectorConnection | undefined {
+    const existing = this.get(ownerId, slug);
+    if (existing !== undefined && existing.provider !== provider) {
+      throw new ConnectorError("CONNECTOR_ALREADY_EXISTS", "this slug belongs to another provider");
+    }
+    return existing;
+  }
+
   createStdio(input: {
     readonly ownerId: string;
     readonly slug: string;
@@ -477,17 +486,10 @@ export class ConnectorStore {
     readonly args: readonly string[];
     readonly cwd: string;
   }): { readonly connection: ConnectorConnection; readonly created: boolean } {
-    if (!SLUG.test(input.slug)) {
-      throw new ConnectorError("CONNECTOR_INVALID_SLUG", "slug must be 1-48 characters of lowercase letters, digits, '-' or '_'");
-    }
-    return this.transaction(() => {
-      const existing = this.get(input.ownerId, input.slug);
-      if (existing !== undefined) {
-        if (existing.provider !== "mcp_stdio") {
-          throw new ConnectorError("CONNECTOR_ALREADY_EXISTS", "this slug belongs to another provider");
-        }
-        return { connection: existing, created: false };
-      }
+    this.#requireSlug(input.slug);
+    return withTransaction(this.#db, () => {
+      const existing = this.#slugOwner(input.ownerId, input.slug, "mcp_stdio");
+      if (existing !== undefined) return { connection: existing, created: false };
       const id = randomUUID();
       const now = this.#now().toISOString();
       this.#db.prepare(`INSERT INTO connections
@@ -525,7 +527,7 @@ export class ConnectorStore {
   }
 
   setConnected(id: string, input: { readonly accountLabel: string; readonly scopes: readonly string[] }): ConnectorConnection {
-    return this.transaction(() => {
+    return withTransaction(this.#db, () => {
       const changed = this.#db.prepare(`UPDATE connections SET status = 'connected', account_label = ?,
         scopes = ?, updated_at = ?, last_error_code = NULL WHERE id = ?`).run(
         input.accountLabel.slice(0, 256), JSON.stringify(input.scopes), this.#now().toISOString(), id,
@@ -542,7 +544,7 @@ export class ConnectorStore {
    * scopes so re-authorizing the same slug works and the audit trail survives.
    */
   disconnect(id: string): boolean {
-    return this.transaction(() => {
+    return withTransaction(this.#db, () => {
       const row = this.getById(id);
       if (row === undefined) return false;
       this.#db.prepare("DELETE FROM credentials WHERE connection_id = ?").run(id);
@@ -614,7 +616,7 @@ export class ConnectorStore {
 
   /** One-time consumption: a replayed callback (or a second tab) cannot exchange the code again. */
   consumeOAuthSession(state: string): OAuthSession | undefined {
-    return this.transaction(() => {
+    return withTransaction(this.#db, () => {
       const row = this.#db.prepare("SELECT * FROM oauth_sessions WHERE state = ?").get(state) as {
         state: string; connection_id: string; owner_id: string; provider: string; code_verifier: string;
         redirect_uri: string; scopes: string; expires_at: string; consumed_at: string | null;

@@ -1,5 +1,6 @@
 import { ConnectorError } from "./errors.js";
-import { clip, connectorJson } from "./http.js";
+import { clamp } from "../records.js";
+import { boundedText, clip, connectorApi, isRecord, requiredText, type ConnectorApi } from "./http.js";
 
 const API = "https://api.linear.app/graphql";
 const IDENTIFIER = /^[A-Z][A-Z0-9]{0,19}-\d{1,10}$/;
@@ -30,12 +31,10 @@ export type LinearIssue = LinearIssueSummary & {
 
 /** Linear GraphQL client. Issue create/update and comments only; no delete mutation exists here. */
 export class LinearClient {
-  readonly #fetch: typeof fetch;
-  readonly #timeoutMs: number;
+  readonly #api: ConnectorApi;
 
   constructor(options: LinearClientOptions) {
-    this.#fetch = options.fetch;
-    this.#timeoutMs = options.timeoutMs;
+    this.#api = connectorApi(options);
   }
 
   async listIssues(
@@ -132,8 +131,8 @@ export class LinearClient {
   ): Promise<{ readonly identifier: string; readonly title: string; readonly state: string; readonly url: string }> {
     const team = input.team.trim();
     if (!TEAM_KEY.test(team)) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "team must be a short team key such as ENG");
-    const title = boundedTitle(input.title);
-    const description = boundedDescription(input.description ?? "");
+    const title = requiredText(input.title, "title", MAX_TITLE);
+    const description = boundedText(input.description ?? "", "description", MAX_DESCRIPTION_CHARS);
     const teamId = await this.#teamId(token, team);
     const data = await this.#graphql(
       token,
@@ -162,7 +161,7 @@ export class LinearClient {
       throw new ConnectorError("CONNECTOR_INVALID_INPUT", "state, title or assignee is required");
     }
     const update: Record<string, unknown> = {};
-    if (input.title !== undefined) update.title = boundedTitle(input.title);
+    if (input.title !== undefined) update.title = requiredText(input.title, "title", MAX_TITLE);
     if (input.state !== undefined) update.stateId = await this.#stateId(token, current.teamId, input.state);
     if (input.assignee !== undefined) update.assigneeId = await this.#assigneeId(token, input.assignee);
     const data = await this.#graphql(
@@ -193,7 +192,7 @@ export class LinearClient {
     body: string,
   ): Promise<{ readonly id: string; readonly identifier: string; readonly url: string }> {
     const current = await this.#issueForWrite(token, identifier);
-    const comment = boundedDescription(body);
+    const comment = boundedText(body, "description", MAX_DESCRIPTION_CHARS);
     if (comment.trim() === "") throw new ConnectorError("CONNECTOR_INVALID_INPUT", "comment must not be empty");
     const data = await this.#graphql(
       token,
@@ -308,15 +307,7 @@ export class LinearClient {
     variables: Record<string, unknown>,
     notFound: boolean,
   ): Promise<unknown> {
-    const body = await connectorJson(API, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/json",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ query, variables }),
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs, notFound });
+    const body = await this.#api.json(token, "POST", API, { query, variables }, notFound);
     if (!isRecord(body)) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Linear response was invalid");
     if (Array.isArray(body.errors) && body.errors.length > 0) {
       // GraphQL failures arrive with HTTP 200; the messages can echo query data, so they are dropped.
@@ -337,20 +328,6 @@ function nodes(data: unknown, limit: number): LinearIssueSummary[] {
   });
 }
 
-function boundedTitle(value: string): string {
-  const title = value.trim();
-  if (title === "" || title.length > MAX_TITLE) {
-    throw new ConnectorError("CONNECTOR_INVALID_INPUT", "title must be 1-256 characters");
-  }
-  return title;
-}
-
-function boundedDescription(value: string): string {
-  if (value.length > MAX_DESCRIPTION_CHARS) {
-    throw new ConnectorError("CONNECTOR_INVALID_INPUT", `description must be at most ${MAX_DESCRIPTION_CHARS} characters`);
-  }
-  return value;
-}
 
 /** Both issueCreate and issueUpdate answer `{success, issue}`; only the identity fields are kept. */
 function mutationIssue(value: unknown): {
@@ -387,10 +364,3 @@ function summaryFrom(value: unknown): LinearIssueSummary | undefined {
   };
 }
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, Math.trunc(value)));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}

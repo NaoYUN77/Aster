@@ -1,5 +1,5 @@
 import { ConnectorError } from "./errors.js";
-import { clip, connectorJson, connectorWrite } from "./http.js";
+import { clip, connectorApi, isRecord, type ConnectorApi } from "./http.js";
 
 const API = "https://api.spotify.com/v1";
 const SPOTIFY_ID = /^[A-Za-z0-9]{1,64}$/;
@@ -51,10 +51,12 @@ export type SpotifyControlInput = {
 
 /** Spotify Web API client. Playback and playlist read + modify; a 204 player means no active device. */
 export class SpotifyClient {
+  readonly #api: ConnectorApi;
   readonly #fetch: typeof fetch;
   readonly #timeoutMs: number;
 
   constructor(options: SpotifyClientOptions) {
+    this.#api = connectorApi(options);
     this.#fetch = options.fetch;
     this.#timeoutMs = options.timeoutMs;
   }
@@ -67,8 +69,8 @@ export class SpotifyClient {
       throw new ConnectorError("CONNECTOR_INVALID_INPUT", "type must be track, artist, album or playlist");
     }
     const limit = Math.min(50, Math.max(1, Math.trunc(options.limit ?? 10)));
-    const body = await this.#get(token,
-      `/search?q=${encodeURIComponent(q)}&type=${encodeURIComponent(types.join(","))}&limit=${limit}`);
+    const body = await this.#api.get(token,
+      `${API}/search?q=${encodeURIComponent(q)}&type=${encodeURIComponent(types.join(","))}&limit=${limit}`);
     const tracks = isRecord(body) && isRecord(body.tracks) && Array.isArray(body.tracks.items)
       ? body.tracks.items
       : [];
@@ -152,13 +154,13 @@ export class SpotifyClient {
         break;
       }
     }
-    await this.#write(token, method, path);
+    await this.#api.write(token, method, `${API}${path}`);
     return { action: input.action, applied: true };
   }
 
   async listPlaylists(token: string, options: { readonly limit?: number } = {}): Promise<SpotifyPlaylist[]> {
     const limit = Math.min(50, Math.max(1, Math.trunc(options.limit ?? 20)));
-    const body = await this.#get(token, `/me/playlists?limit=${limit}`);
+    const body = await this.#api.get(token, `${API}/me/playlists?limit=${limit}`);
     const items = isRecord(body) && Array.isArray(body.items) ? body.items : [];
     return items.flatMap((entry) => {
       if (!isRecord(entry) || typeof entry.id !== "string" || typeof entry.name !== "string") return [];
@@ -174,7 +176,7 @@ export class SpotifyClient {
     if (name === "" || name.length > MAX_NAME) {
       throw new ConnectorError("CONNECTOR_INVALID_INPUT", "name must be 1-256 characters");
     }
-    const body = await this.#write(token, "POST", "/me/playlists", {
+    const body = await this.#api.write(token, "POST", `${API}/me/playlists`, {
       name,
       ...(input.description === undefined ? {} : { description: clip(input.description, MAX_DESCRIPTION) }),
       ...(input.isPublic === undefined ? {} : { public: input.isPublic }),
@@ -218,31 +220,14 @@ export class SpotifyClient {
       throw new ConnectorError("CONNECTOR_INVALID_INPUT", "name, description, isPublic or addUris is required");
     }
     if (Object.keys(detail).length > 0) {
-      await this.#write(token, "PUT", `/playlists/${encodeURIComponent(playlistId)}`, detail);
+      await this.#api.write(token, "PUT", `${API}/playlists/${encodeURIComponent(playlistId)}`, detail);
     }
     if (uris !== undefined) {
-      await this.#write(token, "POST", `/playlists/${encodeURIComponent(playlistId)}/items`, { uris: [...uris] });
+      await this.#api.write(token, "POST", `${API}/playlists/${encodeURIComponent(playlistId)}/items`, { uris: [...uris] });
     }
     return { id: playlistId, updated: Object.keys(detail).length > 0, added: uris?.length ?? 0 };
   }
 
-  async #get(token: string, path: string): Promise<unknown> {
-    return connectorJson(`${API}${path}`, {
-      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs, notFound: true });
-  }
-
-  async #write(token: string, method: "PUT" | "POST", path: string, payload?: unknown): Promise<unknown> {
-    return connectorWrite(`${API}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/json",
-        ...(payload === undefined ? {} : { "content-type": "application/json" }),
-      },
-      ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs });
-  }
 }
 
 function artistNames(value: unknown): readonly string[] {
@@ -262,6 +247,3 @@ function playlistFrom(entry: Record<string, unknown>): SpotifyPlaylist {
   };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}

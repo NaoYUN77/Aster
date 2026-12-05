@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { stmtCache, type PreparedStatement } from "../sqlite.js";
 
 /**
  * Durable cursor for notification-grade SSE events (spec 02 §3.2). Only events a client must not
@@ -37,21 +38,14 @@ const PRUNE_EVERY = 64;
 
 export class SseEventStore {
   private readonly db: DatabaseSync;
-  private readonly stmts = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
   /** Append counter: retention pruning amortizes across this many writes. */
   private appends = 0;
 
-  private stmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
-    let prepared = this.stmts.get(sql);
-    if (prepared === undefined) {
-      prepared = this.db.prepare(sql);
-      this.stmts.set(sql, prepared);
-    }
-    return prepared;
-  }
+  private readonly stmt: (sql: string) => PreparedStatement;
 
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath);
+    this.stmt = stmtCache(this.db);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sse_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,

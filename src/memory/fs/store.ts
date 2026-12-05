@@ -38,6 +38,7 @@ import {
   writeTreeFile,
   type TreeManifest,
 } from "./tree.js";
+import { clamp } from "../../records.js";
 
 const INITIAL_INDEX = "MEMORY.md";
 const VERSIONS_DIR = join(".aster", "versions");
@@ -472,9 +473,6 @@ function compareStrings(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function clamp(value: number, minimum: number, maximum: number): number {
-  return Math.min(Math.max(value, minimum), maximum);
-}
 
 function sha256(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");

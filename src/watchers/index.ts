@@ -7,6 +7,8 @@ import { runPollTick } from "./poll.js";
 import { runReconcileTick } from "./reconcile.js";
 import type { WatchRuntimeStore } from "./store.js";
 import { createWatchersExtension } from "./tools.js";
+import { abortableSleep } from "../sleep.js";
+import { addSeconds } from "./protocol.js";
 import {
   DEFAULT_WATCH_DIGEST_TIME,
   DEFAULT_WATCH_QUIET_HOURS,
@@ -93,22 +95,8 @@ export type WatchersRuntime = {
   flushDigest(chatId: string, signal?: AbortSignal): Promise<{ readonly count: number; readonly text: string }>;
 };
 
-function addSeconds(now: Date, seconds: number): string {
-  return new Date(now.getTime() + seconds * 1_000).toISOString();
-}
 
-function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const finish = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", finish);
-      resolve();
-    };
-    const timer = setTimeout(finish, ms);
-    signal.addEventListener("abort", finish, { once: true });
-  });
-}
+const defaultSleep = (ms: number, signal: AbortSignal): Promise<void> => abortableSleep(ms, signal).promise;
 
 export function createWatchers(options: WatchersOptions): WatchersRuntime {
   const store = options.store;

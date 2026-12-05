@@ -1,5 +1,6 @@
 import { ConnectorError } from "./errors.js";
-import { clip, connectorJson } from "./http.js";
+import { clamp } from "../records.js";
+import { boundedText, clip, connectorApi, isRecord, requiredText, type ConnectorApi } from "./http.js";
 
 const API = "https://api.notion.com/v1";
 const NOTION_VERSION = "2022-06-28";
@@ -26,19 +27,17 @@ export type NotionPage = NotionSearchHit & {
 
 /** Notion client: search, page reads, page creation and block appends. Nothing here deletes or archives. */
 export class NotionClient {
-  readonly #fetch: typeof fetch;
-  readonly #timeoutMs: number;
+  readonly #api: ConnectorApi;
 
   constructor(options: NotionClientOptions) {
-    this.#fetch = options.fetch;
-    this.#timeoutMs = options.timeoutMs;
+    this.#api = connectorApi({ ...options, headers: { "notion-version": NOTION_VERSION } });
   }
 
   async search(token: string, query: string, options: { readonly maxResults?: number } = {}): Promise<NotionSearchHit[]> {
     const q = query.trim();
     if (q.length > 256) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "query must be at most 256 characters");
     const pageSize = clamp(options.maxResults ?? 20, 1, 50);
-    const body = await this.#request(token, "POST", "/search", {
+    const body = await this.#api.json(token, "POST", `${API}/search`, {
       query: q,
       page_size: pageSize,
       sort: { direction: "descending", timestamp: "last_edited_time" },
@@ -55,7 +54,7 @@ export class NotionClient {
   async getPage(pageId: string, token: string): Promise<NotionPage> {
     const id = pageId.trim();
     if (!PAGE_ID.test(id)) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "page id is invalid");
-    const page = await this.#request(token, "GET", `/pages/${id}`, undefined, true);
+    const page = await this.#api.get(token, `${API}/pages/${id}`, true);
     const hit = hitFrom(page);
     const content = await this.#pageContent(token, id);
     const clipped = clip(content, MAX_CONTENT_CHARS);
@@ -77,7 +76,7 @@ export class NotionClient {
     for (let page = 0; page < 3; page += 1) {
       const params = new URLSearchParams({ page_size: "100" });
       if (cursor !== undefined) params.set("start_cursor", cursor);
-      const body = await this.#request(token, "GET", `/blocks/${id}/children?${params.toString()}`, undefined, false);
+      const body = await this.#api.get(token, `${API}/blocks/${id}/children?${params.toString()}`);
       if (!isRecord(body) || !Array.isArray(body.results)) {
         throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Notion response was invalid");
       }
@@ -101,10 +100,10 @@ export class NotionClient {
   ): Promise<{ readonly id: string; readonly url: string; readonly title: string }> {
     const parentId = input.parentId.trim();
     if (!PAGE_ID.test(parentId)) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "parent id is invalid");
-    const title = boundedTitle(input.title);
-    const content = boundedContent(input.content ?? "", "content");
+    const title = requiredText(input.title, "title", 256);
+    const content = boundedText(input.content ?? "", "content", MAX_CONTENT_CHARS);
     const parent = await this.#parentOf(token, parentId);
-    const body = await this.#request(token, "POST", "/pages", {
+    const body = await this.#api.json(token, "POST", `${API}/pages`, {
       parent: { [parent.type]: parentId },
       properties: { [parent.titleProperty]: { title: richTextOf(title) } },
       ...(content === "" ? {} : { children: paragraphBlocks(content) }),
@@ -126,10 +125,10 @@ export class NotionClient {
   ): Promise<{ readonly pageId: string; readonly blocksAdded: number }> {
     const pageId = input.pageId.trim();
     if (!PAGE_ID.test(pageId)) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "page id is invalid");
-    const content = boundedContent(input.content, "content");
+    const content = boundedText(input.content, "content", MAX_CONTENT_CHARS);
     if (content.trim() === "") throw new ConnectorError("CONNECTOR_INVALID_INPUT", "content must not be empty");
     const children = paragraphBlocks(content);
-    const body = await this.#request(token, "PATCH", `/blocks/${pageId}/children`, { children }, false);
+    const body = await this.#api.json(token, "PATCH", `${API}/blocks/${pageId}/children`, { children });
     if (!isRecord(body) || !Array.isArray(body.results)) {
       throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Notion response was invalid");
     }
@@ -153,7 +152,7 @@ export class NotionClient {
 
   async #probe(token: string, path: string): Promise<unknown> {
     try {
-      return await this.#request(token, "GET", path, undefined, true);
+      return await this.#api.get(token, `${API}${path}`, true);
     } catch (error) {
       if (error instanceof ConnectorError
         && (error.code === "CONNECTOR_UPSTREAM_NOT_FOUND" || error.code === "CONNECTOR_UPSTREAM_UNAVAILABLE")) return undefined;
@@ -161,39 +160,6 @@ export class NotionClient {
     }
   }
 
-  async #request(
-    token: string,
-    method: "GET" | "POST" | "PATCH",
-    path: string,
-    payload: unknown,
-    notFound: boolean,
-  ): Promise<unknown> {
-    return connectorJson(`${API}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        "notion-version": NOTION_VERSION,
-        accept: "application/json",
-        ...(payload === undefined ? {} : { "content-type": "application/json" }),
-      },
-      ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs, notFound });
-  }
-}
-
-function boundedTitle(value: string): string {
-  const title = value.trim();
-  if (title === "" || title.length > 256) {
-    throw new ConnectorError("CONNECTOR_INVALID_INPUT", "title must be 1-256 characters");
-  }
-  return title;
-}
-
-function boundedContent(value: string, field: string): string {
-  if (value.length > MAX_CONTENT_CHARS) {
-    throw new ConnectorError("CONNECTOR_INVALID_INPUT", `${field} must be at most ${MAX_CONTENT_CHARS} characters`);
-  }
-  return value;
 }
 
 function richTextOf(text: string): unknown[] {
@@ -277,10 +243,3 @@ function blockText(value: unknown): string {
   return "";
 }
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, Math.trunc(value)));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}

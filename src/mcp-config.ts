@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
+import { isRecord } from "./records.js";
 
 const MAX_SERVERS = 8;
 const MAX_STDIO_SERVERS = 4;
@@ -351,6 +352,3 @@ function isDirectory(path: string): boolean {
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}

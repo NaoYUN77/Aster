@@ -44,6 +44,7 @@ import type { McpAuthConfig, McpFileConfig, McpHttpServerConfig, McpServerConfig
 import { FileOAuthStateStore, type FileOAuthStateStoreOptions } from "./mcp-oauth-store.js";
 import type { GovernedTool, ToolAvailability, ToolGovernance } from "./tools.js";
 import type { ToolPinConfig } from "./tool-pins.js";
+import { isRecord } from "./records.js";
 
 const CLIENT_NAME = "personal-agent-base-durable";
 const CLIENT_VERSION = "0.1.0";
@@ -531,6 +532,27 @@ export async function connectMcp(
     summaryCounts.set(server.name, toolCount);
   };
 
+  /**
+   * Turn a live connection into registered tools, a live record, and its extension. `taken` is the
+   * name pool the tools claim; callers that still hold a previous record pass a scratch pool and
+   * merge the assigned names after teardown. Returns undefined when nothing usable registered.
+   */
+  const adoptServer = (
+    server: McpServerConfig,
+    connection: McpConnection,
+    rawTools: readonly McpToolInfo[],
+    taken: Set<string>,
+  ): { registrations: ToolRegistration[]; names: string[]; extension: Extension } | undefined => {
+    const { registrations, names } = buildRegistrations(server, connection, rawTools, taken);
+    if (registrations.length === 0) return undefined;
+    lastErrorByServer.delete(server.name);
+    lastChallengeByServer.delete(server.name);
+    installLiveServer(server, connection, names, registrations.length);
+    // Installing an extension with an existing name replaces it, so the server-derived names must
+    // never coincide with the summary extension. SERVER_NAME allows "info", and the prefix differs.
+    return { registrations, names, extension: defineExtension({ name: `mcp-server-${server.name}`, tools: registrations }) };
+  };
+
   /** Drop a server completely: close the connection, free its tool names, clear its status. */
   const dropServer = async (name: string): Promise<void> => {
     const record = liveByServer.get(name);
@@ -567,18 +589,13 @@ export async function connectMcp(
       continue;
     }
     const { server, connection } = result;
-    const { registrations, names } = buildRegistrations(server, connection, result.tools, used);
-    if (registrations.length === 0) {
+    const adopted = adoptServer(server, connection, result.tools, used);
+    if (adopted === undefined) {
       await connection.close().catch(() => {});
       log(`MCP server ${server.name} provides no usable tools`);
       continue;
     }
-    lastErrorByServer.delete(server.name);
-    lastChallengeByServer.delete(server.name);
-    installLiveServer(server, connection, names, registrations.length);
-    // Installing an extension with an existing name replaces it, so the server-derived names must never
-    // coincide with the summary extension below. SERVER_NAME allows "info", and the prefix differs.
-    extensions.push(defineExtension({ name: `mcp-server-${server.name}`, tools: registrations }));
+    extensions.push(adopted.extension);
   }
 
   let hasSummary = false;
@@ -647,17 +664,14 @@ export async function connectMcp(
           recordFailure(server, error);
           continue;
         }
-        const { registrations, names } = buildRegistrations(server, connection, rawTools, used);
-        if (registrations.length === 0) {
+        const adopted = adoptServer(server, connection, rawTools, used);
+        if (adopted === undefined) {
           await connection.close().catch(() => {});
           log(`MCP server ${server.name} provides no usable tools`);
           continue;
         }
-        lastErrorByServer.delete(server.name);
-        lastChallengeByServer.delete(server.name);
-        installLiveServer(server, connection, names, registrations.length);
-        installed.push({ name: server.name, extension: defineExtension({ name: `mcp-server-${server.name}`, tools: registrations }) });
-        log(`MCP server ${server.name} connected (${registrations.length} tools)`);
+        installed.push({ name: server.name, extension: adopted.extension });
+        log(`MCP server ${server.name} connected (${adopted.registrations.length} tools)`);
       }
 
       serverConfigs.clear();
@@ -711,8 +725,8 @@ export async function connectMcp(
       if (previous !== undefined) {
         for (const oldName of previous.toolNames) nextUsed.delete(oldName);
       }
-      const { registrations, names } = buildRegistrations(server, connection, rawTools, nextUsed);
-      if (registrations.length === 0) {
+      const adopted = adoptServer(server, connection, rawTools, nextUsed);
+      if (adopted === undefined) {
         await connection.close().catch(() => {});
         throw coded(`MCP server ${server.name} provides no usable tools`, "MCP_NO_TOOLS");
       }
@@ -722,39 +736,22 @@ export async function connectMcp(
         await previous.connection.close().catch(() => {});
         for (const oldName of previous.toolNames) used.delete(oldName);
       }
-      for (const assigned of names) used.add(assigned);
+      for (const assigned of adopted.names) used.add(assigned);
 
-      lastErrorByServer.delete(server.name);
-      lastChallengeByServer.delete(server.name);
-      const health = connection.subscribeAvailability((state) => {
-        const prev = availability.get(server.name);
-        update(server.name, state);
-        if (prev !== state && (prev !== undefined || state === "unavailable")) {
-          log(`MCP server ${server.name} ${state === "available" ? "reconnected" : "disconnected"}`);
-        }
-      });
-      liveByServer.set(server.name, {
-        connection,
-        unsubscribe: () => { health(); },
-        toolNames: names,
-        toolCount: registrations.length,
-      });
-      summaryCounts.set(server.name, registrations.length);
-
-      const extension = defineExtension({ name: `mcp-server-${server.name}`, tools: registrations });
+      const extension = adopted.extension;
       const summaryExtension = buildSummaryExtension();
       let toolSearchExtension: Extension | undefined;
       if (!hasToolSearch) {
         toolSearchExtension = createToolSearchExtension();
         hasToolSearch = true;
       }
-      log(`MCP server ${server.name} connected (${registrations.length} tools)`);
+      log(`MCP server ${server.name} connected (${adopted.registrations.length} tools)`);
       return {
         serverName: server.name,
         extension,
         summaryExtension,
         ...(toolSearchExtension === undefined ? {} : { toolSearchExtension }),
-        toolCount: registrations.length,
+        toolCount: adopted.registrations.length,
       };
     },
     async close() {
@@ -1022,6 +1019,3 @@ function byteLength(value: unknown): number {
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}

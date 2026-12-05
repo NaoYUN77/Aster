@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { ConfigurationError } from "../errors.js";
+import { isRecord } from "../records.js";
 
 const SECRETS_VERSION = 1;
 
@@ -18,9 +19,6 @@ type SecretFile = {
   secrets: Record<string, { apiKey: string }>;
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /**
  * The only place plaintext API keys are allowed to rest: `model-secrets.json` in the data

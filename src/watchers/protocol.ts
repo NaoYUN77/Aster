@@ -249,3 +249,8 @@ export type WatchersConfig = {
   /** Per-batch timeout for watcher triage Sub-agent (default 45000 ms). */
   readonly triageTimeoutMs?: number;
 };
+
+/** `seconds` after `now` as an ISO instant — every watcher tick computes its next slot this way. */
+export function addSeconds(now: Date, seconds: number): string {
+  return new Date(now.getTime() + seconds * 1_000).toISOString();
+}

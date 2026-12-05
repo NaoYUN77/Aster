@@ -1,4 +1,5 @@
 import { defineExtension, defineTool, type Extension, type ToolExecutionResult } from "@earendil-works/pi-durable";
+import { toolText, toolFailure as failureResult, toolAttempt } from "../tool-results.js";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import {
   RoutineError,
@@ -48,17 +49,10 @@ export type CreateRoutineArgs = {
 function toolFailure(error: unknown): ToolExecutionResult {
   const code = error instanceof RoutineError ? error.code : "ROUTINE_STORE_ERROR";
   const message = error instanceof RoutineError ? error.message : "the routine store could not complete the operation";
-  return {
-    isError: true,
-    output: [{ type: "text", text: `Routine operation failed (${code}): ${message}` }],
-    details: { code },
-    diagnostics: [{ severity: "error", code, message }],
-  };
+  return failureResult("Routine operation failed", code, message);
 }
 
-function toolText(text: string, details: Record<string, string | number | boolean | null>): ToolExecutionResult {
-  return { output: [{ type: "text", text }], details };
-}
+const attempt = (fn: () => Promise<ToolExecutionResult> | ToolExecutionResult) => toolAttempt(toolFailure, fn);
 
 function visible(view: RoutineView): string {
   const last = view.schedule.lastRunAt === null ? "never" : view.schedule.lastRunAt;
@@ -168,23 +162,19 @@ export function createRoutinesExtension(options: RoutineToolOptions): Extension 
       to: opt(str({ description: "Optional window end HH:MM for kind=every" })),
     }),
     replay: "unsafe",
-    execute: async (args) => {
-      try {
-        const view = createRoutineFromArgs(store, config, chatId, args, now());
-        return toolText(
-          `Routine #${view.id} created: ${view.mode}/${view.delivery}, ${describeSchedule(view.schedule.spec, view.timezone)}. Next run ${view.schedule.nextDueAt}.`,
-          {
-            id: view.id,
-            mode: view.mode,
-            delivery: view.delivery,
-            nextDueAt: view.schedule.nextDueAt,
-            timezone: view.timezone,
-          },
-        );
-      } catch (error) {
-        return toolFailure(error);
-      }
-    },
+    execute: async (args) => attempt(() => {
+      const view = createRoutineFromArgs(store, config, chatId, args, now());
+      return toolText(
+        `Routine #${view.id} created: ${view.mode}/${view.delivery}, ${describeSchedule(view.schedule.spec, view.timezone)}. Next run ${view.schedule.nextDueAt}.`,
+        {
+          id: view.id,
+          mode: view.mode,
+          delivery: view.delivery,
+          nextDueAt: view.schedule.nextDueAt,
+          timezone: view.timezone,
+        },
+      );
+    }),
   });
 
   const list = defineTool({
@@ -192,15 +182,11 @@ export function createRoutinesExtension(options: RoutineToolOptions): Extension 
     description: "List this conversation's standing tasks with status, schedule, next run, last run and the last error.",
     parameters: obj({}),
     replay: "safe",
-    execute: async () => {
-      try {
-        const views = store.list(chatId);
-        if (views.length === 0) return toolText("No standing tasks.", { count: 0 });
-        return toolText(views.map(visible).join("\n"), { count: views.length });
-      } catch (error) {
-        return toolFailure(error);
-      }
-    },
+    execute: async () => attempt(() => {
+      const views = store.list(chatId);
+      if (views.length === 0) return toolText("No standing tasks.", { count: 0 });
+      return toolText(views.map(visible).join("\n"), { count: views.length });
+    }),
   });
 
   const pause = defineTool({
@@ -213,19 +199,15 @@ export function createRoutinesExtension(options: RoutineToolOptions): Extension 
       all: opt(bool({ description: "Pause every active standing task in this conversation" })),
     }),
     replay: "unsafe",
-    execute: async (args) => {
-      try {
-        if (args.all === true) {
-          const changed = store.setStatusAll(chatId, ["active"], "paused");
-          return toolText(`Paused ${changed} standing task(s).`, { paused: changed });
-        }
-        if (args.id === undefined) throw new RoutineError("ROUTINE_NOT_FOUND", "give an id or all=true");
-        const view = store.setStatus(owned(args.id).id, "paused");
-        return toolText(`Routine #${view.id} is ${view.status}.`, { id: view.id, status: view.status });
-      } catch (error) {
-        return toolFailure(error);
+    execute: async (args) => attempt(() => {
+      if (args.all === true) {
+        const changed = store.setStatusAll(chatId, ["active"], "paused");
+        return toolText(`Paused ${changed} standing task(s).`, { paused: changed });
       }
-    },
+      if (args.id === undefined) throw new RoutineError("ROUTINE_NOT_FOUND", "give an id or all=true");
+      const view = store.setStatus(owned(args.id).id, "paused");
+      return toolText(`Routine #${view.id} is ${view.status}.`, { id: view.id, status: view.status });
+    }),
   });
 
   const resume = defineTool({
@@ -236,19 +218,15 @@ export function createRoutinesExtension(options: RoutineToolOptions): Extension 
       all: opt(bool({ description: "Resume every paused standing task in this conversation" })),
     }),
     replay: "unsafe",
-    execute: async (args) => {
-      try {
-        if (args.all === true) {
-          const changed = store.setStatusAll(chatId, ["paused"], "active");
-          return toolText(`Resumed ${changed} standing task(s).`, { resumed: changed });
-        }
-        if (args.id === undefined) throw new RoutineError("ROUTINE_NOT_FOUND", "give an id or all=true");
-        const view = store.setStatus(owned(args.id).id, "active");
-        return toolText(`Routine #${view.id} is ${view.status}.`, { id: view.id, status: view.status });
-      } catch (error) {
-        return toolFailure(error);
+    execute: async (args) => attempt(() => {
+      if (args.all === true) {
+        const changed = store.setStatusAll(chatId, ["paused"], "active");
+        return toolText(`Resumed ${changed} standing task(s).`, { resumed: changed });
       }
-    },
+      if (args.id === undefined) throw new RoutineError("ROUTINE_NOT_FOUND", "give an id or all=true");
+      const view = store.setStatus(owned(args.id).id, "active");
+      return toolText(`Routine #${view.id} is ${view.status}.`, { id: view.id, status: view.status });
+    }),
   });
 
   const remove = defineTool({
@@ -256,15 +234,11 @@ export function createRoutinesExtension(options: RoutineToolOptions): Extension 
     description: "Delete a standing task by id. Its run history goes with it; a new task starts a new conversation.",
     parameters: obj({ id: int({ minimum: 1 }) }),
     replay: "unsafe",
-    execute: async (args) => {
-      try {
-        const view = owned(args.id);
-        store.delete(view.id);
-        return toolText(`Routine #${view.id} deleted.`, { id: view.id });
-      } catch (error) {
-        return toolFailure(error);
-      }
-    },
+    execute: async (args) => attempt(() => {
+      const view = owned(args.id);
+      store.delete(view.id);
+      return toolText(`Routine #${view.id} deleted.`, { id: view.id });
+    }),
   });
 
   const runNow = defineTool({
@@ -272,19 +246,15 @@ export function createRoutinesExtension(options: RoutineToolOptions): Extension 
     description: "Queue one immediate run of a standing task, as if its scheduled time had arrived. It runs within seconds.",
     parameters: obj({ id: int({ minimum: 1 }) }),
     replay: "unsafe",
-    execute: async (args) => {
-      try {
-        const view = owned(args.id);
-        if (config.paused) throw new RoutineError("ROUTINE_PAUSED", "all standing tasks are paused by the host");
-        if (view.status !== "active") {
-          throw new RoutineError("ROUTINE_PAUSED", `routine ${view.id} is ${view.status}; resume it first`);
-        }
-        const run = store.enqueueManual(view.id, now());
-        return toolText(`Routine #${view.id} queued for an immediate run (run ${run.id}).`, { id: view.id, run: run.id });
-      } catch (error) {
-        return toolFailure(error);
+    execute: async (args) => attempt(() => {
+      const view = owned(args.id);
+      if (config.paused) throw new RoutineError("ROUTINE_PAUSED", "all standing tasks are paused by the host");
+      if (view.status !== "active") {
+        throw new RoutineError("ROUTINE_PAUSED", `routine ${view.id} is ${view.status}; resume it first`);
       }
-    },
+      const run = store.enqueueManual(view.id, now());
+      return toolText(`Routine #${view.id} queued for an immediate run (run ${run.id}).`, { id: view.id, run: run.id });
+    }),
   });
 
   return defineExtension({ name: "routines", tools: [create, list, pause, resume, remove, runNow] });

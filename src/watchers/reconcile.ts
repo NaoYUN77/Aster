@@ -2,6 +2,7 @@ import type { WatchersConfig } from "./protocol.js";
 import { GithubReconcileCheck } from "./github.js";
 import { backoffSeconds } from "./poll.js";
 import { watchReasonCode, type WatchRuntimeStore } from "./store.js";
+import { addSeconds } from "./protocol.js";
 
 /**
  * Reconciliation for push sources.
@@ -25,9 +26,6 @@ export type ReconcileTickOptions = {
   readonly baseUrl?: string;
 };
 
-function addSeconds(now: Date, seconds: number): string {
-  return new Date(now.getTime() + seconds * 1_000).toISOString();
-}
 
 export async function runReconcileTick(options: ReconcileTickOptions): Promise<number> {
   const now = (options.now ?? (() => new Date()))();

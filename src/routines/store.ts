@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { withTransaction } from "../sqlite.js";
 import {
   NO_REPORT,
   ROUTINE_SCHEMA_SQL,
@@ -125,7 +126,7 @@ export class SqliteRoutineStore {
   }
 
   create(input: CreateRoutineInput): RoutineView {
-    const created = this.transaction(() => {
+    const created = withTransaction(this.#db, () => {
       const stamp = input.now.toISOString();
       const inserted = this.#db.prepare(`INSERT INTO routines
         (chat_id, title, timezone, mode, brief, text, delivery, status, conversation_id,
@@ -186,7 +187,7 @@ export class SqliteRoutineStore {
   setStatusAll(chatId: string, from: readonly RoutineStatus[], to: RoutineStatus): number {
     const stamp = this.now().toISOString();
     let changed = 0;
-    this.transaction(() => {
+    withTransaction(this.#db, () => {
       const statement = this.#db.prepare("UPDATE routines SET status = ?, updated_at = ? WHERE chat_id = ? AND status = ?");
       for (const status of from) changed += Number(statement.run(to, stamp, chatId, status).changes);
     });
@@ -221,7 +222,7 @@ export class SqliteRoutineStore {
       ORDER BY s.next_due_at LIMIT ?`).all(nowIso, limit) as RoutineDbRow[];
     if (due.length === 0) return [];
     const claimed: { run: RunRow; routine: RoutineRow }[] = [];
-    this.transaction(() => {
+    withTransaction(this.#db, () => {
       for (const row of due) {
         const spec = JSON.parse(row.s_spec ?? "{}") as RoutineSchedule;
         const dueAt = row.s_next_due_at ?? nowIso;
@@ -254,7 +255,7 @@ export class SqliteRoutineStore {
   /** The oldest claimable run becomes this process's; a second caller gets nothing. */
   claimRun(now: Date, leaseMs: number): RunRow | undefined {
     const nowIso = now.toISOString();
-    const id = this.transaction(() => {
+    const id = withTransaction(this.#db, () => {
       const row = this.#db.prepare(`SELECT * FROM routine_runs
         WHERE status = 'queued' AND (not_before IS NULL OR not_before <= ?)
         ORDER BY id LIMIT 1`).get(nowIso) as RunDbRow | undefined;
@@ -303,7 +304,7 @@ export class SqliteRoutineStore {
   recover(): number {
     const nowIso = this.now().toISOString();
     let recovered = 0;
-    this.transaction(() => {
+    withTransaction(this.#db, () => {
       const rows = this.#db.prepare("SELECT id, routine_id FROM routine_runs WHERE status = 'running'").all() as { id: number; routine_id: number }[];
       for (const row of rows) {
         this.#db.prepare(`UPDATE routine_runs SET status = 'failed', finished_at = ?, error_code = 'PROCESS_INTERRUPTED',

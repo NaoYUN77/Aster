@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { stmtCache, withTransaction, type PreparedStatement } from "../sqlite.js";
 import {
   EVENT_KINDS,
   ROUTE_ACTIONS,
@@ -13,6 +14,7 @@ import {
   type RouteTarget,
   type RuntimeEvent,
 } from "./contracts.js";
+import { requireText as sharedRequireText } from "../records.js";
 
 /**
  * The persistent event box. Delivery is at-least-once: producers dedupe on `dedupe_key`, and every
@@ -75,14 +77,8 @@ function eventRow(record: Record<string, unknown>): RuntimeEvent {
   });
 }
 
-function requireText(value: string, field: string, max: number): string {
-  const trimmed = value.trim();
-  if (trimmed.length === 0) {
-    throw new RuntimeError("EVENT_INPUT_INVALID", `${field} must not be empty`);
-  }
-  if (trimmed.length > max) throw new RuntimeError("EVENT_INPUT_INVALID", `${field} is too long`);
-  return trimmed;
-}
+const requireText = (value: string, field: string, max: number): string =>
+  sharedRequireText(value, field, max, (message) => new RuntimeError("EVENT_INPUT_INVALID", message));
 
 function requireKind(kind: EventKind): EventKind {
   if (!(EVENT_KINDS as readonly string[]).includes(kind)) {
@@ -159,19 +155,12 @@ export interface EventFilter {
 
 export class SqliteRuntimeEventStore {
   readonly #db: DatabaseSync;
-  readonly #stmts = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
 
-  #stmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
-    let stmt = this.#stmts.get(sql);
-    if (stmt === undefined) {
-      stmt = this.#db.prepare(sql);
-      this.#stmts.set(sql, stmt);
-    }
-    return stmt;
-  }
+  readonly #stmt: (sql: string) => PreparedStatement;
 
   constructor(path: string, options: { readonly readOnly?: boolean } = {}) {
     this.#db = new DatabaseSync(path, options.readOnly === true ? { readOnly: true } : {});
+    this.#stmt = stmtCache(this.#db);
     if (options.readOnly === true) {
       this.#db.exec("PRAGMA busy_timeout = 5000");
       return;
@@ -202,7 +191,7 @@ export class SqliteRuntimeEventStore {
     const now = requireEpoch(input.now, "now");
     const notBefore = requireEpoch(input.notBefore ?? now, "notBefore");
     const eventId = input.eventId ?? randomUUID();
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const inserted = this.#stmt(`INSERT OR IGNORE INTO runtime_events
         (event_id, kind, source, dedupe_key, priority, payload_json, route_target, status,
          attempts, max_attempts, not_before, created_at, updated_at)
@@ -246,7 +235,7 @@ export class SqliteRuntimeEventStore {
     }
     const now = requireEpoch(input.now, "now");
     const leaseUntil = now + Math.floor(input.leaseMs);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       for (;;) {
         const record = this.#stmt(`SELECT ${EVENT_COLUMNS} FROM runtime_events
           WHERE route_target = ? AND (
@@ -288,7 +277,7 @@ export class SqliteRuntimeEventStore {
     }
     const at = requireEpoch(now, "now");
     const leaseUntil = at + Math.floor(leaseMs);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const changed = this.#stmt(`UPDATE runtime_events SET lease_until = ?, updated_at = ?
         WHERE event_id = ? AND status = 'leased' AND lease_owner = ? AND fencing_token = ?`)
         .run(leaseUntil, at, eventId, workerId, fencingToken);
@@ -300,7 +289,7 @@ export class SqliteRuntimeEventStore {
   /** Settle a delivered event; a stale fencing token can never mark another worker's claim done. */
   complete(eventId: string, fencingToken: number, now: number): RuntimeEvent {
     const at = requireEpoch(now, "now");
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const changed = this.#stmt(`UPDATE runtime_events SET status = 'completed',
         lease_owner = NULL, lease_until = NULL, updated_at = ?
         WHERE event_id = ? AND status = 'leased' AND fencing_token = ?`).run(at, eventId, fencingToken);
@@ -317,7 +306,7 @@ export class SqliteRuntimeEventStore {
   fail(eventId: string, fencingToken: number, error: string, options: FailOptions, now: number): RuntimeEvent {
     const at = requireEpoch(now, "now");
     const message = error.trim().slice(0, MAX_TEXT_CHARS) || "EVENT_DELIVERY_FAILED";
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const row = this.#event(eventId);
       if (row === undefined) throw new RuntimeError("EVENT_NOT_FOUND", "event does not exist");
       if (row.status !== "leased" || row.fencingToken !== fencingToken) {
@@ -342,7 +331,7 @@ export class SqliteRuntimeEventStore {
   /** Operator or producer withdrawal; queued and leased rows both become "dropped". */
   cancel(eventId: string, now: number): RuntimeEvent {
     const at = requireEpoch(now, "now");
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const changed = this.#stmt(`UPDATE runtime_events SET status = 'dropped',
         lease_owner = NULL, lease_until = NULL, updated_at = ?
         WHERE event_id = ? AND status IN ('queued', 'leased')`).run(at, eventId);
@@ -359,7 +348,7 @@ export class SqliteRuntimeEventStore {
   /** Manual retry from the workbench: a dead-lettered row goes back to the queue with fresh attempts. */
   requeueDeadLetter(eventId: string, now: number): RuntimeEvent {
     const at = requireEpoch(now, "now");
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const changed = this.#stmt(`UPDATE runtime_events SET status = 'queued', attempts = 0,
         lease_owner = NULL, lease_until = NULL, not_before = ?, last_error = NULL, updated_at = ?
         WHERE event_id = ? AND status = 'dead_letter'`).run(at, at, eventId);

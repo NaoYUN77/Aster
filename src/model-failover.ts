@@ -14,6 +14,7 @@ import {
 import type { Models, ModelsSimpleStreamOptions } from "@earendil-works/pi-ai/models";
 import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import { isSelectableModel } from "./model-policy.js";
+import { isRecord } from "./records.js";
 
 /**
  * The message the whole chain ends with. It is deliberately stable and free of provider text: the
@@ -79,9 +80,6 @@ export type ModelSwitchState = {
 
 const MODEL_SELECTION_VERSION = 1;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function parseSwitchState(raw: string, log: (line: string) => void): ModelSelection | undefined {
   try {
@@ -678,22 +676,28 @@ export function createModelFailover(
         }
         const attemptContext = contextForModel(context, model);
         const attemptOptions = sameModelInstance(model, chain[0]!) ? streamOptions : optionsForModel(streamOptions, model);
-        let stream: AssistantMessageEventStream;
-        try {
-          stream = models.streamSimple(model, attemptContext, attemptOptions);
-        } catch (error) {
-          const thrown = errorAssistant(model, errorMessage(error));
-          const verdict = classifyModelFailure(thrown, model);
-          remember(failures, model, thrown, verdict, index + 1 < attemptChain.length);
-          if (verdict.action === "switch" && index + 1 < attemptChain.length) continue;
+        // A failed attempt ends the turn (or the whole chain) identically whether it threw on
+        // open or on its terminal event; `event` is what a non-switching failure pushes.
+        const failOut = (message: AssistantMessage, event: TerminalEvent): boolean => {
+          const verdict = classifyModelFailure(message, model);
+          remember(failures, model, message, verdict, index + 1 < attemptChain.length);
+          if (verdict.action === "switch" && index + 1 < attemptChain.length) return true;
           if (verdict.action === "switch") {
             const failure = giveUp(model);
             output.push({ type: "error", reason: "error", error: failure });
             output.end(failure);
           } else {
-            output.push({ type: "error", reason: "error", error: thrown });
-            output.end(thrown);
+            output.push(event);
+            output.end(message);
           }
+          return false;
+        };
+        let stream: AssistantMessageEventStream;
+        try {
+          stream = models.streamSimple(model, attemptContext, attemptOptions);
+        } catch (error) {
+          const thrown = errorAssistant(model, errorMessage(error));
+          if (failOut(thrown, { type: "error", reason: "error", error: thrown })) continue;
           return;
         }
         const terminal = await terminalEvent(stream, model);
@@ -722,17 +726,7 @@ export function createModelFailover(
           output.end(terminal.error);
           return;
         }
-        const verdict = classifyModelFailure(terminal.error, model);
-        remember(failures, model, terminal.error, verdict, index + 1 < attemptChain.length);
-        if (verdict.action === "switch" && index + 1 < attemptChain.length) continue;
-        if (verdict.action === "switch") {
-          const failure = giveUp(model);
-          output.push({ type: "error", reason: "error", error: failure });
-          output.end(failure);
-        } else {
-          output.push(terminal);
-          output.end(terminal.error);
-        }
+        if (failOut(terminal.error, terminal)) continue;
         return;
       }
       const failure = giveUp(lastModel);

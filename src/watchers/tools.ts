@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { defineExtension, defineTool, type Extension, type ToolExecutionResult } from "@earendil-works/pi-durable";
+import { toolText, toolFailure as failureResult, toolAttempt } from "../tool-results.js";
 import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { SourceMode, WatchDeliveryMode, WatchKind, WatchersConfig } from "./protocol.js";
 import { parseGithubTarget } from "./github.js";
@@ -41,17 +42,10 @@ type TargetPlan = {
 function toolFailure(error: unknown): ToolExecutionResult {
   const code = watchReasonCode(error);
   const message = error instanceof WatchError ? error.message : "the watcher store could not complete the operation";
-  return {
-    isError: true,
-    output: [{ type: "text", text: `Watch operation failed (${code}): ${message}` }],
-    details: { code },
-    diagnostics: [{ severity: "error", code, message }],
-  };
+  return failureResult("Watch operation failed", code, message);
 }
 
-function toolText(text: string, details: Record<string, string | number | boolean | null>): ToolExecutionResult {
-  return { output: [{ type: "text", text }], details };
-}
+const attempt = (fn: () => Promise<ToolExecutionResult> | ToolExecutionResult) => toolAttempt(toolFailure, fn);
 
 /** A public HTTP(S) URL without credentials, port or local name; DNS is resolved only at fetch time. */
 export function parseFeedTarget(raw: string): string {
@@ -145,44 +139,40 @@ export function createWatchersExtension(store: WatchRuntimeStore, options: Watch
       triagePrompt: opt(str({ maxLength: MAX_TRIAGE_PROMPT_CHARS, description: "Optional custom filter/priority instructions for the triage Sub-agent (e.g. 'Only notify immediately for major releases or security fixes')." })),
     }),
     replay: "unsafe",
-    execute: async (args, api) => {
-      try {
-        const chatId = fixedChatId ?? String(api.conversationId);
-        const plan = planTarget(args.kind, args.target, args.label, config);
-        const duplicate = store.list(chatId).some((watcher) => watcher.kind === args.kind && watcher.target === plan.target);
-        if (duplicate) throw new WatchError("WATCH_DUPLICATE", "this target is already being watched in this conversation");
-        if (store.liveCount(chatId) >= config.maxActive) {
-          throw new WatchError("WATCH_LIMIT_EXCEEDED", `at most ${config.maxActive} watchers are allowed per conversation`);
-        }
-        const deliveryMode: WatchDeliveryMode = args.deliveryMode ?? "triage";
-        const created = store.create({
-          chatId,
-          ...(threadTs === undefined ? {} : { threadTs }),
+    execute: async (args, api) => attempt(() => {
+      const chatId = fixedChatId ?? String(api.conversationId);
+      const plan = planTarget(args.kind, args.target, args.label, config);
+      const duplicate = store.list(chatId).some((watcher) => watcher.kind === args.kind && watcher.target === plan.target);
+      if (duplicate) throw new WatchError("WATCH_DUPLICATE", "this target is already being watched in this conversation");
+      if (store.liveCount(chatId) >= config.maxActive) {
+        throw new WatchError("WATCH_LIMIT_EXCEEDED", `at most ${config.maxActive} watchers are allowed per conversation`);
+      }
+      const deliveryMode: WatchDeliveryMode = args.deliveryMode ?? "triage";
+      const created = store.create({
+        chatId,
+        ...(threadTs === undefined ? {} : { threadTs }),
+        kind: args.kind,
+        target: plan.target,
+        label: plan.label,
+        location: plan.location,
+        mode: plan.mode,
+        intervalSec: plan.intervalSec,
+        deliveryMode,
+        ...(args.triagePrompt === undefined ? {} : { triagePrompt: args.triagePrompt }),
+        now: new Date().toISOString(),
+      });
+      return toolText(
+        `Watcher #${created.watcherId} created for ${plan.target} (${args.kind}, ${deliveryMode}). The first check records the current state without sending anything.`,
+        {
+          id: created.watcherId,
           kind: args.kind,
           target: plan.target,
-          label: plan.label,
-          location: plan.location,
           mode: plan.mode,
-          intervalSec: plan.intervalSec,
           deliveryMode,
-          ...(args.triagePrompt === undefined ? {} : { triagePrompt: args.triagePrompt }),
-          now: new Date().toISOString(),
-        });
-        return toolText(
-          `Watcher #${created.watcherId} created for ${plan.target} (${args.kind}, ${deliveryMode}). The first check records the current state without sending anything.`,
-          {
-            id: created.watcherId,
-            kind: args.kind,
-            target: plan.target,
-            mode: plan.mode,
-            deliveryMode,
-            intervalSec: plan.intervalSec,
-          },
-        );
-      } catch (error) {
-        return toolFailure(error);
-      }
-    },
+          intervalSec: plan.intervalSec,
+        },
+      );
+    }),
   });
 
   const list = defineTool({
@@ -190,16 +180,12 @@ export function createWatchersExtension(store: WatchRuntimeStore, options: Watch
     description: "List this conversation's watchers with status, target and next check time.",
     parameters: obj({}),
     replay: "safe",
-    execute: async (_args, api) => {
-      try {
-        const chatId = fixedChatId ?? String(api.conversationId);
-        const watchers = store.list(chatId);
-        if (watchers.length === 0) return toolText("No watchers.", { count: 0 });
-        return toolText(watchers.map(formatWatcher).join("\n"), { count: watchers.length });
-      } catch (error) {
-        return toolFailure(error);
-      }
-    },
+    execute: async (_args, api) => attempt(() => {
+      const chatId = fixedChatId ?? String(api.conversationId);
+      const watchers = store.list(chatId);
+      if (watchers.length === 0) return toolText("No watchers.", { count: 0 });
+      return toolText(watchers.map(formatWatcher).join("\n"), { count: watchers.length });
+    }),
   });
 
   const stop = defineTool({
@@ -207,16 +193,12 @@ export function createWatchersExtension(store: WatchRuntimeStore, options: Watch
     description: "Stop a watcher by its numeric ID. Its source stops being checked and no further messages are sent.",
     parameters: obj({ id: int({ minimum: 1 }) }),
     replay: "unsafe",
-    execute: async (args, api) => {
-      try {
-        const chatId = fixedChatId ?? String(api.conversationId);
-        const stopped = store.stop(chatId, args.id, new Date().toISOString());
-        if (!stopped) throw new WatchError("WATCH_TARGET_INVALID", `watcher ${args.id} was not found or was already stopped`);
-        return toolText(`Watcher #${args.id} stopped.`, { id: args.id, status: "stopped" });
-      } catch (error) {
-        return toolFailure(error);
-      }
-    },
+    execute: async (args, api) => attempt(() => {
+      const chatId = fixedChatId ?? String(api.conversationId);
+      const stopped = store.stop(chatId, args.id, new Date().toISOString());
+      if (!stopped) throw new WatchError("WATCH_TARGET_INVALID", `watcher ${args.id} was not found or was already stopped`);
+      return toolText(`Watcher #${args.id} stopped.`, { id: args.id, status: "stopped" });
+    }),
   });
 
   const digest = defineTool({
@@ -228,34 +210,30 @@ export function createWatchersExtension(store: WatchRuntimeStore, options: Watch
       action: opt(oneOf(["list", "flush"] as const, { description: "'list' (default) or 'flush' to deliver and clear now." })),
     }),
     replay: "unsafe",
-    execute: async (args, api, context) => {
-      try {
-        const chatId = fixedChatId ?? String(api.conversationId);
-        const action = args.action ?? "list";
-        if (action === "flush") {
-          if (options.flushDigest === undefined) {
-            return toolText("Digest flushing is not available in this host.", { count: 0, flushed: false });
-          }
-          const flushed = await options.flushDigest(chatId, context.abortSignal);
-          if (flushed.count === 0) {
-            return toolText("No queued watch digest items.", { count: 0, flushed: false });
-          }
-          return toolText(
-            `Flushed ${flushed.count} queued watch digest item(s). Present this digest directly in your reply:\n\n${flushed.text}`,
-            { count: flushed.count, flushed: true },
-          );
+    execute: async (args, api, context) => attempt(async () => {
+      const chatId = fixedChatId ?? String(api.conversationId);
+      const action = args.action ?? "list";
+      if (action === "flush") {
+        if (options.flushDigest === undefined) {
+          return toolText("Digest flushing is not available in this host.", { count: 0, flushed: false });
         }
-        const queued = store.queuedDigest(chatId, 50);
-        if (queued.length === 0) return toolText("No queued watch digest items.", { count: 0 });
-        const lines = queued.map((item, idx) => {
-          const reason = item.triageReason ? ` (${item.triageReason})` : "";
-          return `${idx + 1}. [watcher #${item.watcherId}] ${item.text}${reason}`;
-        });
-        return toolText(lines.join("\n"), { count: queued.length });
-      } catch (error) {
-        return toolFailure(error);
+        const flushed = await options.flushDigest(chatId, context.abortSignal);
+        if (flushed.count === 0) {
+          return toolText("No queued watch digest items.", { count: 0, flushed: false });
+        }
+        return toolText(
+          `Flushed ${flushed.count} queued watch digest item(s). Present this digest directly in your reply:\n\n${flushed.text}`,
+          { count: flushed.count, flushed: true },
+        );
       }
-    },
+      const queued = store.queuedDigest(chatId, 50);
+      if (queued.length === 0) return toolText("No queued watch digest items.", { count: 0 });
+      const lines = queued.map((item, idx) => {
+        const reason = item.triageReason ? ` (${item.triageReason})` : "";
+        return `${idx + 1}. [watcher #${item.watcherId}] ${item.text}${reason}`;
+      });
+      return toolText(lines.join("\n"), { count: queued.length });
+    }),
   });
 
   return defineExtension({ name: "watchers", tools: [create, list, stop, digest] });

@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { isRecord } from "./records.js";
 
 export const MAX_PROVIDERS = 8;
 export const MAX_MODELS = 256;
@@ -491,6 +492,3 @@ export function isPrivateHost(hostname: string): boolean {
   return false;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}

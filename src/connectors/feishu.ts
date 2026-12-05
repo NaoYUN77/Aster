@@ -1,5 +1,6 @@
 import { ConnectorError } from "./errors.js";
-import { clip, connectorJson, connectorWrite } from "./http.js";
+import { clamp } from "../records.js";
+import { clip, connectorApi, isRecord, nonEmptyText, type ConnectorApi } from "./http.js";
 
 const API = "https://open.feishu.cn/open-apis";
 const MAX_TEXT = 20_000;
@@ -41,17 +42,15 @@ export type FeishuEvent = {
 
 /** Feishu REST client. Every call answers `code !== 0` as an upstream failure; bodies stay clipped. */
 export class FeishuClient {
-  readonly #fetch: typeof fetch;
-  readonly #timeoutMs: number;
+  readonly #api: ConnectorApi;
 
   constructor(options: FeishuClientOptions) {
-    this.#fetch = options.fetch;
-    this.#timeoutMs = options.timeoutMs;
+    this.#api = connectorApi(options);
   }
 
   async listChats(token: string, options: { readonly pageSize?: number } = {}): Promise<FeishuChat[]> {
     const pageSize = clamp(options.pageSize ?? 20, 1, 50);
-    const body = await this.#get(token, `/im/v1/chats?page_size=${pageSize}`);
+    const body = assertOk(await this.#api.get(token, `${API}/im/v1/chats?page_size=${pageSize}`, true));
     const items = isRecord(body.data) && Array.isArray(body.data.items) ? body.data.items : [];
     return items.flatMap((entry) => {
       if (!isRecord(entry) || typeof entry.chat_id !== "string") return [];
@@ -71,10 +70,11 @@ export class FeishuClient {
   ): Promise<FeishuMessage[]> {
     assertChat(chatId);
     const pageSize = clamp(options.pageSize ?? 10, 1, 50);
-    const body = await this.#get(
+    const body = assertOk(await this.#api.get(
       token,
-      `/im/v1/messages?container_id_type=chat&container_id=${encodeURIComponent(chatId)}&page_size=${pageSize}&sort_type=ByCreateTimeDesc`,
-    );
+      `${API}/im/v1/messages?container_id_type=chat&container_id=${encodeURIComponent(chatId)}&page_size=${pageSize}&sort_type=ByCreateTimeDesc`,
+      true,
+    ));
     const items = isRecord(body.data) && Array.isArray(body.data.items) ? body.data.items : [];
     return items.flatMap((entry) => {
       if (!isRecord(entry) || typeof entry.message_id !== "string") return [];
@@ -91,12 +91,12 @@ export class FeishuClient {
 
   async sendMessage(token: string, chatId: string, text: string): Promise<{ id: string }> {
     assertChat(chatId);
-    const content = boundedText(text);
-    const body = await this.#write(token, "POST", `/im/v1/messages?receive_id_type=chat_id`, {
+    const content = nonEmptyText(text, "text", MAX_TEXT);
+    const body = assertOk(await this.#api.write(token, "POST", `${API}/im/v1/messages?receive_id_type=chat_id`, {
       receive_id: chatId,
       msg_type: "text",
       content: JSON.stringify({ text: content }),
-    });
+    }));
     const id = isRecord(body.data) && typeof body.data.message_id === "string" ? body.data.message_id : undefined;
     if (id === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Feishu response was invalid");
     return { id };
@@ -104,17 +104,17 @@ export class FeishuClient {
 
   async updateMessage(token: string, messageId: string, text: string): Promise<{ id: string }> {
     assertMessage(messageId);
-    const content = boundedText(text);
-    await this.#write(token, "PUT", `/im/v1/messages/${encodeURIComponent(messageId)}`, {
+    const content = nonEmptyText(text, "text", MAX_TEXT);
+    assertOk(await this.#api.write(token, "PUT", `${API}/im/v1/messages/${encodeURIComponent(messageId)}`, {
       msg_type: "text",
       content: JSON.stringify({ text: content }),
-    });
+    }));
     return { id: messageId };
   }
 
   async readDoc(token: string, documentId: string): Promise<{ documentId: string; content: string; truncated: boolean }> {
     assertDoc(documentId);
-    const body = await this.#get(token, `/docx/v1/documents/${encodeURIComponent(documentId)}/raw_content`);
+    const body = assertOk(await this.#api.get(token, `${API}/docx/v1/documents/${encodeURIComponent(documentId)}/raw_content`, true));
     const content = isRecord(body.data) && typeof body.data.content === "string" ? body.data.content : "";
     return { documentId, content: clip(content, 20_000), truncated: content.length > 20_000 };
   }
@@ -124,7 +124,7 @@ export class FeishuClient {
     if (name === "" || name.length > MAX_TITLE) {
       throw new ConnectorError("CONNECTOR_INVALID_INPUT", "title must be 1-256 characters");
     }
-    const body = await this.#write(token, "POST", `/docx/v1/documents`, { title: name });
+    const body = assertOk(await this.#api.write(token, "POST", `${API}/docx/v1/documents`, { title: name }));
     const doc = isRecord(body.data) && isRecord(body.data.document) ? body.data.document : undefined;
     const documentId = doc !== undefined && typeof doc.document_id === "string" ? doc.document_id : undefined;
     if (documentId === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Feishu response was invalid");
@@ -134,24 +134,21 @@ export class FeishuClient {
   /** Append one paragraph of text to a document. */
   async updateDoc(token: string, documentId: string, text: string): Promise<{ documentId: string; appended: boolean }> {
     assertDoc(documentId);
-    const content = boundedText(text);
-    await this.#write(
-      token,
-      "POST",
-      `/docx/v1/documents/${encodeURIComponent(documentId)}/blocks/${encodeURIComponent(documentId)}/children`,
+    const content = nonEmptyText(text, "text", MAX_TEXT);
+    assertOk(await this.#api.write(token, "POST", `${API}/docx/v1/documents/${encodeURIComponent(documentId)}/blocks/${encodeURIComponent(documentId)}/children`,
       {
         children: [{
           block_type: 2,
           text: { elements: [{ text_run: { content } }] },
         }],
       },
-    );
+    ));
     return { documentId, appended: true };
   }
 
   async listEvents(token: string, options: { readonly pageSize?: number } = {}): Promise<FeishuEvent[]> {
     const pageSize = clamp(options.pageSize ?? 20, 1, 50);
-    const body = await this.#get(token, `/calendar/v4/calendars/primary/events?page_size=${pageSize}`);
+    const body = assertOk(await this.#api.get(token, `${API}/calendar/v4/calendars/primary/events?page_size=${pageSize}`, true));
     const items = isRecord(body.data) && Array.isArray(body.data.items) ? body.data.items : [];
     return items.flatMap((entry) => {
       if (!isRecord(entry) || typeof entry.event_id !== "string") return [];
@@ -176,12 +173,12 @@ export class FeishuClient {
     }
     assertTimestamp(input.startTs, "startTs");
     assertTimestamp(input.endTs, "endTs");
-    const body = await this.#write(token, "POST", `/calendar/v4/calendars/primary/events`, {
+    const body = assertOk(await this.#api.write(token, "POST", `${API}/calendar/v4/calendars/primary/events`, {
       summary,
       start_time: { timestamp: input.startTs },
       end_time: { timestamp: input.endTs },
       ...(input.description === undefined ? {} : { description: clip(input.description, 4_000) }),
-    });
+    }));
     const event = isRecord(body.data) && isRecord(body.data.event) ? body.data.event : undefined;
     const id = event !== undefined && typeof event.event_id === "string" ? event.event_id : undefined;
     if (id === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Feishu response was invalid");
@@ -200,32 +197,13 @@ export class FeishuClient {
     if (input.summary !== undefined && (input.summary.trim() === "" || input.summary.length > MAX_TITLE)) {
       throw new ConnectorError("CONNECTOR_INVALID_INPUT", "summary must be 1-256 characters");
     }
-    await this.#write(token, "PATCH", `/calendar/v4/calendars/primary/events/${encodeURIComponent(eventId)}`, {
+    assertOk(await this.#api.write(token, "PATCH", `${API}/calendar/v4/calendars/primary/events/${encodeURIComponent(eventId)}`, {
       ...(input.summary === undefined ? {} : { summary: input.summary.trim() }),
       ...(input.description === undefined ? {} : { description: clip(input.description, 4_000) }),
-    });
+    }));
     return { id: eventId };
   }
 
-  async #get(token: string, path: string): Promise<Record<string, unknown>> {
-    const body = await connectorJson(`${API}${path}`, {
-      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs, notFound: true });
-    return assertOk(body);
-  }
-
-  async #write(token: string, method: "POST" | "PUT" | "PATCH", path: string, payload: unknown): Promise<Record<string, unknown>> {
-    const body = await connectorWrite(`${API}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/json",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs });
-    return assertOk(body);
-  }
 }
 
 /** Feishu answers failures in-band: `{code !== 0}`. */
@@ -286,16 +264,3 @@ function assertTimestamp(value: string, field: string): void {
   }
 }
 
-function boundedText(text: string): string {
-  if (text.trim() === "") throw new ConnectorError("CONNECTOR_INVALID_INPUT", "text must not be empty");
-  if (text.length > MAX_TEXT) throw new ConnectorError("CONNECTOR_INVALID_INPUT", `text must be at most ${MAX_TEXT} characters`);
-  return text;
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, Math.trunc(value)));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}

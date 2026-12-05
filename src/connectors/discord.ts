@@ -1,5 +1,5 @@
 import { ConnectorError } from "./errors.js";
-import { clip, connectorJson, connectorWrite } from "./http.js";
+import { clip, connectorApi, isRecord, nonEmptyText, type ConnectorApi } from "./http.js";
 
 const API = "https://discord.com/api";
 const SNOWFLAKE = /^\d{1,20}$/;
@@ -33,16 +33,14 @@ export type DiscordMessage = {
 
 /** Discord REST client on the user's OAuth token. Snowflake ids are validated before any call. */
 export class DiscordClient {
-  readonly #fetch: typeof fetch;
-  readonly #timeoutMs: number;
+  readonly #api: ConnectorApi;
 
   constructor(options: DiscordClientOptions) {
-    this.#fetch = options.fetch;
-    this.#timeoutMs = options.timeoutMs;
+    this.#api = connectorApi(options);
   }
 
   async listGuilds(token: string): Promise<DiscordGuild[]> {
-    const body = await this.#get(token, `/users/@me/guilds?limit=100`);
+    const body = await this.#api.get(token, `${API}/users/@me/guilds?limit=100`);
     if (!Array.isArray(body)) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Discord response was invalid");
     return body.flatMap((entry) => {
       if (!isRecord(entry) || typeof entry.id !== "string" || typeof entry.name !== "string") return [];
@@ -55,7 +53,7 @@ export class DiscordClient {
     const path = options.guildId === undefined
       ? `/users/@me/channels`
       : `/guilds/${assertSnowflake(options.guildId, "guildId")}/channels`;
-    const body = await this.#get(token, path);
+    const body = await this.#api.get(token, `${API}${path}`);
     if (!Array.isArray(body)) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Discord response was invalid");
     return body.flatMap((entry) => {
       if (!isRecord(entry) || typeof entry.id !== "string" || typeof entry.type !== "number") return [];
@@ -73,7 +71,7 @@ export class DiscordClient {
 
   async getMessages(token: string, channelId: string, options: { readonly limit?: number } = {}): Promise<DiscordMessage[]> {
     const limit = Math.min(50, Math.max(1, Math.trunc(options.limit ?? 10)));
-    const body = await this.#get(token, `/channels/${assertSnowflake(channelId, "channelId")}/messages?limit=${limit}`);
+    const body = await this.#api.get(token, `${API}/channels/${assertSnowflake(channelId, "channelId")}/messages?limit=${limit}`);
     if (!Array.isArray(body)) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Discord response was invalid");
     return body.flatMap((entry) => {
       if (!isRecord(entry) || typeof entry.id !== "string") return [];
@@ -89,8 +87,8 @@ export class DiscordClient {
   }
 
   async sendMessage(token: string, channelId: string, content: string): Promise<{ id: string; channelId: string }> {
-    const body = await this.#write(token, "POST", `/channels/${assertSnowflake(channelId, "channelId")}/messages`, {
-      content: boundedContent(content),
+    const body = await this.#api.write(token, "POST", `${API}/channels/${assertSnowflake(channelId, "channelId")}/messages`, {
+      content: nonEmptyText(content, "content", MAX_CONTENT),
     });
     if (!isRecord(body) || typeof body.id !== "string") {
       throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Discord response was invalid");
@@ -99,35 +97,18 @@ export class DiscordClient {
   }
 
   async updateMessage(token: string, channelId: string, messageId: string, content: string): Promise<{ id: string }> {
-    await this.#write(token, "PATCH",
-      `/channels/${assertSnowflake(channelId, "channelId")}/messages/${assertSnowflake(messageId, "messageId")}`,
-      { content: boundedContent(content) });
+    await this.#api.write(token, "PATCH",
+      `${API}/channels/${assertSnowflake(channelId, "channelId")}/messages/${assertSnowflake(messageId, "messageId")}`,
+      { content: nonEmptyText(content, "content", MAX_CONTENT) });
     return { id: messageId };
   }
 
   async deleteMessage(token: string, channelId: string, messageId: string): Promise<{ id: string; deleted: boolean }> {
-    await this.#write(token, "DELETE",
-      `/channels/${assertSnowflake(channelId, "channelId")}/messages/${assertSnowflake(messageId, "messageId")}`);
+    await this.#api.write(token, "DELETE",
+      `${API}/channels/${assertSnowflake(channelId, "channelId")}/messages/${assertSnowflake(messageId, "messageId")}`);
     return { id: messageId, deleted: true };
   }
 
-  async #get(token: string, path: string): Promise<unknown> {
-    return connectorJson(`${API}${path}`, {
-      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs, notFound: true });
-  }
-
-  async #write(token: string, method: "POST" | "PATCH" | "DELETE", path: string, payload?: unknown): Promise<unknown> {
-    return connectorWrite(`${API}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/json",
-        ...(payload === undefined ? {} : { "content-type": "application/json" }),
-      },
-      ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs });
-  }
 }
 
 function assertSnowflake(value: string, field: string): string {
@@ -137,12 +118,3 @@ function assertSnowflake(value: string, field: string): string {
   return value;
 }
 
-function boundedContent(content: string): string {
-  if (content.trim() === "") throw new ConnectorError("CONNECTOR_INVALID_INPUT", "content must not be empty");
-  if (content.length > MAX_CONTENT) throw new ConnectorError("CONNECTOR_INVALID_INPUT", `content must be at most ${MAX_CONTENT} characters`);
-  return content;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
