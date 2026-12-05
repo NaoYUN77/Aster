@@ -1,7 +1,3 @@
-/**
- * Connector failures always carry a stable code and a fixed, safe message. Provider responses,
- * tokens, client secrets and file contents never reach an error string, a log or a tool result.
- */
 export class ConnectorError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);

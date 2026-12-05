@@ -1,22 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
+import { withTransaction } from "../sqlite.js";
 import { errorCode } from "../errors.js";
 import {
   RuntimeError,
   type JsonValue,
   type ResourceLease,
 } from "./contracts.js";
-
-/**
- * Exclusive resource leases with TTL, fencing tokens and teardown hooks. A lease grants one run
- * exclusive use of a keyed resource (a browser profile, a workspace lock, a staging slot). When the
- * holder dies, the lease expires and the next acquirer takes over with a bumped fencing token — so a
- * zombie holder presenting its old token to `assertFencingToken` is rejected before it can write.
- *
- * Teardown hooks bound by `resource_key` prefix ("browser:", "lock:", "staging:") run inside the
- * reclaiming transaction whenever a lease leaves the held state — expiry takeover, reaping,
- * revocation or voluntary release — so orphaned resources are always cleaned up. Hooks must be
- * idempotent: a crash mid-teardown leaves the row, and the next reaper invokes them again.
- */
+import { requireText as sharedRequireText } from "../records.js";
 
 export const RUNTIME_LEASES_SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS runtime_resource_leases (
   resource_key TEXT PRIMARY KEY,
@@ -42,14 +32,8 @@ function leaseRow(record: Record<string, unknown>): ResourceLease {
   });
 }
 
-function requireText(value: string, field: string, max: number): string {
-  const trimmed = value.trim();
-  if (trimmed.length === 0) {
-    throw new RuntimeError("LEASE_INPUT_INVALID", `${field} must not be empty`);
-  }
-  if (trimmed.length > max) throw new RuntimeError("LEASE_INPUT_INVALID", `${field} is too long`);
-  return trimmed;
-}
+const requireText = (value: string, field: string, max: number): string =>
+  sharedRequireText(value, field, max, (message) => new RuntimeError("LEASE_INPUT_INVALID", message));
 
 function requireTtl(ttlMs: number): number {
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
@@ -65,7 +49,6 @@ function requireEpoch(value: number): number {
   return Math.floor(value);
 }
 
-/** Called when a lease leaves the held state while its owner may be gone; must be idempotent. */
 export type TeardownHook = (lease: ResourceLease) => void;
 
 export interface TeardownError {
@@ -101,17 +84,10 @@ export class SqliteResourceLeaseStore {
     this.#db.exec(RUNTIME_LEASES_SCHEMA_SQL);
   }
 
-  /** Bind a teardown hook to a `resource_key` prefix; every matching hook runs on release. */
   registerTeardown(prefix: string, hook: TeardownHook): void {
     this.#hooks.push({ prefix: requireText(prefix, "prefix", 128), hook });
   }
 
-  /**
-   * Take the lease when the key is free or the current lease has expired — expiry runs the
-   * displaced holder's teardown hooks before the key changes hands. An active lease held by
-   * someone else reports its holder; a re-acquire by the same run is an idempotent renewal that
-   * keeps its fencing token.
-   */
   acquire(
     resourceKey: string,
     runId: string,
@@ -124,13 +100,12 @@ export class SqliteResourceLeaseStore {
     const ttl = requireTtl(ttlMs);
     const at = requireEpoch(now);
     const metadataJson = metadata === null ? null : JSON.stringify(metadata);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const existing = this.#lease(key);
       if (existing !== undefined && existing.expiresAt > at && existing.ownerRunId !== owner) {
         return { ok: false, holderRunId: existing.ownerRunId, expiresAt: existing.expiresAt };
       }
       if (existing !== undefined && existing.expiresAt <= at) {
-        // Expired: the holder is presumed gone. Tear down whatever it left behind first.
         this.#teardownErrors.push(...this.#runTeardowns([existing]));
       }
       if (existing === undefined) {
@@ -154,13 +129,12 @@ export class SqliteResourceLeaseStore {
     });
   }
 
-  /** Extend a held lease; owner and fencing token must match or the holder has been displaced. */
   renew(resourceKey: string, runId: string, fencingToken: number, ttlMs: number, now: number): ResourceLease {
     const key = requireText(resourceKey, "resourceKey", 256);
     const owner = requireText(runId, "runId", 256);
     const ttl = requireTtl(ttlMs);
     const at = requireEpoch(now);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const changed = this.#db.prepare(`UPDATE runtime_resource_leases SET expires_at = ?
         WHERE resource_key = ? AND owner_run_id = ? AND fencing_token = ?`)
         .run(at + ttl, key, owner, fencingToken);
@@ -169,11 +143,6 @@ export class SqliteResourceLeaseStore {
     });
   }
 
-  /**
-   * Validate an external writer's token before it touches the leased resource. A zombie worker
-   * presenting a token from before the takeover — or one whose lease has since expired — is
-   * rejected with FENCING_TOKEN_STALE.
-   */
   assertFencingToken(resourceKey: string, fencingToken: number, now: number): ResourceLease {
     const key = requireText(resourceKey, "resourceKey", 256);
     const at = requireEpoch(now);
@@ -185,10 +154,9 @@ export class SqliteResourceLeaseStore {
     return row;
   }
 
-  /** Voluntary release with ownership proof; bound teardowns still run so nothing leaks. */
   release(resourceKey: string, runId: string, fencingToken: number): boolean {
     const key = requireText(resourceKey, "resourceKey", 256);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const row = this.#lease(key);
       if (row === undefined || row.ownerRunId !== runId || row.fencingToken !== fencingToken) {
         return false;
@@ -199,32 +167,26 @@ export class SqliteResourceLeaseStore {
     });
   }
 
-  /** Force-revoke every lease a run holds — run finished, failed, or was killed. */
   revokeByRun(runId: string): ReapReport {
     const owner = requireText(runId, "runId", 256);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const rows = this.#db.prepare(`SELECT ${LEASE_COLUMNS} FROM runtime_resource_leases
         WHERE owner_run_id = ?`).all(owner) as Record<string, unknown>[];
       return this.#reap(rows.map(leaseRow));
     });
   }
 
-  /** Reclaim every lease whose TTL has elapsed; each row's bound teardowns run before deletion. */
   reapExpired(now: number): ReapReport {
     const at = requireEpoch(now);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const rows = this.#db.prepare(`SELECT ${LEASE_COLUMNS} FROM runtime_resource_leases
         WHERE expires_at <= ?`).all(at) as Record<string, unknown>[];
       return this.#reap(rows.map(leaseRow));
     });
   }
 
-  /**
-   * Cold-start sweep: whatever rows survived the previous process are orphaned by definition, so
-   * every one is torn down and deleted before the runtime accepts work.
-   */
   reapAllOnBoot(): ReapReport {
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const rows = this.#db.prepare(`SELECT ${LEASE_COLUMNS} FROM runtime_resource_leases`)
         .all() as Record<string, unknown>[];
       return this.#reap(rows.map(leaseRow));
@@ -241,7 +203,6 @@ export class SqliteResourceLeaseStore {
     return rows.map(leaseRow);
   }
 
-  /** Teardown failures from acquire/release paths, where the report channel has no room. */
   drainTeardownErrors(): TeardownError[] {
     return this.#teardownErrors.splice(0, this.#teardownErrors.length);
   }
@@ -259,7 +220,6 @@ export class SqliteResourceLeaseStore {
     return { reaped: leases, errors };
   }
 
-  /** Invoke every prefix-bound hook for each lease; failures are collected, never thrown. */
   #runTeardowns(leases: readonly ResourceLease[]): TeardownError[] {
     const errors: TeardownError[] = [];
     for (const lease of leases) {

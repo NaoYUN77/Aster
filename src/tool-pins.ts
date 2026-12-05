@@ -6,14 +6,12 @@ import type { ToolRegistry } from "./tools.js";
 
 export type ToolPinConfig = Pick<McpFileConfig, "tools" | "residentToolBudgetTokens">;
 
-/** Apply before the first install: native registry replacements retain their original slots. */
 export function orderedMcpExtensions(extensions: readonly Extension[]): Extension[] {
   return [...extensions].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
     .map((extension) => ({ ...extension, tools: extension.tools === undefined ? undefined
       : [...extension.tools].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0) }));
 }
 
-/** Startup only, while scheduling is paused and health has been replayed. */
 export function installMcpTools(
   registry: ToolRegistry,
   extensions: readonly Extension[],
@@ -41,7 +39,6 @@ export function installMcpTools(
     }
     const tool = registry.snapshot().tools().find(({ tool }) => tool.name === name)!.tool;
     const total = tokens([...resident, tool]);
-    // Recover the settled declaration set; a new budget cannot demote an unfinished run.
     if (recovering === undefined && total > budget) {
       log(`MCP pin ${name} rejected (TOOL_BUDGET_EXCEEDED: ${total} > ${budget} estimated tokens)`);
       continue;

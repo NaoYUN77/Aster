@@ -6,7 +6,6 @@ import { boundedJson, specFor, tokenFromJson, type OAuthToken } from "./provider
 import type { SecretProvider } from "./secrets.js";
 import type { ConnectorConnection, OAuthProvider } from "./store.js";
 
-/** The subset of a stored OAuth session the exchange needs. */
 export type OAuthSessionInput = {
   readonly redirectUri: string;
   readonly codeVerifier: string;
@@ -22,23 +21,13 @@ export type OAuthExchangeResult = {
 export type ConnectorOAuthOptions = {
   readonly secrets: SecretProvider;
   readonly config: ConnectorsConfig;
-  /** Server-side OAuth app registrations; stored credentials win over provisioned secret files. */
   readonly apps?: OAuthAppSource;
   readonly fetch?: typeof fetch;
   readonly now?: () => Date;
 };
 
-/**
- * OAuth without a configured public base still has to work for a self-hosted install that only
- * listens on loopback, so the default is the stock Web port rather than a disabled flow.
- */
 const DEFAULT_CALLBACK_BASE = "http://127.0.0.1:8787";
 
-/**
- * Server-side OAuth for the connector providers. This class only talks to the provider and the
- * credential sources: session state, token persistence and connection status belong to the
- * service and the token vault, so the same flow works with local storage or the Cloudflare broker.
- */
 export class ConnectorOAuth {
   readonly #secrets: SecretProvider;
   readonly #config: ConnectorsConfig;
@@ -58,17 +47,12 @@ export class ConnectorOAuth {
     return `${this.#config.redirectBaseUrl ?? DEFAULT_CALLBACK_BASE}/api/v1/connectors/oauth/callback`;
   }
 
-  /** The redirect URI for one provider; a stored app's own callback base wins when present. */
   async redirectUriFor(provider: OAuthProvider): Promise<string> {
     const stored = await this.#apps?.get(provider);
     const base = stored?.callbackBaseUrl ?? this.#config.redirectBaseUrl ?? DEFAULT_CALLBACK_BASE;
     return `${base}/api/v1/connectors/oauth/callback`;
   }
 
-  /**
-   * What the UI may show for one provider's OAuth app: where the credentials come from and whether
-   * a secret exists, never the secret itself. `configured` means the authorize step can start.
-   */
   async appConfig(provider: OAuthProvider): Promise<{
     readonly provider: OAuthProvider;
     readonly configured: boolean;
@@ -116,8 +100,6 @@ export class ConnectorOAuth {
     const redirectUri = await this.redirectUriFor(connection.provider as OAuthProvider);
     const { clientId } = await resolveOAuthApp(connection.provider as OAuthProvider, spec, this.#secrets, this.#apps);
     const state = randomBytes(32).toString("base64url");
-    // A provider without PKCE support must not receive code_challenge, and its exchange must not
-    // send code_verifier; an empty verifier is stored so the session shape stays the same.
     const codeVerifier = spec.pkce ? randomBytes(32).toString("base64url") : "";
     const url = new URL(spec.authorizeUrl);
     url.searchParams.set("client_id", clientId);
@@ -135,10 +117,6 @@ export class ConnectorOAuth {
     return { url: url.toString(), state, codeVerifier, redirectUri };
   }
 
-  /**
-   * Exchanges the authorization code for a token and looks up the account label. The caller is
-   * responsible for state validation and for persisting the result in a token vault.
-   */
   async exchange(
     connection: ConnectorConnection,
     session: OAuthSessionInput,
@@ -150,7 +128,6 @@ export class ConnectorOAuth {
     let body: string;
     let headers: Record<string, string>;
     if (spec.tokenRequest === "basic-json") {
-      // Notion: Basic client authentication with a JSON body and no PKCE/scope fields.
       headers = {
         accept: "application/json",
         "content-type": "application/json",
@@ -158,7 +135,6 @@ export class ConnectorOAuth {
       };
       body = JSON.stringify({ grant_type: "authorization_code", code, redirect_uri: session.redirectUri });
     } else if (spec.tokenRequest === "json") {
-      // Feishu: JSON body carrying the client credentials inline; PKCE verifier when configured.
       headers = { accept: "application/json", "content-type": "application/json" };
       body = JSON.stringify({
         grant_type: "authorization_code",
@@ -196,8 +172,6 @@ export class ConnectorOAuth {
     try {
       accountLabel = await spec.profile(token.access_token, this.#fetch, AbortSignal.timeout(this.#config.httpTimeoutMs));
     } catch {
-      // The grant is valid even if the profile endpoint is temporarily unavailable. The UI still
-      // sees a connected account; the label can be refreshed by reconnecting.
       accountLabel = connection.provider;
     }
     const scopes = token.scope === undefined || token.scope === ""

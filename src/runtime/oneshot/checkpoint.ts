@@ -3,26 +3,14 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { isAbsolute, join, resolve } from "node:path";
 import { ArtifactStore, type ArtifactPointer } from "./artifact-store.js";
 
-/**
- * Durable "exit on approval" checkpoints.
- *
- * A one-shot worker never waits for a human: when it hits an action that needs approval it writes
- * this checkpoint, reports `needs_approval`, tears down every resource it holds, and exits. The
- * approval UI records a decision against the approval id; a *fresh* worker is then launched with
- * the grant plus this file's path. `markCheckpointConsumed` flips the file to consumed before the
- * new run starts, so a duplicated approval click can never replay the same pending write twice.
- */
-
 export type CheckpointDecision = "approved" | "denied";
 
 export type PendingAction = {
   readonly toolName: string;
   readonly summary: string;
-  /** Small redacted preview of the arguments, for the approval UI. Never a blob. */
   readonly argsPreview?: string;
 };
 
-/** The launch fields a resumed worker needs, preserved verbatim from the original launch. */
 export type CheckpointResumeInput = {
   readonly objective: string;
   readonly compactSummary?: string;
@@ -37,7 +25,6 @@ export type ApprovalCheckpoint = {
   readonly runId: string;
   readonly jobId: string;
   readonly approvalId: string;
-  /** Idempotency key the resumed worker must reuse for the pending write. */
   readonly idempotencyKey: string;
   readonly pendingAction: PendingAction;
   readonly summary: string;
@@ -102,15 +89,10 @@ export class CheckpointStore {
     this.#artifacts = new ArtifactStore(workspaceDir);
   }
 
-  /** `runs/<runId>/checkpoint.json` for a validated run id. */
   checkpointPath(runId: string): string {
     return join(this.#artifacts.runDir(runId), CHECKPOINT_FILE);
   }
 
-  /**
-   * Atomically persist the approval checkpoint (0600, write-temp-then-rename). One checkpoint per
-   * run: a second approval request in the same run is a contract violation, not an overwrite.
-   */
   saveApprovalCheckpoint(runId: string, input: SaveCheckpointInput): { path: string; checkpoint: ApprovalCheckpoint } {
     const path = this.checkpointPath(runId);
     if (existsSync(path)) {
@@ -150,10 +132,6 @@ export class CheckpointStore {
     return { path, checkpoint };
   }
 
-  /**
-   * Load a checkpoint by path. The path must live under the runs root — pointers from envelopes or
-   * wire payloads are untrusted and could otherwise read any JSON file on the host.
-   */
   loadApprovalCheckpoint(checkpointPath: string): ApprovalCheckpoint {
     const absolute = resolve(isAbsolute(checkpointPath) ? checkpointPath : join(this.#artifacts.workspaceDir, checkpointPath));
     if (!this.#artifacts.isInsideRuns(absolute)) {
@@ -177,11 +155,6 @@ export class CheckpointStore {
     return parsed;
   }
 
-  /**
-   * Flip a pending checkpoint to consumed, atomically. Throws CHECKPOINT_CONSUMED when it was
-   * already consumed — that is the single-writer guarantee that prevents an approval from
-   * replaying its write under a second worker.
-   */
   markCheckpointConsumed(checkpointPath: string, decision: CheckpointDecision): ApprovalCheckpoint {
     const checkpoint = this.loadApprovalCheckpoint(checkpointPath);
     if (checkpoint.consumedAt !== null) {

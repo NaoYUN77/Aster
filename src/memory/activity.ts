@@ -1,36 +1,11 @@
-// Activity digest: the evidence layer dreaming reads from durable entries.
-//
-// Interface
-//   buildActivityDigest(sources, options) -> bounded, redacted, day-grouped text and its cursor
-//   redactActivityText(text)             -> text with credential-shaped values removed
-//
-// Input is one entry per durable transcript event, from every owner conversation, after the
-// previous run's entry-id cursor. Output is plain text: real user and assistant text, tool-call
-// names with an argument summary, tool results, and errors, grouped by event day. System
-// messages, compactions, resets and application entries are not activity and are skipped.
-//
-// Two hard rules:
-//   * A credential never enters the digest. Every rendered value is redacted for key/value
-//     assignments, bearer tokens, private-key blocks and the common provider token shapes before
-//     it is truncated, so a secret cannot be half-cut into the output.
-//   * The digest is bounded from the newest line backwards. Old evidence is dropped whole; a
-//     line is never rendered partially to fit the cap.
-//
-// The module is pure: no I/O, no SDK runtime surface, no clock. Callers supply the timezone and
-// the entries; the cursor is the newest entry id among the supplied sources.
-
 import { estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { AssistantEntry, ToolResultEntry, UserEntry, type ConversationId, type EntryId, type EntryRecord } from "@earendil-works/pi-durable";
 import type { Message } from "@earendil-works/pi-ai";
 import { eventDate, UNKNOWN_DATE } from "./contracts.js";
 
-/** The whole digest is capped at this many estimated tokens, newest evidence first. */
 export const ACTIVITY_MAX_TOKENS = 8_000;
-/** One rendered line is bounded so a single message cannot crowd out everything else. */
 export const ACTIVITY_LINE_MAX_CHARS = 600;
-/** A tool call's arguments are a summary, never their full body. */
 export const ACTIVITY_ARGUMENTS_MAX_CHARS = 240;
-/** A tool result is evidence of what happened, not a copy of its payload. */
 export const ACTIVITY_RESULT_MAX_CHARS = 400;
 
 export type ActivitySource = {
@@ -39,15 +14,10 @@ export type ActivitySource = {
 };
 
 export type ActivityDigest = {
-  /** Day-grouped evidence, oldest first; empty when the sources hold no activity. */
   readonly text: string;
-  /** Newest supplied entry id, or null when there were no sources. */
   readonly through: EntryId | null;
-  /** Distinct entries considered. */
   readonly entries: number;
-  /** Activity lines kept after the token cap. */
   readonly lines: number;
-  /** Activity lines dropped from the old end to fit the cap. */
   readonly dropped: number;
 };
 
@@ -62,7 +32,6 @@ type ActivityLine = {
   readonly text: string;
 };
 
-/** Redact credential-shaped values. Errs on the side of removing a harmless word over keeping a secret. */
 export function redactActivityText(text: string): string {
   if (text === "") return text;
   return text
@@ -83,7 +52,6 @@ export function redactActivityText(text: string): string {
     .trim();
 }
 
-/** One JSON-safe, single-line, redacted summary of a tool call's arguments. */
 export function summarizeArguments(arguments_: unknown): string {
   let text: string;
   try {
@@ -122,10 +90,6 @@ function clock(timestamp: number | undefined, timezone: string): string {
   return formatter.format(timestamp);
 }
 
-/**
- * The lines one entry contributes, each dated by its own message timestamp. An entry that carries
- * no activity (system, compaction, reset, application data, an empty message) yields none.
- */
 function entryLines(entry: EntryRecord, timezone: string): Omit<ActivityLine, "entryId">[] {
   if (entry.kind !== UserEntry.kind && entry.kind !== AssistantEntry.kind && entry.kind !== ToolResultEntry.kind) return [];
   const lines: Omit<ActivityLine, "entryId">[] = [];
@@ -169,7 +133,6 @@ function entryLines(entry: EntryRecord, timezone: string): Omit<ActivityLine, "e
   return lines;
 }
 
-/** Render day groups for a contiguous run of lines, oldest first. */
 function render(lines: readonly ActivityLine[]): string {
   const blocks: string[] = [];
   let currentDate: string | null = null;
@@ -186,10 +149,6 @@ function render(lines: readonly ActivityLine[]): string {
   return blocks.join("\n\n");
 }
 
-/**
- * Build the digest. Sources are deduplicated by entry id and ordered by entry id, so a fork that
- * repeats its parent's entries contributes each event once.
- */
 export function buildActivityDigest(sources: readonly ActivitySource[], options: ActivityDigestOptions): ActivityDigest {
   const maxTokens = options.maxTokens ?? ACTIVITY_MAX_TOKENS;
   const seen = new Set<EntryId>();
@@ -209,8 +168,6 @@ export function buildActivityDigest(sources: readonly ActivitySource[], options:
     }
   }
 
-  // Keep a contiguous suffix, newest first. A day header is charged when the suffix first enters
-  // that day, so a partially kept day still renders under its date.
   const kept: ActivityLine[] = [];
   let used = 0;
   let previousDate: string | null = null;

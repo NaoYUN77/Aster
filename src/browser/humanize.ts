@@ -1,24 +1,9 @@
-// Humanized CDP operation engine (AC-25 / AC-26):
-// - Cubic Bezier smooth mouse movement with subtle jitter + natural press pause (40..110ms)
-// - Character-by-character typing with random inter-keystroke intervals (35..110ms), never logging
-//   or emitting plaintext characters into telemetry
-// - Eased multi-segment smooth wheel scrolling
-// - Lightweight normalized cursor telemetry callbacks for the live viewport AI cursor overlay
-//
-// Strictly forbidden: any CAPTCHA/slider solving or bypass logic.
-
 import type { BrowserCursorTelemetry } from "./types.js";
 
 export type Point = { readonly x: number; readonly y: number };
 
 export type HumanizeConfig = {
-  /** Enabled by default; tests may pass false for instant deterministic execution. */
   readonly enabled: boolean;
-  /**
-   * "char" (default): realistic keyDown/char/keyUp per character.
-   * "insert": single Input.insertText for the whole text — ~3x fewer round
-   * trips while control keys (Enter/Tab/Backspace) still get real key events.
-   */
   readonly typing?: "char" | "insert";
   readonly rng?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
@@ -60,15 +45,10 @@ function randomBetween(rng: () => number, min: number, max: number): number {
   return min + rng() * (max - min);
 }
 
-/** Eases progress t in [0,1] with slow start and gentle settle at the target. */
 function easeInOutCubic(t: number): number {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }
 
-/**
- * Generates a natural cubic Bezier mouse path from `from` to `to` with slight perpendicular
- * curvature and micro-jitter. The final point is always the exact target `(to.x, to.y)`.
- */
 export function generateBezierPath(
   from: Point,
   to: Point,
@@ -84,7 +64,6 @@ export function generateBezierPath(
     return [{ x: Math.round(to.x), y: Math.round(to.y), delayMs: 0 }];
   }
 
-  // Perpendicular unit vector for gentle organic arc.
   const nx = -dy / distance;
   const ny = dx / distance;
   const arcScale = Math.min(80, Math.max(8, distance * 0.16));
@@ -112,7 +91,6 @@ export function generateBezierPath(
       t * t * t * to.y;
 
     const isLast = i === steps;
-    // Slight micro-jitter on intermediate points only; final coordinate lands exactly on target.
     const jitterX = isLast ? 0 : (rng() - 0.5) * 1.6;
     const jitterY = isLast ? 0 : (rng() - 0.5) * 1.6;
     const delayMs = isLast
@@ -148,10 +126,6 @@ export function buildCursorTelemetry(
   };
 }
 
-/**
- * Moves mouse smoothly along a cubic Bezier curve and clicks with natural press-hold duration
- * (40..110ms). Emits lightweight normalized cursor telemetry along the trajectory.
- */
 export async function humanizedMoveAndClick(
   driver: HumanizedMouseDriver,
   from: Point,
@@ -202,10 +176,6 @@ export async function humanizedMoveAndClick(
   return { x: to.x, y: to.y };
 }
 
-/**
- * Types text character by character with human-like random cadence (35..110ms per character).
- * Security invariant: `text` is NEVER emitted to `onCursor` or included in any label.
- */
 export async function humanizedTypeText(
   driver: HumanizedMouseDriver,
   text: string,
@@ -251,10 +221,6 @@ export async function humanizedTypeText(
   }
 }
 
-/**
- * Splits a scroll delta into 3..7 eased wheel segments so scrolling feels natural and smooth,
- * while guaranteeing the exact total `(deltaX, deltaY)` is preserved.
- */
 export async function humanizedScroll(
   driver: HumanizedMouseDriver,
   deltaX: number,
@@ -289,7 +255,6 @@ export async function humanizedScroll(
   const magnitude = Math.max(Math.abs(deltaX), Math.abs(deltaY));
   const segments = Math.max(3, Math.min(7, Math.round(magnitude / 120) + 2));
 
-  // Ease-out weight distribution: larger initial impulse tapering gently to rest.
   const weights: number[] = [];
   let weightSum = 0;
   for (let i = 0; i < segments; i++) {

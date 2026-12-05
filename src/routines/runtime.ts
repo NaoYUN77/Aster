@@ -1,4 +1,5 @@
 import { splitReply } from "../messages.js";
+import { abortableSleep } from "../sleep.js";
 import { errorCode } from "../errors.js";
 import { NO_REPORT, ROUTINE_DEFAULTS, type RoutineRow, type RoutineRunRequest, type RoutineRunner, type RoutineTickResult, type RunRow, type RoutinesConfig } from "./protocol.js";
 import { isNoReport, type SqliteRoutineStore } from "./store.js";
@@ -13,14 +14,12 @@ export type DeliverFn = (
   chatId: string,
   text: string,
   signal: AbortSignal,
-  /** Host-side idempotency key; a web host uses it so a crash cannot repeat one run's report. */
   deliveryKey?: string,
 ) => Promise<string>;
 
 export type RoutinesRuntimeOptions = {
   readonly store: SqliteRoutineStore;
   readonly config: RoutinesConfig;
-  /** The owner's chat; a routine never chooses where its result goes. */
   readonly chatId: string;
   readonly deliver: DeliverFn;
   readonly run: RoutineRunner;
@@ -34,15 +33,9 @@ export type RoutinesRuntimeOptions = {
 export type RoutinesRuntime = {
   start(): void;
   stop(): Promise<void>;
-  /** One deterministic pass, exposed for tests and for an operator flush. */
   tickOnce(signal?: AbortSignal): Promise<RoutineTickResult>;
 };
 
-/**
- * The scheduler and executor. It owns no timer per routine: one loop reads SQLite, claims what is
- * due and runs it, exactly like the reminder scheduler. A run is a durable row before it is work, so
- * a crash between claim and delivery is visible instead of silently lost.
- */
 export function createRoutines(options: RoutinesRuntimeOptions): RoutinesRuntime {
   const store = options.store;
   const config = options.config;
@@ -116,8 +109,6 @@ ${report}`;
       store.finish(run.id, "skipped", { errorCode: `ROUTINE_${routine.status.toUpperCase()}` });
       return { delivered: 0, failed: false };
     }
-    // The confirmed default is no hard cap (0); when an operator turns one on, it is a hard stop
-    // with one notice per local day, not a silent skip.
     if (routine.mode === "agent" && config.maxRunsPerDay > 0) {
       const parts = localParts(now(), config.timezone);
       const start = zonedInstant({ ...parts, hour: 0, minute: 0 }, config.timezone);
@@ -204,7 +195,6 @@ ${report}`;
     }
   }
 
-  /** Daily usage summary and the anomaly alert Jay asked to keep even without a hard cap. */
   async function dailyHousekeeping(runSignal: AbortSignal): Promise<number> {
     if (!config.summaryEnabled) return 0;
     const instant = now();
@@ -296,18 +286,13 @@ ${report}`;
   }
 
   function sleep(ms: number, runSignal: AbortSignal): Promise<void> {
-    if (runSignal.aborted) return Promise.resolve();
-    return new Promise((resolve) => {
-      const finish = () => {
-        clearTimeout(timer);
-        runSignal.removeEventListener("abort", finish);
-        if (wake === finish) wake = undefined;
-        resolve();
-      };
-      const timer = setTimeout(finish, ms);
-      wake = finish;
-      runSignal.addEventListener("abort", finish, { once: true });
-    });
+    const nap = abortableSleep(ms, runSignal);
+    const finish = () => {
+      if (wake === finish) wake = undefined;
+      nap.wake();
+    };
+    wake = finish;
+    return nap.promise;
   }
 
   async function loopBody(runSignal: AbortSignal): Promise<void> {
@@ -319,8 +304,6 @@ ${report}`;
       }
       if (runSignal.aborted) break;
       const next = store.nextDueAt();
-      // A manual run or a new routine can arrive while this pass is already working; the listener
-      // sets the flag so the next sleep is skipped instead of waiting up to a minute.
       const delay = wakeRequested
         ? 0
         : next === undefined

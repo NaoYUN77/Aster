@@ -43,7 +43,6 @@ try {
     console.log(JSON.stringify(result));
   }
 } catch (error) {
-  // Never echo raw parse errors, file paths, manifest fields, policy bytes or CLI arguments.
   console.error(JSON.stringify({
     status: "offline-bindings-failed",
     code: error instanceof ReleasePreflightError ? error.code : "ARGUMENTS_OR_INTERNAL_ERROR",

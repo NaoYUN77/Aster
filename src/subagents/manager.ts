@@ -19,7 +19,6 @@ import type { UsageLedger } from "../usage/index.js";
 import { createToolRegistry, personalTools, toolIsReadOnly, type ToolAuthority } from "../tools.js";
 
 const context = BACKGROUND_CONTEXT;
-/** Core Tier-1 resident tools granted by default whenever installed in the sub-agent pool. */
 const DEFAULT_RESIDENT_TOOLS = new Set([
   "read",
   "current_time",
@@ -29,19 +28,15 @@ const DEFAULT_RESIDENT_TOOLS = new Set([
   "web_fetch",
   "skill_load",
 ]);
-/** Default execution budget for one sub-agent run (15 minutes; paused during approval waits). */
 const DEFAULT_SUBAGENT_TIMEOUT_MS = 900_000;
-/** Tighter default budget for unattended routine sub-agents so a stuck tool cannot block a schedule. */
 const UNATTENDED_SUBAGENT_TIMEOUT_MS = 180_000;
 const MAX_SUBAGENT_TIMEOUT_MS = 1_800_000;
 const MAX_PARTIAL_SUMMARY_CHARS = 8_000;
 const MAX_SUBAGENT_TURNS = 30;
 const MAX_FINISHED_RESULTS = 64;
 const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6;
-/** Hard cap on active + queued sub-agents; beyond this spawn fails with SUBAGENT_CONCURRENCY_LIMIT. */
 const MAX_TOTAL_SUBAGENT_QUEUE = 20;
 const BLOCKED_SUBAGENT_TOOLS = new Set(["spawn_subagent", "spawn_subagents", "wait_subagent", "cancel_subagent"]);
-/** Host-stateful or recursive extensions never exposed to isolated sub-agents. */
 const EXCLUDED_SUBAGENT_EXTENSIONS = new Set([
   "subagents",
   "memory-working",
@@ -124,44 +119,26 @@ export type SubagentKind = "readonly" | "write";
 
 export type SubagentSpawnInput = {
   readonly task: string;
-  /**
-   * Execution class. `readonly` (default) runs in the concurrent pool with a statically filtered
-   * read-only toolset and no approval hook; `write` serializes on the single-writer workspace lock
-   * and keeps the full approval gate. `allowWrite: true` implies `write` for older callers.
-   */
   readonly kind?: SubagentKind;
   readonly systemPrompt?: string;
-  /** Strict allowlist (lock-cage mode): removes all unlisted tools including tool_search unless listed. */
   readonly tools?: readonly string[];
-  /** Additive tools promoted to Tier-1 resident alongside defaults (keeps tool_search when tools is omitted). */
   readonly extraTools?: readonly string[];
   readonly cwd?: string;
   readonly mode?: "wait" | "background";
   readonly allowWrite?: boolean;
   readonly timeoutMs?: number;
-  /** Optional model override (e.g. lightweight triage model); defaults to manager's defaultModel. */
   readonly model?: { readonly provider: string; readonly modelId: string };
-  /**
-   * True when spawned by an unattended background routine: sensitive tool calls fail fast instead
-   * of suspending for interactive owner approval, and the default timeout is tightly bounded.
-   */
   readonly unattended?: boolean;
 };
 
-/**
- * A service whose pending human waits pause sub-agent timeouts. `ApprovalService`,
- * `BrowserHandoffService` and `SecretInjectionVault` all satisfy this contract.
- */
 export type WaitSource = {
   readonly pendingCount: number;
   subscribeWaitActive(cb: (waiting: boolean) => void): () => void;
 };
 
-/** Tool names bound per sub-agent run by a run provider (e.g. browser_* behind a lease). */
 export type SubagentProvidedTools = {
   readonly extension: string;
   readonly tools: readonly string[];
-  /** True when every listed tool is safe for read-only (kind='readonly') sub-agents. */
   readonly readOnly?: boolean;
 };
 
@@ -169,24 +146,15 @@ export type SubagentRunContext = {
   readonly id: string;
   readonly kind: SubagentKind;
   readonly task: string;
-  /** Tool names the run was actually granted (defaults, extras or the lock-cage allowlist). */
   readonly residentToolNames: ReadonlySet<string>;
-  /** The run's abort signal; providers queueing on resources (browser lease) must honor it. */
   readonly signal: AbortSignal;
 };
 
 export type SubagentRunContribution = {
-  /** Extra extensions installed only for this run (run-scoped tools such as browser_*). */
   readonly extensions?: readonly Extension[];
-  /** Called once when the run ends (completed/failed/cancelled) — release leases and state here. */
   readonly dispose?: () => void | Promise<void>;
 };
 
-/**
- * Called when a queued run actually starts. May supply run-scoped extensions and a dispose hook;
- * returning undefined contributes nothing. May await (e.g. an exclusive resource lease) — the run
- * simply starts once all providers resolve.
- */
 export type SubagentRunProvider = (
   ctx: SubagentRunContext,
 ) => Promise<SubagentRunContribution | undefined> | SubagentRunContribution | undefined;
@@ -195,38 +163,17 @@ export type SubagentManagerOptions = {
   readonly dataDir: string;
   readonly workspace: string;
   readonly models: Models;
-  /**
-   * Fallback model for runs without an explicit override. A getter is resolved per run, so a
-   * routing change moves later spawns onto the new sub-agent role model without a restart.
-   */
   readonly defaultModel: { readonly provider: string; readonly modelId: string }
     | (() => { readonly provider: string; readonly modelId: string });
-  /**
-   * Business extensions available to sub-agents (array or late-bound getter).
-   * Defaults to [CodingTools, personalTools].
-   */
   readonly extensions?: readonly Extension[] | (() => readonly Extension[]);
   readonly approvals?: ApprovalService;
-  /**
-   * Additional wait sources whose pending work pauses sub-agent timeouts (browser handoffs,
-   * secret injection). Any waiting source pauses; the timeout resumes only when all are idle.
-   */
   readonly waitSources?: readonly WaitSource[];
-  /**
-   * Tool names resolved per run by `runProviders` instead of the shared extension pool. They are
-   * valid for `tools`/`extraTools` and advertised in spawn_subagent's description.
-   */
   readonly providedTools?: readonly SubagentProvidedTools[];
-  /** Per-run extension/disposal providers (run-scoped capabilities such as the browser lease). */
   readonly runProviders?: readonly SubagentRunProvider[];
-  /** Optional SSE hub for broadcasting `subagent.updated` live status events. */
   readonly hub?: EventHub;
-  /** Optional standalone token usage ledger (ADR-0007). */
   readonly usageLedger?: UsageLedger;
   readonly authority?: ToolAuthority;
-  /** Maximum number of concurrently active sub-agents. Defaults to 6. */
   readonly maxConcurrent?: number;
-  /** Optional custom storage factory for unit tests (defaults to disposable SQLite file). */
   readonly storageFactory?: (id: string, dbPath: string) => Promise<Storage>;
   readonly log?: (line: string) => void;
 };
@@ -361,13 +308,6 @@ async function extractPartialSummary(conversation: Conversation): Promise<string
   }
 }
 
-/**
- * Manages dynamically spawned, bounded sub-agent runs (ADR-0005).
- *
- * Each sub-agent runs in its own disposable SQLite store (`subagents/sub_<id>.sqlite`) with
- * explicit instructions and tool allowlist, shares the host's `ApprovalService`, enforces a
- * single-writer workspace mutex, and unlinks its temporary SQLite files on completion or cancel.
- */
 export class SubagentManager {
   private readonly subagentsDir: string;
   private readonly workspace: string;
@@ -376,7 +316,6 @@ export class SubagentManager {
     | (() => { readonly provider: string; readonly modelId: string });
   private readonly extensionsProvider: readonly Extension[] | (() => readonly Extension[]);
   private readonly approvals: ApprovalService | undefined;
-  /** approvals plus every extra wait source, in the order they pause the timeouts. */
   private readonly waitSources: readonly WaitSource[];
   private readonly providedTools: readonly SubagentProvidedTools[];
   private readonly runProviders: readonly SubagentRunProvider[];
@@ -427,7 +366,6 @@ export class SubagentManager {
       if (EXCLUDED_SUBAGENT_EXTENSIONS.has(ext.name) || seenExtNames.has(ext.name)) continue;
       seenExtNames.add(ext.name);
       const tools = ext.tools?.filter((tool) => !BLOCKED_SUBAGENT_TOOLS.has(tool.name));
-      // Skip pure-section extensions if empty? Keep section-only extensions like `mcp-servers`!
       if (ext.tools !== undefined && (tools === undefined || tools.length === 0) && (ext.sections === undefined || ext.sections.length === 0)) {
         continue;
       }
@@ -436,7 +374,6 @@ export class SubagentManager {
     return result;
   }
 
-  /** Summarize installed default tools & on-demand extension categories for spawn_subagent's description. */
   describeToolCapabilities(): SubagentToolCapabilities {
     const pool = this.resolvePoolExtensions();
     const available: string[] = [];
@@ -484,9 +421,6 @@ export class SubagentManager {
     const readonlyOnly = kind === "readonly";
     const pool = this.resolvePoolExtensions();
     const poolToolNames = new Set<string>();
-    // Read-only sub-agents get a statically filtered pool: write/shell tools are not merely
-    // unlisted, they are absent from the registration entirely, so neither an explicit request
-    // nor tool_search discovery can ever reach them.
     const poolToolReadonly = new Map<string, boolean>();
     for (const ext of pool) {
       for (const tool of ext.tools ?? []) {
@@ -497,14 +431,11 @@ export class SubagentManager {
     const hasPoolDeferred = [...poolToolNames].some((name) => !DEFAULT_RESIDENT_TOOLS.has(name));
     const validToolNames = new Set<string>(poolToolNames);
     if (hasPoolDeferred) validToolNames.add(TOOL_SEARCH_TOOL_NAME);
-    // Run-provider names (e.g. browser_*) are valid grant targets even though no pool extension
-    // carries them; read-only runs still see only the groups flagged readOnly.
     for (const group of this.providedTools) {
       if (readonlyOnly && group.readOnly !== true) continue;
       for (const name of group.tools) validToolNames.add(name);
     }
 
-    // Fail-fast validation (Q4): reject unknown or blocked tool names before spinning up a sub-agent.
     const requestedExplicit = input.tools ?? [];
     const requestedExtra = input.extraTools ?? [];
     const invalid: string[] = [];
@@ -548,8 +479,6 @@ export class SubagentManager {
     for (const ext of pool) {
       const sourceTools = ext.tools;
       if (sourceTools === undefined) {
-        // Hook-only safety extensions (such as `fit-images`) stay active even in lock-cage mode;
-        // section-only discovery summaries (such as `mcp-servers`) apply only when discovery is open.
         if (allowDiscovery || ext.name === "fit-images") prepared.push(ext);
         continue;
       }
@@ -557,11 +486,9 @@ export class SubagentManager {
       for (const tool of sourceTools) {
         if (readonlyOnly && poolToolReadonly.get(tool.name) !== true) continue;
         if (residentSet.has(tool.name)) {
-          // Promote explicitly granted or default-resident tools to Tier 1 (strip `deferred`).
           const { deferred: _deferred, ...resident } = tool;
           nextTools.push(resident);
         } else if (allowDiscovery) {
-          // Keep discoverable via `tool_search` as Tier 2 (`deferred: true`).
           nextTools.push({ ...tool, deferred: true });
           deferredCount += 1;
         }
@@ -632,7 +559,6 @@ export class SubagentManager {
     });
   }
 
-  /** Live snapshots of all currently active sub-agent runs (for SSE snapshot & HTTP GET). */
   listSnapshots(): SubagentSnapshot[] {
     return [...this.active.values()].map((item) => ({
       id: item.id,
@@ -644,7 +570,6 @@ export class SubagentManager {
     }));
   }
 
-  /** Remove any orphaned disposable SQLite files left behind by a prior crashed process. */
   async cleanupOrphans(): Promise<void> {
     try {
       const entries = await readdir(this.subagentsDir);
@@ -654,11 +579,9 @@ export class SubagentManager {
           .map((name) => rm(join(this.subagentsDir, name), { force: true }).catch(() => undefined)),
       );
     } catch {
-      // Directory does not exist yet — nothing to clean.
     }
   }
 
-  /** List currently active sub-agent runs. */
   listActive(): { readonly id: string; readonly task: string; readonly startedAt: number }[] {
     return [...this.active.values()].map(({ id, task, startedAt }) => ({ id, task, startedAt }));
   }
@@ -688,8 +611,6 @@ export class SubagentManager {
       );
     }
 
-    // Past the concurrency cap, spawns queue internally instead of failing; the hard ceiling on
-    // active + queued keeps an unbounded batch from exhausting the host.
     if (this.active.size + this.pending.length >= MAX_TOTAL_SUBAGENT_QUEUE) {
       throw new SubagentConcurrencyLimitError(this.active.size, this.maxConcurrent);
     }
@@ -730,8 +651,6 @@ export class SubagentManager {
       resolve: resolveTicket,
       promise,
     };
-    // Write sub-agents serialize on the workspace lock inside the queue, so a second writer never
-    // starts before the first releases it; read-only sub-agents start as soon as a slot is free.
     this.pending.push(ticket);
     this.pump();
 
@@ -749,7 +668,6 @@ export class SubagentManager {
     }
   }
 
-  /** Start every queued ticket the current constraints allow: slots for all, the write lock for writers. */
   private pump(): void {
     if (this.closed) return;
     for (;;) {
@@ -1063,8 +981,6 @@ export class SubagentManager {
       controller.abort(Object.assign(new Error("Sub-agent timed out"), { code: "SUBAGENT_TIMEOUT", name: "AbortError" }));
     });
 
-    // Run-scoped contributions (e.g. the exclusive browser lease): providers may await before the
-    // run's registry is built, and their dispose hooks run in the finally below.
     const contributions: SubagentRunContribution[] = [];
     try {
       for (const provider of this.runProviders) {
@@ -1114,8 +1030,6 @@ export class SubagentManager {
         onToolLifecycle: ({ phase, tool }) => {
           this.updateActiveState(id, { currentTool: phase === "start" ? tool : null });
         },
-        // Read-only sub-agents skip the approval hook entirely: their pool cannot contain a
-        // write/shell tool, so there is nothing the gate could ever act on (spec 01 §3.1).
         ...(kind === "readonly" || (approvals === undefined && !unattended) ? {} : {
           approvals: async ({ tool, args, record, signal }) => {
             const evaluation = evaluateSensitiveOperation(tool, args, record, {

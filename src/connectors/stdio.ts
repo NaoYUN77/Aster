@@ -11,12 +11,6 @@ export type StdioConnectorConfig = {
   readonly cwd?: string;
 };
 
-/**
- * Local MCP servers are the highest-risk connector type: they run a host binary. The host allows
- * only commands named in `CONNECTOR_STDIO_ALLOWLIST`, never passes the command through a shell,
- * forces `inheritEnv=false` in the MCP transport, and confines the working directory to this
- * connector's directory under DATA_DIR.
- */
 export function validateStdioConnector(input: {
   readonly command: unknown;
   readonly args?: unknown;
@@ -26,8 +20,6 @@ export function validateStdioConnector(input: {
     throw new ConnectorError("CONNECTOR_STDIO_NOT_ALLOWED", "this local connector command is not allowed");
   }
   const command = input.command;
-  // An absolute command must match the allowlist exactly. A bare name matches an allowlist entry by
-  // basename, but a relative path never does: `../../bin/node` must not inherit `/usr/bin/node`.
   const allowed = isAbsolute(command)
     ? input.allowlist.includes(command)
     : !command.includes("/") && input.allowlist.some((entry) => entry === command || basename(entry) === command);
@@ -49,7 +41,6 @@ export function validateStdioConnector(input: {
   return { command, args };
 }
 
-/** Resolves a connector's private working directory and refuses traversal outside `root`. */
 export function stdioWorkingDirectory(root: string, slug: string): string {
   const base = resolve(root, "connectors", "stdio", slug);
   const rel = relative(resolve(root), base);

@@ -8,8 +8,8 @@ import {
   type SupportedApi,
 } from "./provider-config.js";
 import { parseStrictJson } from "./strict-json.js";
+import { isRecord } from "./records.js";
 
-/** A model list is small; anything larger is a wrong endpoint or a hostile response. */
 const MAX_CATALOG_BYTES = 512 * 1024;
 const MAX_CATALOG_MODELS = 500;
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -24,7 +24,6 @@ export type CatalogErrorCode =
   | "TOO_LARGE"
   | "PROTOCOL";
 
-/** Local failure with a message safe to log: no URL query, header, credential, or body content. */
 export class CatalogError extends Error {
   readonly code: CatalogErrorCode;
 
@@ -37,7 +36,6 @@ export class CatalogError extends Error {
 
 export type CatalogFetchResult = {
   readonly models: readonly Model<Api>[];
-  /** Entries the endpoint listed that this application cannot describe, with a local reason. */
   readonly skipped: readonly string[];
 };
 
@@ -47,12 +45,6 @@ export type CatalogFetchOptions = {
   readonly fetch?: typeof fetch;
 };
 
-/**
- * Fetch the provider's model list and translate it into the model metadata pi-ai needs. The endpoint
- * hangs off the declared `baseUrl` — the same address the version-prefixed protocols are reached at —
- * so the request travels the same route (proxy, credential placeholder) as every other call to this
- * provider.
- */
 export async function fetchCatalogModels(
   declaration: CustomProviderDeclaration,
   options: CatalogFetchOptions = {},
@@ -68,8 +60,6 @@ export async function fetchCatalogModels(
     try {
       response = await (options.fetch ?? fetch)(`${declaration.baseUrl}${catalog.path}`, {
         method: "GET",
-        // Inspect redirects instead of following them: the Authorization header must not reach
-        // another origin, and a catalog that moved is a configuration problem to fix by hand.
         redirect: "manual",
         headers: {
           accept: "application/json",
@@ -146,7 +136,6 @@ async function readBoundedJson(
   }
 }
 
-/** Translate an OpenAI-style `{ "data": [ ... ] }` model list. Unusable entries are skipped, not guessed. */
 export function mapCatalog(raw: unknown, declaration: CustomProviderDeclaration): CatalogFetchResult {
   if (!isRecord(raw) || !Array.isArray(raw.data)) {
     throw new CatalogError("PROTOCOL", "model catalog response has no data array");
@@ -183,7 +172,6 @@ function mapEntry(entry: unknown, declaration: CustomProviderDeclaration): { mod
   const fromEndpoints = endpoints === undefined
     ? undefined
     : (catalog?.apiPreference ?? []).find((api) => endpoints.some((endpoint) => CATALOG_ENDPOINT_APIS[endpoint] === api));
-  // An entry that advertises endpoints and none of them is a chat protocol is not a chat model.
   if (defaults?.api === undefined && endpoints !== undefined && fromEndpoints === undefined) {
     return { reason: `${id}: no supported chat endpoint` };
   }
@@ -199,8 +187,6 @@ function mapEntry(entry: unknown, declaration: CustomProviderDeclaration): { mod
   const name = typeof entry.display_name === "string" && entry.display_name.trim() !== "" ? entry.display_name.trim() : id;
   const reasoning = typeof entry.reasoning === "boolean" ? entry.reasoning : defaults?.reasoning ?? false;
   const input = modalities(entry.modalities) ?? defaults?.input ?? ["text"];
-  // Compatibility flags describe an OpenAI-style wire format, so they apply only where that is the
-  // resolved protocol; an Anthropic or Gemini model takes its own defaults.
   const compat = api === "openai-completions" ? defaults?.compat : undefined;
 
   return {
@@ -220,11 +206,6 @@ function mapEntry(entry: unknown, declaration: CustomProviderDeclaration): { mod
   };
 }
 
-/**
- * The endpoint reports per-token prices as strings; pi-ai catalogs and usage accounting are dollars
- * per million tokens. Cache rates the endpoint omits count as zero because it does not bill them
- * separately, while a missing prompt or completion price leaves the cost unknown.
- */
 function costFromPricing(value: unknown): ModelCostDeclaration | undefined {
   if (!isRecord(value)) return undefined;
   const prompt = perMillion(value.prompt);
@@ -252,8 +233,4 @@ function modalities(value: unknown): ModelModality[] | undefined {
 
 function readPositiveInteger(value: unknown): number | undefined {
   return Number.isInteger(value) && (value as number) > 0 ? (value as number) : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

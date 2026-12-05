@@ -1,5 +1,12 @@
 import { ConnectorError } from "./errors.js";
-import { clip, connectorJson, connectorWrite } from "./http.js";
+import {
+  boundedText,
+  clip,
+  connectorApi,
+  isRecord,
+  requiredText,
+  type ConnectorApi,
+} from "./http.js";
 
 const API = "https://www.googleapis.com/calendar/v3";
 const EVENT_ID = /^[A-Za-z0-9_-]{1,1024}$/;
@@ -8,7 +15,6 @@ const MAX_DAYS = 90;
 const MAX_DESCRIPTION_CHARS = 20_000;
 const MAX_SUMMARY = 256;
 const MAX_LOCATION = 500;
-/** RFC 3339 with an explicit UTC offset, or the same shape without one (then time_zone is required). */
 const OFFSET_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const PLAIN_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d{1,9})?$/;
 const TIME_ZONE = /^[A-Za-z][A-Za-z0-9_+/-]{0,63}$/;
@@ -36,15 +42,12 @@ export type CalendarEvent = CalendarEventSummary & {
   readonly attendees: readonly string[];
 };
 
-/** Google Calendar client for the primary calendar: list, read, create and update. No delete exists here. */
 export class GoogleCalendarClient {
-  readonly #fetch: typeof fetch;
-  readonly #timeoutMs: number;
+  readonly #api: ConnectorApi;
   readonly #now: () => Date;
 
   constructor(options: GoogleCalendarClientOptions) {
-    this.#fetch = options.fetch;
-    this.#timeoutMs = options.timeoutMs;
+    this.#api = connectorApi(options);
     this.#now = options.now ?? (() => new Date());
   }
 
@@ -64,7 +67,7 @@ export class GoogleCalendarClient {
       maxResults: String(maxResults),
       fields: "items(id,summary,start,end,location,status,htmlLink)",
     });
-    const body = await this.#get(token, `/calendars/primary/events?${params.toString()}`, false);
+    const body = await this.#api.get(token, `${API}/calendars/primary/events?${params.toString()}`);
     if (!isRecord(body) || !Array.isArray(body.items)) {
       throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Google Calendar response was invalid");
     }
@@ -76,7 +79,7 @@ export class GoogleCalendarClient {
 
   async getEvent(token: string, eventId: string): Promise<CalendarEvent> {
     if (!EVENT_ID.test(eventId)) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "event id is invalid");
-    const body = await this.#get(token, `/calendars/primary/events/${encodeURIComponent(eventId)}`, true);
+    const body = await this.#api.get(token, `${API}/calendars/primary/events/${encodeURIComponent(eventId)}`, true);
     const summary = summaryFrom(body);
     if (summary === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Google Calendar response was invalid");
     const description = isRecord(body) && typeof body.description === "string" ? body.description : "";
@@ -97,10 +100,6 @@ export class GoogleCalendarClient {
     };
   }
 
-  /**
-   * Creates an event on the primary calendar. Times must be explicit: either an RFC 3339 stamp
-   * with an offset, or a local stamp plus `timeZone`. No attendees are invited.
-   */
   async createEvent(
     token: string,
     input: {
@@ -112,12 +111,12 @@ export class GoogleCalendarClient {
       readonly location?: string;
     },
   ): Promise<{ readonly id: string; readonly summary: string; readonly start: string; readonly end: string; readonly htmlLink: string }> {
-    const summary = boundedSummary(input.summary);
+    const summary = requiredText(input.summary, "summary", MAX_SUMMARY);
     const start = eventTime(input.start, "start", input.timeZone);
     const end = eventTime(input.end, "end", input.timeZone);
     assertOrder(start.dateTime, end.dateTime);
-    const description = boundedDescription(input.description ?? "");
-    const location = boundedLocation(input.location ?? "");
+    const description = boundedText(input.description ?? "", "description", MAX_DESCRIPTION_CHARS);
+    const location = boundedText(input.location ?? "", "location", MAX_LOCATION, true);
     const payload = {
       summary,
       start,
@@ -126,11 +125,10 @@ export class GoogleCalendarClient {
       ...(location === "" ? {} : { location }),
     };
     const params = new URLSearchParams({ fields: EVENT_FIELDS });
-    const body = await this.#write(token, "POST", `/calendars/primary/events?${params.toString()}`, payload);
+    const body = await this.#api.write(token, "POST", `${API}/calendars/primary/events?${params.toString()}`, payload);
     return eventIdentity(body);
   }
 
-  /** Patches summary, description, location and/or times. At least one field is required. */
   async updateEvent(
     token: string,
     eventId: string,
@@ -152,9 +150,9 @@ export class GoogleCalendarClient {
       throw new ConnectorError("CONNECTOR_INVALID_INPUT", "start and end must be given together");
     }
     const payload: Record<string, unknown> = {};
-    if (input.summary !== undefined) payload.summary = boundedSummary(input.summary);
-    if (input.description !== undefined) payload.description = boundedDescription(input.description);
-    if (input.location !== undefined) payload.location = boundedLocation(input.location);
+    if (input.summary !== undefined) payload.summary = requiredText(input.summary, "summary", MAX_SUMMARY);
+    if (input.description !== undefined) payload.description = boundedText(input.description, "description", MAX_DESCRIPTION_CHARS);
+    if (input.location !== undefined) payload.location = boundedText(input.location, "location", MAX_LOCATION, true);
     if (input.start !== undefined && input.end !== undefined) {
       const start = eventTime(input.start, "start", input.timeZone);
       const end = eventTime(input.end, "end", input.timeZone);
@@ -163,58 +161,17 @@ export class GoogleCalendarClient {
       payload.end = end;
     }
     const params = new URLSearchParams({ fields: EVENT_FIELDS });
-    const body = await this.#write(
+    const body = await this.#api.write(
       token,
       "PATCH",
-      `/calendars/primary/events/${encodeURIComponent(eventId)}?${params.toString()}`,
+      `${API}/calendars/primary/events/${encodeURIComponent(eventId)}?${params.toString()}`,
       payload,
     );
     return eventIdentity(body);
   }
 
-  async #get(token: string, path: string, notFound: boolean): Promise<unknown> {
-    return connectorJson(`${API}${path}`, {
-      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs, notFound });
-  }
-
-  async #write(token: string, method: "POST" | "PATCH", path: string, payload: unknown): Promise<unknown> {
-    return connectorWrite(`${API}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/json",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs });
-  }
 }
 
-function boundedSummary(value: string): string {
-  const summary = value.trim();
-  if (summary === "" || summary.length > MAX_SUMMARY) {
-    throw new ConnectorError("CONNECTOR_INVALID_INPUT", "summary must be 1-256 characters");
-  }
-  return summary;
-}
-
-function boundedDescription(value: string): string {
-  if (value.length > MAX_DESCRIPTION_CHARS) {
-    throw new ConnectorError("CONNECTOR_INVALID_INPUT", `description must be at most ${MAX_DESCRIPTION_CHARS} characters`);
-  }
-  return value;
-}
-
-function boundedLocation(value: string): string {
-  const location = value.trim();
-  if (location.length > MAX_LOCATION) {
-    throw new ConnectorError("CONNECTOR_INVALID_INPUT", `location must be at most ${MAX_LOCATION} characters`);
-  }
-  return location;
-}
-
-/** Rejects ambiguous times: an offset is required unless the caller names the time zone. */
 function eventTime(value: string, field: "start" | "end", timeZone: string | undefined): { dateTime: string; timeZone?: string } {
   const stamp = value.trim();
   if (OFFSET_TIME.test(stamp) && Number.isFinite(Date.parse(stamp))) {
@@ -270,13 +227,8 @@ function summaryFrom(value: unknown): CalendarEventSummary | undefined {
   };
 }
 
-/** All-day events carry `date`; timed events carry `dateTime`; both are ISO 8601 strings. */
 function dateTimeOf(value: unknown): string {
   if (!isRecord(value)) return "";
   if (typeof value.dateTime === "string") return value.dateTime;
   return typeof value.date === "string" ? value.date : "";
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

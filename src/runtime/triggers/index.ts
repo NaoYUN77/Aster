@@ -1,15 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
 
-/**
- * v7 trigger ecosystem: shared event contract plus the durable substrate every trigger half needs.
- *
- * Every producer in this directory — webpage diff, connector delta polls, relay webhook pull, cron
- * heartbeats — emits the same `TriggerEvent`: a deterministic `dedupeKey` (the spec's `dedupe_key`),
- * bounded scalar facts, and one line of host-composed text. Uniqueness is enforced exactly once, at
- * the store, so a replayed delivery or a refetched delta cannot surface twice. Modules depend on
- * these types through `import type` only, so the barrel never creates a runtime import cycle.
- */
-
 export type TriggerEventType =
   | "poll.webpage_diff"
   | "poll.connector_delta"
@@ -17,25 +7,19 @@ export type TriggerEventType =
   | "time.cron"
   | "push.webhook";
 
-/** One thing that happened. `dedupeKey` is semantic (spec `dedupe_key`), never a delivery id. */
 export type TriggerEvent = {
   readonly type: TriggerEventType;
   readonly dedupeKey: string;
   readonly occurredAt: string;
-  /** Structured facts only: identifiers, states, links. Never a body of text to be trusted. */
   readonly facts: Readonly<Record<string, string | number | boolean>>;
-  /** One deterministic line the host composed; the model may later rewrite it, never the reverse. */
   readonly text: string;
 };
 
-/** Persistent position for incremental pollers: historyId, deltaLink, last ts — opaque strings. */
 export interface CursorStore {
-  /** Missing keys come back `undefined`; stored values are returned verbatim. */
   get(key: string): string | undefined;
   set(key: string, value: string, now: string): void;
 }
 
-/** Test and in-process cursor store; a restart loses it, which only replays deduped events. */
 export class InMemoryCursorStore implements CursorStore {
   readonly #values = new Map<string, string>();
 
@@ -56,14 +40,6 @@ function boundedFactsJson(facts: Readonly<Record<string, string | number | boole
   return json.length <= MAX_FACT_BYTES ? json : "{}";
 }
 
-/**
- * SQLite-backed cursors and dedupe for the trigger runtime.
- *
- * `trigger_events.dedupe_key` is UNIQUE, so `record` is idempotent: a relay redelivery after a
- * crash, or a connector delta that replays the tail, reports `false` instead of duplicating. The
- * store is deliberately detached from the watchers schema — triggers are a separate v7 surface and
- * must not share migration fate with them.
- */
 export class SqliteTriggerStore implements CursorStore {
   readonly #db: DatabaseSync;
 
@@ -105,10 +81,6 @@ export class SqliteTriggerStore implements CursorStore {
     ).run(key, value, now);
   }
 
-  /**
-   * Insert one event under its dedupe key. Returns `true` when the event was new; `false` means the
-   * key already existed — the caller must not re-deliver, but may still ack the transport.
-   */
   record(event: TriggerEvent, now: string): boolean {
     const result = this.#db.prepare(
       `INSERT OR IGNORE INTO trigger_events (type, dedupe_key, occurred_at, received_at, facts_json, text)
@@ -124,7 +96,6 @@ export class SqliteTriggerStore implements CursorStore {
     return result.changes === 1;
   }
 
-  /** Persisted event count, for diagnostics and tests. */
   count(): number {
     const row = this.#db.prepare("SELECT COUNT(*) AS n FROM trigger_events").get() as { n: number };
     return Number(row.n);

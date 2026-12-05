@@ -10,12 +10,6 @@ export type MigrationResult = {
   readonly total: number;
 };
 
-/**
- * One-shot, opt-in move of locally encrypted tokens into the broker. Each row is copied first and
- * only then cleared locally, so a failure leaves the original ciphertext in place. Logging (if any)
- * belongs to the caller: this function returns counts and never includes token material or labels
- * in its errors — only the number of rows already moved.
- */
 export async function migrateLocalCredentials(options: {
   readonly store: ConnectorStore;
   readonly vault: TokenVault;
@@ -24,7 +18,6 @@ export async function migrateLocalCredentials(options: {
   const rows = options.store.credentialRows();
   if (rows.length === 0) return { migrated: 0, total: 0 };
 
-  // Read the key once: a missing/invalid master key aborts before any row is touched.
   const masterKey = await options.secrets.masterKey();
   let migrated = 0;
   for (const row of rows) {
@@ -40,7 +33,6 @@ export async function migrateLocalCredentials(options: {
         throw new ConnectorError("CONNECTOR_CREDENTIAL_UNREADABLE", "stored connector credential is malformed");
       }
       if (token.refresh_token === undefined || token.refresh_token === "") {
-        // The broker needs a refresh token to keep the connection alive without the browser flow.
         throw new ConnectorError("CONNECTOR_AUTH_EXPIRED", "local connector credential has no refresh token; reconnect it");
       }
       await options.vault.save(row.connection, token, {

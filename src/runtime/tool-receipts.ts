@@ -1,19 +1,13 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { withTransaction } from "../sqlite.js";
 import {
   RuntimeError,
   type JsonValue,
   type ToolReceipt,
   type ToolReceiptStatus,
 } from "./contracts.js";
-
-/**
- * Cross-run side-effect receipts. One-shot workers die and get replaced mid-job; the receipt for
- * each externally visible step is what stops the replacement from sending the same email or filing
- * the same issue twice. `beginStep` decides: a succeeded receipt replays its cached result, an
- * in-flight or uncertain one that is not declared replay-safe demands human confirmation, anything
- * else executes — atomically, so two replacement workers cannot both choose "execute".
- */
+import { requireText as sharedRequireText } from "../records.js";
 
 export const RUNTIME_RECEIPTS_SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS runtime_tool_receipts (
   idempotency_key TEXT PRIMARY KEY,
@@ -51,14 +45,8 @@ function receiptRow(record: Record<string, unknown>): ToolReceipt {
   });
 }
 
-function requireText(value: string, field: string, max: number): string {
-  const trimmed = value.trim();
-  if (trimmed.length === 0) {
-    throw new RuntimeError("RECEIPT_INPUT_INVALID", `${field} must not be empty`);
-  }
-  if (trimmed.length > max) throw new RuntimeError("RECEIPT_INPUT_INVALID", `${field} is too long`);
-  return trimmed;
-}
+const requireText = (value: string, field: string, max: number): string =>
+  sharedRequireText(value, field, max, (message) => new RuntimeError("RECEIPT_INPUT_INVALID", message));
 
 function requireEpoch(value: number, field: string): number {
   if (!Number.isFinite(value)) {
@@ -67,7 +55,6 @@ function requireEpoch(value: number, field: string): number {
   return Math.floor(value);
 }
 
-/** Deterministic JSON: object keys sorted recursively, so argument order never changes the key. */
 export function canonicalJson(value: JsonValue): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -84,10 +71,6 @@ export interface IdempotencyInput {
   readonly canonicalArgs?: JsonValue;
 }
 
-/**
- * The stable identity of one side-effecting step: same job, same step, same tool, same
- * canonicalized arguments — regardless of which worker run is asking.
- */
 export function computeIdempotencyKey(input: IdempotencyInput): string {
   const canonical = canonicalJson({
     args: input.canonicalArgs ?? null,
@@ -100,7 +83,6 @@ export function computeIdempotencyKey(input: IdempotencyInput): string {
 
 export interface BeginStepInput extends IdempotencyInput {
   readonly runId: string;
-  /** True only when re-running the tool is provably harmless (pure reads, upserts). */
   readonly replaySafe: boolean;
   readonly now: number;
 }
@@ -140,12 +122,6 @@ export class SqliteToolReceiptStore {
     this.#db.exec(RUNTIME_RECEIPTS_SCHEMA_SQL);
   }
 
-  /**
-   * The replay gate before any externally visible tool call. A `succeeded` receipt returns its
-   * stored result — the effect already happened, so nothing runs again. An `in_flight` or
-   * `uncertain` receipt can only be re-executed when both the stored record and this caller declare
-   * the step replay-safe; otherwise the answer is `needs_human_confirmation`, never a blind retry.
-   */
   beginStep(input: BeginStepInput): BeginStepResult {
     const jobId = requireText(input.jobId, "jobId", 256);
     const runId = requireText(input.runId, "runId", 256);
@@ -156,7 +132,7 @@ export class SqliteToolReceiptStore {
     }
     const at = requireEpoch(input.now, "now");
     const key = computeIdempotencyKey({ jobId, stepKey, toolName, canonicalArgs: input.canonicalArgs });
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const existing = this.#receipt(key);
       if (existing !== undefined && existing.status === "succeeded") {
         return { decision: "replay_cached", receipt: existing, result: existing.result };
@@ -184,10 +160,9 @@ export class SqliteToolReceiptStore {
     });
   }
 
-  /** The owning run reports the tool call landed; the result becomes replayable. */
   markSucceeded(idempotencyKey: string, runId: string, result: JsonValue | null, now: number): ToolReceipt {
     const at = requireEpoch(now, "now");
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       this.#guardOwned(idempotencyKey, runId);
       this.#db.prepare(`UPDATE runtime_tool_receipts SET status = 'succeeded', result_json = ?,
         error_code = NULL, updated_at = ? WHERE idempotency_key = ?`)
@@ -196,11 +171,10 @@ export class SqliteToolReceiptStore {
     });
   }
 
-  /** The owning run reports a clean failure: no side effect is presumed, so a retry may execute. */
   markFailed(idempotencyKey: string, runId: string, error: string, now: number): ToolReceipt {
     const at = requireEpoch(now, "now");
     const code = requireText(error, "error", 128);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       this.#guardOwned(idempotencyKey, runId);
       this.#db.prepare(`UPDATE runtime_tool_receipts SET status = 'failed', result_json = NULL,
         error_code = ?, updated_at = ? WHERE idempotency_key = ?`).run(code, at, idempotencyKey);
@@ -208,11 +182,10 @@ export class SqliteToolReceiptStore {
     });
   }
 
-  /** The owning run lost contact after the call may have landed; blind replay is forbidden. */
   markUncertain(idempotencyKey: string, runId: string, error: string | null, now: number): ToolReceipt {
     const at = requireEpoch(now, "now");
     const code = error === null ? null : requireText(error, "error", 128);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       this.#guardOwned(idempotencyKey, runId);
       this.#db.prepare(`UPDATE runtime_tool_receipts SET status = 'uncertain', error_code = ?,
         updated_at = ? WHERE idempotency_key = ?`).run(code, at, idempotencyKey);
@@ -220,18 +193,13 @@ export class SqliteToolReceiptStore {
     });
   }
 
-  /**
-   * Human settlement of a `needs_human_confirmation` receipt: the operator asserts the effect did
-   * (succeeded, with its real result) or did not (failed) happen. Ownership is not required — the
-   * human is the authority.
-   */
   resolveReceipt(idempotencyKey: string, outcome: ResolveReceiptInput, now: number): ToolReceipt {
     const at = requireEpoch(now, "now");
     if (outcome.status !== "succeeded" && outcome.status !== "failed") {
       throw new RuntimeError("RECEIPT_INPUT_INVALID", "outcome must be succeeded or failed");
     }
     const code = outcome.errorCode === undefined ? null : requireText(outcome.errorCode, "errorCode", 128);
-    return this.#transaction(() => {
+    return withTransaction(this.#db, () => {
       const changed = this.#db.prepare(`UPDATE runtime_tool_receipts SET status = ?,
         result_json = ?, error_code = ?, updated_at = ? WHERE idempotency_key = ?`)
         .run(
@@ -248,11 +216,6 @@ export class SqliteToolReceiptStore {
     });
   }
 
-  /**
-   * Crash sweep: rows still in_flight whose last touch predates `staleBefore` (an epoch-ms
-   * threshold, typically `now - workerTtl`) are marked uncertain — the run that owned them is gone,
-   * so nobody can say whether the effect landed.
-   */
   markStaleInFlightAsUncertain(staleBefore: number, now: number): number {
     const threshold = requireEpoch(staleBefore, "staleBefore");
     const at = requireEpoch(now, "now");
@@ -292,7 +255,6 @@ export class SqliteToolReceiptStore {
     this.#db.close();
   }
 
-  /** settle methods are for the owning run only; a stale or foreign run is rejected. */
   #guardOwned(idempotencyKey: string, runId: string): void {
     const row = this.#receipt(idempotencyKey);
     if (row === undefined) throw new RuntimeError("RECEIPT_NOT_FOUND", "receipt does not exist");

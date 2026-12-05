@@ -1,14 +1,8 @@
-// Eval capture store: one-click bad-case / golden-set snapshots.
-//
-// A capture freezes one judged interaction (verdict + tags + note + whatever context the caller
-// or the route could gather) as a single JSON file under `<dataDir>/eval-captures/`. The files
-// are the raw material `evals/import-captures.ts` turns into regression cases, so anything that
-// lands here may end up committed to the repo: every string field is sanitized BEFORE it is
-// written, never at export time. Redaction is therefore a write-path invariant, not a courtesy.
-
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { stmtCache, STORE_PRAGMAS, withTransaction, type PreparedStatement } from "../sqlite.js";
 
 export type EvalCaptureVerdict = "bad" | "good";
 
@@ -80,72 +74,51 @@ export type EvalCaptureRecord = EvalCaptureInput & {
 const CAPTURE_ID = /^cap_[A-Za-z0-9_-]{8,64}$/;
 const REDACTED = "[REDACTED]";
 
-/**
- * Credential shapes masked inside any captured string. These are intentionally broader than the
- * CI gate's own patterns (shorter minimum lengths): a capture must stay safe to commit even when
- * the secret inside it is truncated.
- */
-const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
-  // "Authorization: Bearer …" and bare "Bearer …" header values.
-  /Bearer\s+[A-Za-z0-9._~+/=-]{8,}/g,
-  // OpenAI-style keys (sk-, sk-proj-, sk_live_…).
-  /\bsk-[A-Za-z0-9_-]{8,}/g,
-  // GitHub PATs (ghp_, github_pat_, gho_/ghu_/ghs_/ghr_ family).
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}/g,
-  /\bgithub_pat_[A-Za-z0-9_]{8,}/g,
-  // Google API keys.
-  /\bAIza[0-9A-Za-z_-]{10,}/g,
-  // Slack tokens (xoxb/xoxp/xoxa/xoxr/xoxs, xapp).
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}/g,
-  /\bxapp-[A-Za-z0-9-]{10,}/g,
-  // AWS access key ids.
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  // Telegram bot tokens (<bot-id>:<secret>).
-  /\b\d{8,10}:[A-Za-z0-9_-]{30,}\b/g,
-  // Hugging Face tokens.
-  /\bhf_[A-Za-z0-9]{8,}/g,
-  // Box tokens.
-  /\bcb_[A-Za-z0-9]{16,}/g,
-  // PEM private-key blocks, header through footer.
-  /-{2,}BEGIN [A-Z ]*PRIVATE KEY-{2,}[\s\S]*?-{2,}END [A-Z ]*PRIVATE KEY-{2,}/g,
-];
+const SECRET_VALUE_PATTERN = new RegExp(
+  [
+    /Bearer\s+[A-Za-z0-9._~+/=-]{8,}/,
+    /\bsk-[A-Za-z0-9_-]{8,}/,
+    /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}/,
+    /\bgithub_pat_[A-Za-z0-9_]{8,}/,
+    /\bAIza[0-9A-Za-z_-]{10,}/,
+    /\bxox[baprs]-[A-Za-z0-9-]{10,}/,
+    /\bxapp-[A-Za-z0-9-]{10,}/,
+    /\bAKIA[0-9A-Z]{16}\b/,
+    /\b\d{8,10}:[A-Za-z0-9_-]{30,}\b/,
+    /\bhf_[A-Za-z0-9]{8,}/,
+    /\bcb_[A-Za-z0-9]{16,}/,
+    /-{2,}BEGIN [A-Z ]*PRIVATE KEY-{2,}[\s\S]*?-{2,}END [A-Z ]*PRIVATE KEY-{2,}/,
+  ]
+    .map((pattern) => `(?:${pattern.source})`)
+    .join("|"),
+  "g",
+);
 
-/**
- * `"apiKey": "…"`, `'secret': '…'`, `token = …`, `password: …` — the key name is enough; the
- * value is masked whatever it looks like. Kept conservative on key names so prose mentioning a
- * word like "token" is not mangled. Each pattern carries its own replacer: group shapes differ.
- */
-const KEY_VALUE_PATTERNS: readonly { pattern: RegExp; replacer: (...args: string[]) => string }[] = [
-  {
-    // JSON / JS object literal style: "apiKey": "value", 'secret': 'value'
-    pattern: /(["'](?:[^"']*(?:api[-_ ]?key|secret|password|passwd|credential|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token)[^"']*)["']\s*:\s*)(["'])(?:\\.|(?!\2)[^\\])*(\2)/gi,
-    replacer: (_match, key, quote) => `${key}${quote}${REDACTED}${quote}`,
-  },
-  {
-    // URL query / env / ini style: api_key=value, TOKEN=value, password=…
-    pattern: /\b((?:api[-_]?key|secret|password|passwd|access[-_]?token|refresh[-_ ]?token|auth[-_ ]?token)[ \t]*=[ \t]*)([^\s&;"']{4,})/gi,
-    replacer: (_match, key) => `${key}${REDACTED}`,
-  },
-];
+const KEY_VALUE_PATTERN = new RegExp(
+  [
+    /(["'](?:[^"']*(?:api[-_ ]?key|secret|password|passwd|credential|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token)[^"']*)["']\s*:\s*)(["'])(?:\\.|(?!\2)[^\\])*\2/,
+    /\b((?:api[-_]?key|secret|password|passwd|access[-_]?token|refresh[-_ ]?token|auth[-_ ]?token)[ \t]*=[ \t]*)([^\s&;"']{4,})/,
+  ]
+    .map((pattern) => `(?:${pattern.source})`)
+    .join("|"),
+  "gi",
+);
 
-/** Mask every credential-shaped substring in one string. */
+const BEARER_PREFIX = /^Bearer\s/i;
+
 export function redactSecrets(text: string): string {
-  let out = text;
-  for (const { pattern, replacer } of KEY_VALUE_PATTERNS) {
-    out = out.replace(pattern, replacer);
-  }
-  for (const pattern of SECRET_VALUE_PATTERNS) {
-    out = out.replace(pattern, (match) =>
-      /^Bearer\s/i.test(match) ? `Bearer ${REDACTED}` : REDACTED);
-  }
-  return out;
+  return text
+    .replace(KEY_VALUE_PATTERN, (match: string, key?: string, quote?: string, envKey?: string) =>
+      key !== undefined ? `${key}${quote}${REDACTED}${quote}` : `${envKey}${REDACTED}`)
+    .replace(SECRET_VALUE_PATTERN, (match) =>
+      BEARER_PREFIX.test(match) ? `Bearer ${REDACTED}` : REDACTED);
 }
 
 function redactArgs(value: unknown): unknown {
   if (typeof value === "string") return redactSecrets(value);
   if (Array.isArray(value)) return value.map(redactArgs);
   if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const [key, item] of Object.entries(value)) {
       out[key] = /api[-_ ]?key|secret|password|passwd|credential|(?:access|refresh|auth)[-_ ]?token/i.test(key)
         ? REDACTED
@@ -156,7 +129,6 @@ function redactArgs(value: unknown): unknown {
   return value;
 }
 
-/** Apply the write-path invariant: no captured string reaches disk unsanitized. */
 export function redactCapture(input: EvalCaptureInput): EvalCaptureInput {
   return {
     ...input,
@@ -186,32 +158,113 @@ export function redactCapture(input: EvalCaptureInput): EvalCaptureInput {
 export type EvalCaptureFilter = {
   readonly verdict?: EvalCaptureVerdict;
   readonly tag?: EvalFeedbackTag;
+  readonly limit?: number;
 };
 
-/**
- * Append-only JSON-file store for captured interactions. The directory is created lazily on the
- * first save so a deployment that never captures keeps a clean data dir. `remove` exists so the
- * owner can prune a capture that turned out useless; there is no update path by design.
- */
+function insertSorted(list: EvalCaptureRecord[], record: EvalCaptureRecord): void {
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid]!.capturedAt > record.capturedAt) lo = mid + 1;
+    else hi = mid;
+  }
+  list.splice(lo, 0, record);
+}
+
 export class EvalCaptureStore {
   readonly #dir: string;
-  #ready: Promise<unknown> | undefined;
+  #db: DatabaseSync | undefined;
+  #stmt: ((sql: string) => PreparedStatement) | undefined;
+  readonly #byId = new Map<string, EvalCaptureRecord>();
+  #sorted: EvalCaptureRecord[] = [];
+  #closed = false;
 
-  constructor(dataDir: string) {
-    this.#dir = join(dataDir, "eval-captures");
+  constructor(dataDir: string, dirName = "eval-captures") {
+    this.#dir = join(dataDir, dirName);
   }
 
   get directory(): string {
     return this.#dir;
   }
 
-  #ensure(): Promise<unknown> {
-    this.#ready ??= mkdir(this.#dir, { recursive: true });
-    return this.#ready;
+  #open(): DatabaseSync {
+    if (this.#closed) throw new Error("EvalCaptureStore is closed");
+    if (this.#db !== undefined) return this.#db;
+    mkdirSync(this.#dir, { recursive: true });
+    const db = new DatabaseSync(join(this.#dir, "captures.sqlite"));
+    db.exec(`${STORE_PRAGMAS}
+      CREATE TABLE IF NOT EXISTS eval_captures (
+        id TEXT PRIMARY KEY,
+        verdict TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_eval_captures_verdict_created
+        ON eval_captures(verdict, created_at DESC);
+      CREATE TABLE IF NOT EXISTS eval_captures_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );`);
+    this.#db = db;
+    this.#stmt = stmtCache(db);
+    this.#hydrate();
+    this.#importLegacyJson();
+    return db;
   }
 
-  #path(id: string): string {
-    return join(this.#dir, `${id}.json`);
+  #openForRead(): DatabaseSync | undefined {
+    if (this.#closed) return undefined;
+    if (this.#db !== undefined) return this.#db;
+    if (!existsSync(this.#dir)) return undefined;
+    return this.#open();
+  }
+
+  #hydrate(): void {
+    const rows = this.#stmt!("SELECT payload FROM eval_captures").all() as { payload: string }[];
+    for (const row of rows) {
+      try {
+        const record = JSON.parse(row.payload) as EvalCaptureRecord;
+        if (typeof record?.id === "string") this.#byId.set(record.id, record);
+      } catch {
+      }
+    }
+    this.#sorted = [...this.#byId.values()].sort((a, b) => (a.capturedAt < b.capturedAt ? 1 : -1));
+  }
+
+  #importLegacyJson(): void {
+    const done = this.#stmt!("SELECT value FROM eval_captures_meta WHERE key = 'legacy_import'").get() as
+      | { value: string }
+      | undefined;
+    if (done !== undefined) return;
+    const names = readdirSync(this.#dir).filter((name) => name.endsWith(".json"));
+    if (names.length > 0) {
+      const insert = this.#stmt!(
+        "INSERT OR IGNORE INTO eval_captures (id, verdict, created_at, payload) VALUES (?, ?, ?, ?)",
+      );
+      withTransaction(this.#db!, () => {
+        for (const name of names) {
+          try {
+            const record = JSON.parse(readFileSync(join(this.#dir, name), "utf8")) as EvalCaptureRecord;
+            if (
+              typeof record?.id !== "string"
+              || !CAPTURE_ID.test(record.id)
+              || (record.verdict !== "bad" && record.verdict !== "good")
+              || typeof record.capturedAt !== "string"
+            ) continue;
+            const result = insert.run(record.id, record.verdict, record.capturedAt, JSON.stringify(record));
+            if (Number(result.changes) === 1) {
+              this.#byId.set(record.id, record);
+              insertSorted(this.#sorted, record);
+            }
+          } catch {
+          }
+        }
+      });
+    }
+    this.#stmt!(
+      "INSERT INTO eval_captures_meta (key, value) VALUES ('legacy_import', '1') ON CONFLICT(key) DO NOTHING",
+    ).run();
   }
 
   async save(input: EvalCaptureInput): Promise<EvalCaptureRecord> {
@@ -220,52 +273,47 @@ export class EvalCaptureStore {
       id: `cap_${randomUUID().replace(/-/g, "")}`,
       capturedAt: new Date().toISOString(),
     };
-    await this.#ensure();
-    await writeFile(this.#path(record.id), `${JSON.stringify(record, null, 2)}\n`, "utf8");
+    this.#open();
+    this.#stmt!(
+      "INSERT INTO eval_captures (id, verdict, created_at, payload) VALUES (?, ?, ?, ?)",
+    ).run(record.id, record.verdict, record.capturedAt, JSON.stringify(record));
+    this.#byId.set(record.id, record);
+    insertSorted(this.#sorted, record);
     return record;
   }
 
   async list(filter: EvalCaptureFilter = {}): Promise<EvalCaptureRecord[]> {
-    await this.#ensure();
-    const names = await readdir(this.#dir).catch(() => [] as string[]);
+    if (this.#openForRead() === undefined) return [];
     const records: EvalCaptureRecord[] = [];
-    for (const name of names.sort()) {
-      if (!name.endsWith(".json")) continue;
-      const record = await this.#read(join(this.#dir, name));
-      if (record === undefined) continue;
+    for (const record of this.#sorted) {
       if (filter.verdict !== undefined && record.verdict !== filter.verdict) continue;
       if (filter.tag !== undefined && !(record.tags ?? []).includes(filter.tag)) continue;
       records.push(record);
+      if (filter.limit !== undefined && records.length >= filter.limit) break;
     }
-    // Newest first: the UI's "recent bad cases" list is the primary consumer.
-    records.sort((a, b) => b.capturedAt.localeCompare(a.capturedAt));
     return records;
   }
 
   async get(id: string): Promise<EvalCaptureRecord | undefined> {
     if (!CAPTURE_ID.test(id)) return undefined;
-    return this.#read(this.#path(id));
+    if (this.#openForRead() === undefined) return undefined;
+    return this.#byId.get(id);
   }
 
   async remove(id: string): Promise<boolean> {
     if (!CAPTURE_ID.test(id)) return false;
-    try {
-      await rm(this.#path(id));
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-      throw error;
-    }
+    if (this.#openForRead() === undefined) return false;
+    const result = this.#stmt!("DELETE FROM eval_captures WHERE id = ?").run(id);
+    if (Number(result.changes) === 0) return false;
+    this.#byId.delete(id);
+    const index = this.#sorted.findIndex((record) => record.id === id);
+    if (index !== -1) this.#sorted.splice(index, 1);
+    return true;
   }
 
-  async #read(path: string): Promise<EvalCaptureRecord | undefined> {
-    try {
-      const parsed = JSON.parse(await readFile(path, "utf8")) as EvalCaptureRecord;
-      return typeof parsed?.id === "string" ? parsed : undefined;
-    } catch {
-      // A half-written or hand-edited file is skipped, not fatal: one bad file must not take the
-      // whole capture list down.
-      return undefined;
-    }
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#db?.close();
   }
 }

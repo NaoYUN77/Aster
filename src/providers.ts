@@ -29,16 +29,10 @@ import {
 
 export interface ProviderEntry {
   readonly label: string;
-  /** Environment variable holding the explicit API key. Only the name is stored here. */
   readonly apiKeyEnv: string;
   readonly create: () => Provider;
 }
 
-// Explicit API-key providers only. OAuth/subscription, ambient cloud credentials, and providers
-// that need extra endpoint settings stay out of the compiled-in registry: they cannot be configured
-// with a single key from the environment file this application validates. A provider that needs its
-// own endpoint is declared in the provider config file instead, which reaches the same provider
-// contract through createProvider().
 export const PROVIDERS = {
   anthropic: { label: "Anthropic", apiKeyEnv: "ANTHROPIC_API_KEY", create: anthropicProvider },
   openai: { label: "OpenAI", apiKeyEnv: "OPENAI_API_KEY", create: openaiProvider },
@@ -62,7 +56,6 @@ export function isProviderId(value: string): value is ProviderId {
   return Object.hasOwn(PROVIDERS, value);
 }
 
-/** One pi-ai wire-protocol implementation per protocol a declared provider may hand to a model. */
 const API_IMPLEMENTATIONS: Readonly<Record<SupportedApi, () => ProviderStreams>> = {
   "openai-completions": openAICompletionsApi,
   "openai-responses": openAIResponsesApi,
@@ -77,13 +70,11 @@ export function findCustomProvider(
   return custom.find((provider) => provider.id === id);
 }
 
-/** The credential environment variable for a provider id, whether it is compiled in or declared. */
 export function providerApiKeyEnv(id: string, custom: readonly CustomProviderDeclaration[] = []): string | undefined {
   if (isProviderId(id)) return PROVIDERS[id].apiKeyEnv;
   return findCustomProvider(custom, id)?.apiKeyEnv;
 }
 
-/** Model metadata as pi-ai expects it; a declared model states what it needs instead of inheriting. */
 function toModel(providerId: string, declaration: CustomProviderDeclaration, model: CustomModelDeclaration): Model<Api> {
   return {
     id: model.id,
@@ -100,24 +91,15 @@ function toModel(providerId: string, declaration: CustomProviderDeclaration, mod
   };
 }
 
-/**
- * Build a declared provider from the base's own primitives: identity, base URL, one API-key auth
- * method, a model list, and the protocol implementations pi-ai ships. The provider therefore obeys
- * the same contract as every built-in provider, including request-time credential resolution, so a
- * deployment placeholder (`__vault_<NAME>__`) reaches the wire unchanged and the proxy substitutes it.
- */
 export function createCustomProvider(declaration: CustomProviderDeclaration): Provider {
   const models: Model<Api>[] = declaration.models.map((model) => toModel(declaration.id, declaration, model));
   return createProvider({
     id: declaration.id,
     name: declaration.label,
     baseUrl: declaration.baseUrl,
-    // The provider's credential is the host's; a model parameter can never name or supply it.
     auth: { apiKey: envApiKeyAuth(`${declaration.label} API key`, [declaration.apiKeyEnv]) },
     models,
     ...(declaration.catalog === undefined ? {} : {
-      // Refreshing is the base's own dynamic-catalog path: the fetch belongs to the provider, and
-      // Models.refresh owns publication, persistence, and cancellation.
       fetchModels: async (context) => {
         const credential = context.credential;
         const apiKey = credential !== undefined && credential.type === "api_key" ? credential.key : undefined;
@@ -155,11 +137,6 @@ export function createProviderModels(id: string, custom: readonly CustomProvider
   return models;
 }
 
-/**
- * One registry holding the primary provider and every provider the fallback chain names. Built-ins
- * and declared providers share the same contract, so the chain can cross both kinds. Duplicate
- * provider ids are registered once; a provider is still one credential and one client.
- */
 export function createModelPool(
   primary: string,
   fallbacks: readonly ModelRef[],
@@ -173,11 +150,6 @@ export function createModelPool(
   return models;
 }
 
-/**
- * Fetch a declared provider's model catalog before the agent is built. Only the provider this
- * deployment selected is refreshed, and a catalog that cannot be read is a startup error: without it
- * MODEL_ID cannot be checked, and running with an unvalidated model id would fail on first use.
- */
 export async function refreshProviderCatalog(
   models: Models,
   providerId: string,
@@ -198,10 +170,6 @@ export async function refreshProviderCatalog(
   throw new ConfigurationError(`Model catalog for provider ${providerId} could not be read: ${detail}`);
 }
 
-/**
- * Refresh every declared provider used by the chain. A catalog that cannot be read is a startup
- * error exactly as it is for the primary: without it the fallback model id cannot be checked.
- */
 export async function refreshProviderCatalogs(
   models: Models,
   primary: string,
@@ -216,7 +184,6 @@ export async function refreshProviderCatalogs(
   }
 }
 
-/** Fail before any network call when a configured model is not in its provider's catalog. */
 export function requireModel(
   models: Models,
   provider: string,
@@ -232,12 +199,6 @@ export function requireModel(
   throw new ConfigurationError(`Unknown MODEL_ID "${modelId}" in ${source} for provider ${provider}${hint}`);
 }
 
-/**
- * Resolve the configured chain to concrete models, in call order, and reject a chain that cannot
- * actually take over. A fallback with a smaller context window would overflow on exactly the
- * requests the primary was already carrying, so that is a startup error rather than a later
- * surprise. Duplicate entries collapse; the primary is always first.
- */
 export function resolveModelChain(
   models: Models,
   primary: ModelRef,

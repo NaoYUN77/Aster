@@ -1,16 +1,8 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { McpConfigError } from "./mcp-config.js";
+import { isRecord } from "./records.js";
 
-/**
- * Raw (unresolved) file access for `mcp.json`. `readMcpConfig` resolves `${ENV}` references at load
- * time, which is right for connecting but wrong for writing: CRUD must round-trip the file exactly
- * as the operator wrote it, secrets as references. This module owns that raw document model.
- *
- * The on-disk shape stays the canonical `{ servers: [...], tools?, residentToolBudgetTokens? }`;
- * importer-friendly shapes (`{ mcpServers: {...} }`, `{ servers: {...} }`, a bare top-level map) are
- * normalized by `parseMcpImport`, never persisted.
- */
 export type McpServerEntry = Record<string, unknown>;
 
 export type McpRawFile = {
@@ -22,11 +14,6 @@ export type McpRawFile = {
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_IMPORT_ENTRIES = 64;
 
-/**
- * Read the raw file. A missing file is an empty document (the default path is optional); an
- * unreadable or malformed file throws `McpConfigError` so the API can answer 400 instead of
- * silently truncating a config the service could not parse.
- */
 export async function readRawMcpFile(path: string): Promise<McpRawFile> {
   let text: string;
   try {
@@ -54,7 +41,6 @@ export async function readRawMcpFile(path: string): Promise<McpRawFile> {
   };
 }
 
-/** Atomic write: same-directory temp file + rename, mode 0600 from creation. */
 export async function writeMcpFile(path: string, file: McpRawFile): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const body = `${JSON.stringify(file, null, 2)}\n`;
@@ -67,12 +53,6 @@ export async function writeMcpFile(path: string, file: McpRawFile): Promise<void
   }
 }
 
-/**
- * Normalize one imported server entry into the canonical raw shape. Accepts the common aliases:
- * `type` for `transport` (with `sse` folded into `http`), `oauth` for `auth`, and infers the
- * transport from `url` vs `command` when neither is present. Validation is left to
- * `validateMcpConfig` on the merged document — this only reshapes keys.
- */
 export function normalizeImportedEntry(name: string, value: unknown): McpServerEntry {
   if (!isRecord(value)) throw new McpConfigError(`MCP server ${name} must be an object`);
   const entry: McpServerEntry = { ...value, name };
@@ -82,7 +62,6 @@ export function normalizeImportedEntry(name: string, value: unknown): McpServerE
     : undefined;
   const inferred = declared === undefined ? (typeof value.url === "string" ? "http" : "stdio") : declared;
   entry.transport = inferred === "sse" ? "http" : inferred;
-  // `oauth` is the API's spelling; the file stores `auth` with a required type tag.
   if (isRecord(value.oauth)) {
     entry.auth = { type: "oauth", ...value.oauth };
     delete entry.oauth;
@@ -92,11 +71,6 @@ export function normalizeImportedEntry(name: string, value: unknown): McpServerE
   return entry;
 }
 
-/**
- * Parse an import payload (`rawJson` text) into canonical raw entries. Accepted shapes, in order:
- * `{ mcpServers: { name: {...} } }`, `{ servers: { name: {...} } }`, `{ servers: [...] }` (the
- * canonical format re-imported), and a bare `{ name: {...} }` top-level map.
- */
 export function parseMcpImport(rawJson: string): McpServerEntry[] {
   let raw: unknown;
   try {
@@ -128,7 +102,6 @@ export function parseMcpImport(rawJson: string): McpServerEntry[] {
   return names.map((name) => normalizeImportedEntry(name, map[name]));
 }
 
-/** Config-echo fields for the API: args verbatim, header values masked, env reduced to key names. */
 export function describeServerEntry(entry: McpServerEntry | undefined): {
   readonly command?: string;
   readonly args?: readonly string[];
@@ -151,8 +124,4 @@ export function describeServerEntry(entry: McpServerEntry | undefined): {
   }
   if (isRecord(entry.env)) out.envKeys = Object.keys(entry.env);
   return out;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

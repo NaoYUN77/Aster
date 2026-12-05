@@ -3,13 +3,14 @@ import { DatabaseSync } from "node:sqlite";
 import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { defineExtension, defineTool, type Extension, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import type { DeliveryChannel } from "./channel.js";
-import { errorCode } from "./errors.js";
+import { toolText, toolFailure as failureResult, toolAttempt } from "./tool-results.js";
+import { withTransaction } from "./sqlite.js";
+import { abortableSleep } from "./sleep.js";
+import { errorCode, ReminderError } from "./errors.js";
 
-/** Model-visible limits. A reminder is one plain-text message on the active channel. */
 export const REMINDER_CONTENT_MAX_CHARS = 2_000;
 export const REMINDER_CONTENT_MAX_BYTES = 8_000;
 export const REMINDER_TIMEZONE_MAX_CHARS = 64;
-/** One scheduler pass claims at most this many due rows, keeping shutdown latency bounded. */
 const CLAIM_BATCH = 20;
 const IDLE_WAKE_MS = 60_000;
 
@@ -35,7 +36,6 @@ export interface Reminder {
   readonly chatId: string;
   readonly ownerId: string;
   readonly content: string;
-  /** ISO 8601 UTC; the only value the scheduler compares. */
   readonly dueAt: string;
   readonly timezone: string;
   readonly createdAt: string;
@@ -46,28 +46,19 @@ export interface Reminder {
   readonly failureCode: string | null;
 }
 
-/** A host-written failure class; the message is safe to show to the model and operators. */
-export class ReminderError extends Error {
-  constructor(readonly code: string, message: string) {
-    super(message);
-    this.name = "ReminderError";
-  }
-}
+export { ReminderError };
 
 export interface CreateReminderInput {
   readonly chatId: string;
   readonly ownerId: string;
   readonly content: string;
-  /** ISO 8601 timestamp with an explicit offset or `Z`. Local times without an offset are refused. */
   readonly triggerAt: string;
   readonly timezone: string;
-  /** Host tool-call identity; re-executing the same call returns the stored reminder instead of duplicating it. */
   readonly idempotencyKey?: string;
 }
 
 export interface CreateReminderResult {
   readonly reminder: Reminder;
-  /** False when the idempotency key already named this reminder. */
   readonly created: boolean;
 }
 
@@ -101,7 +92,6 @@ function parseTrigger(value: string, now: Date, limits: ReminderLimits): Date {
   return due;
 }
 
-/** `Intl` is the authority for IANA names; an unknown zone is a model error, not a default. */
 function assertTimezone(timezone: string): void {
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: timezone }).format(0);
@@ -137,11 +127,6 @@ function row(value: unknown): Reminder {
   });
 }
 
-/**
- * Durable reminder state. SQLite is the only source of truth; the scheduler's timer only decides
- * when to look. Every transition is a conditional update inside one immediate transaction, so a
- * repeated scan cannot queue or send the same reminder twice.
- */
 export class ReminderStore {
   readonly #db: DatabaseSync;
   readonly #now: () => Date;
@@ -183,11 +168,6 @@ export class ReminderStore {
     for (const listener of [...this.#listeners]) listener();
   }
 
-  /**
-   * Validate and persist one reminder. Time is resolved by the host from an ISO instant and an
-   * IANA zone; the model cannot pick a target chat. The idempotency key makes replay after a crash
-   * return the original row instead of creating a second reminder.
-   */
   create(input: CreateReminderInput): CreateReminderResult {
     const now = this.#now();
     const content = validateContent(input.content);
@@ -202,7 +182,7 @@ export class ReminderStore {
       ? null
       : createHash("sha256").update(input.idempotencyKey).digest("hex");
 
-    return this.transaction((): CreateReminderResult => {
+    return withTransaction(this.#db, (): CreateReminderResult => {
       if (key !== null) {
         const existing = this.#db.prepare("SELECT * FROM reminders WHERE idempotencyKey = ?").get(key);
         if (existing) return { reminder: row(existing), created: false };
@@ -229,7 +209,6 @@ export class ReminderStore {
     });
   }
 
-  /** Active reminders first, then optionally the most recent finished ones. */
   list(chatId: string, options: { readonly includeFinished?: boolean; readonly limit?: number } = {}): Reminder[] {
     const limit = Math.max(1, Math.min(options.limit ?? 50, 200));
     const active = this.#db.prepare(`SELECT * FROM reminders
@@ -242,7 +221,6 @@ export class ReminderStore {
     return [...active.map(row), ...finished.map(row)];
   }
 
-  /** Operator view: rows that need reconciliation first, then active and finished history. */
   listAll(limit = 200): Reminder[] {
     return (this.#db.prepare(`SELECT * FROM reminders
       ORDER BY CASE status WHEN 'sending' THEN 0 WHEN 'uncertain' THEN 1 WHEN 'failed' THEN 2
@@ -250,12 +228,8 @@ export class ReminderStore {
       .all(Math.max(1, Math.min(limit, 1_000))) as unknown[]).map(row);
   }
 
-  /**
-   * Cancel only before a send starts. A cancelled reminder is terminal; repeating the same cancel
-   * is idempotent so a replayed tool call still reports the stored outcome.
-   */
   cancel(chatId: string, id: number): Reminder {
-    return this.transaction(() => {
+    return withTransaction(this.#db, () => {
       const existing = this.#db.prepare("SELECT * FROM reminders WHERE id = ? AND chatId = ?").get(id, chatId);
       if (!existing) throw new ReminderError("REMINDER_NOT_FOUND", `reminder ${id} was not found`);
       const reminder = row(existing);
@@ -274,12 +248,8 @@ export class ReminderStore {
     });
   }
 
-  /**
-   * One scan step: pending rows that are due become queued, then every queued row is returned in
-   * due order. The conditional update is what prevents two scans from claiming the same row.
-   */
   claimDue(nowIso = this.#now().toISOString(), limit = CLAIM_BATCH): Reminder[] {
-    return this.transaction(() => {
+    return withTransaction(this.#db, () => {
       const due = this.#db.prepare(`SELECT id FROM reminders
         WHERE status = 'pending' AND dueAt <= ? ORDER BY dueAt, id LIMIT ?`).all(nowIso, limit) as { id: number }[];
       const claim = this.#db.prepare("UPDATE reminders SET status = 'queued' WHERE id = ? AND status = 'pending'");
@@ -289,7 +259,6 @@ export class ReminderStore {
     });
   }
 
-  /** Conditional `queued -> sending`; only the winner may hand the reminder to the transport. */
   beginSend(id: number): boolean {
     const changed = this.#db.prepare(
       "UPDATE reminders SET status = 'sending', attempts = attempts + 1 WHERE id = ? AND status = 'queued'",
@@ -298,7 +267,7 @@ export class ReminderStore {
   }
 
   markSent(id: number, messageId: string): void {
-    this.transaction(() => {
+    withTransaction(this.#db, () => {
       const changed = this.#db.prepare(
         "UPDATE reminders SET status = 'sent', messageId = ?, sentAt = ?, failureCode = NULL WHERE id = ? AND status = 'sending'",
       ).run(messageId, this.#now().toISOString(), id);
@@ -306,10 +275,6 @@ export class ReminderStore {
     });
   }
 
-  /**
-   * An explicit transport rejection is `failed`; a transport error or shutdown, where delivery may have
-   * accepted the message, is `uncertain`. Neither is retried automatically.
-   */
   markFailure(id: number, status: "failed" | "uncertain", code: string): void {
     const changed = this.#db.prepare(
       "UPDATE reminders SET status = ?, failureCode = ? WHERE id = ? AND status = 'sending'",
@@ -317,29 +282,21 @@ export class ReminderStore {
     if (changed.changes !== 1) throw new Error("Reminder is not in the sending state");
   }
 
-  /** Earliest time a pass has work, used only to choose the next wake-up. Queued rows count so a
-   * batch larger than CLAIM_BATCH is drained immediately instead of waiting for the idle wake. */
   nextDueAt(): string | undefined {
     const value = this.#db.prepare("SELECT MIN(dueAt) AS dueAt FROM reminders WHERE status IN ('pending', 'queued')").get() as { dueAt: string | null };
     return value.dueAt === null ? undefined : value.dueAt;
   }
 
-  /**
-   * Startup recovery. A queued row never reached the transport, so it returns to pending. A sending
-   * row may have been delivered before the process died; it becomes uncertain and is never resent
-   * automatically.
-   */
   recover(): void {
-    this.transaction(() => {
+    withTransaction(this.#db, () => {
       this.#db.prepare("UPDATE reminders SET status = 'uncertain', failureCode = 'PROCESS_INTERRUPTED' WHERE status = 'sending'").run();
       this.#db.prepare("UPDATE reminders SET status = 'pending' WHERE status = 'queued'").run();
     });
     this.notify();
   }
 
-  /** Operator reconciliation after checking the real conversation: confirm delivery or allow one retry. */
   resolve(id: number, action: "sent" | "retry"): Reminder {
-    return this.transaction(() => {
+    return withTransaction(this.#db, () => {
       const existing = this.#db.prepare("SELECT * FROM reminders WHERE id = ?").get(id);
       if (!existing) throw new ReminderError("REMINDER_NOT_FOUND", `reminder ${id} was not found`);
       const reminder = row(existing);
@@ -361,39 +318,20 @@ export class ReminderStore {
     this.#db.close();
   }
 
-  private transaction<T>(operation: () => T): T {
-    this.#db.exec("BEGIN IMMEDIATE");
-    try {
-      const value = operation();
-      this.#db.exec("COMMIT");
-      return value;
-    } catch (error) {
-      this.#db.exec("ROLLBACK");
-      throw error;
-    }
-  }
 }
 
-/** One plain-text notification; the reminder body is data, never interpreted as instructions. */
 export function reminderText(reminder: Pick<Reminder, "content">): string {
   return `提醒：${reminder.content}`;
 }
 
 export type ReminderSchedulerOptions = {
   readonly store: ReminderStore;
-  /** The active channel. It classifies its own refusals, so the scheduler stays transport-agnostic. */
   readonly client: DeliveryChannel;
-  /** Shutdown signal; a send aborted by it becomes uncertain, never failed. */
   readonly signal?: AbortSignal;
   readonly log?: (line: string) => void;
   readonly now?: () => Date;
 };
 
-/**
- * In-process scheduler. It holds no reminder state: each pass reads SQLite, claims due rows and
- * sends them one at a time. Every failure is caught and logged, so a broken channel call cannot
- * affect the agent session or the receiving loop.
- */
 export class ReminderScheduler {
   readonly #store: ReminderStore;
   readonly #client: DeliveryChannel;
@@ -436,10 +374,6 @@ export class ReminderScheduler {
     this.#started = false;
   }
 
-  /**
-   * One deterministic pass, exposed for tests and for an operator-triggered flush. Returns the
-   * number of reminders the transport accepted.
-   */
   async runDue(signal: AbortSignal = this.signal()): Promise<number> {
     const claimed = this.#store.claimDue(this.#now().toISOString());
     let sent = 0;
@@ -447,8 +381,6 @@ export class ReminderScheduler {
       if (signal.aborted) break;
       if (!this.#store.beginSend(reminder.id)) continue;
       try {
-        // The key is stable for one reminder row, so a host that persists notifications can suppress
-        // a duplicate after a crash without changing the transport semantics for chat channels.
         const messageId = await this.#client.send(
           reminder.chatId,
           reminderText(reminder),
@@ -463,7 +395,6 @@ export class ReminderScheduler {
         try {
           this.#store.markFailure(reminder.id, status, this.#client.failureCode(error));
         } catch (recordError) {
-          // Leaving the row in `sending` is safe: the next startup records it as uncertain.
           this.#log(`Reminder ${reminder.id} outcome could not be recorded (${errorCode(recordError)})`);
         }
         this.#log(`Reminder delivery ${status}: ${reminder.id} (${this.#client.failureCode(error)})`);
@@ -489,44 +420,28 @@ export class ReminderScheduler {
   }
 
   private sleep(ms: number, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) return Promise.resolve();
-    return new Promise((resolve) => {
-      const finish = () => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", finish);
-        if (this.#wake === finish) this.#wake = undefined;
-        resolve();
-      };
-      const timer = setTimeout(finish, ms);
-      this.#wake = finish;
-      signal.addEventListener("abort", finish, { once: true });
-    });
+    const nap = abortableSleep(ms, signal);
+    const wake = () => {
+      if (this.#wake === wake) this.#wake = undefined;
+      nap.wake();
+    };
+    this.#wake = wake;
+    return nap.promise;
   }
 }
 
 function toolFailure(error: unknown): ToolExecutionResult {
   const code = error instanceof ReminderError ? error.code : "REMINDER_STORE_ERROR";
   const message = error instanceof ReminderError ? error.message : "the reminder store could not complete the operation";
-  return {
-    isError: true,
-    output: [{ type: "text", text: `Reminder operation failed (${code}): ${message}` }],
-    details: { code },
-    diagnostics: [{ severity: "error", code, message }],
-  };
+  return failureResult("Reminder operation failed", code, message);
 }
 
-function toolText(text: string, details: Record<string, string | number | boolean | null>): ToolExecutionResult {
-  return { output: [{ type: "text", text }], details };
-}
+const attempt = (fn: () => Promise<ToolExecutionResult> | ToolExecutionResult) => toolAttempt(toolFailure, fn);
 
 function formatReminder(reminder: Reminder): string {
   return `#${reminder.id} | ${reminder.status} | ${reminder.dueAt} | ${reminder.timezone} | ${reminder.content}`;
 }
 
-/**
- * Reminder tools. The target chat is captured from the host configuration once; it is never a
- * model parameter, so the model cannot redirect a reminder to another conversation.
- */
 export function createReminderExtension(store: ReminderStore, options: { readonly chatId: string; readonly ownerId?: string }): Extension {
   const chatId = options.chatId;
   const ownerId = options.ownerId ?? options.chatId;
@@ -539,25 +454,21 @@ export function createReminderExtension(store: ReminderStore, options: { readonl
       timezone: str({ maxLength: 64, description: "IANA time zone name, e.g. Asia/Shanghai" }),
     }),
     replay: "unsafe",
-    execute: async (args, api) => {
-      try {
-        const result = store.create({
-          chatId,
-          ownerId,
-          content: args.content,
-          triggerAt: args.trigger_at,
-          timezone: args.timezone,
-          idempotencyKey: `reminder-create:${String(api.conversationId)}:${api.callId}`,
-        });
-        const reminder = result.reminder;
-        const text = result.created
-          ? `Reminder #${reminder.id} stored for ${reminder.dueAt} (${reminder.timezone}), status pending.`
-          : `Reminder #${reminder.id} was already stored for ${reminder.dueAt} (${reminder.timezone}), status ${reminder.status}.`;
-        return toolText(text, { id: reminder.id, dueAt: reminder.dueAt, timezone: reminder.timezone, status: reminder.status, created: result.created });
-      } catch (error) {
-        return toolFailure(error);
-      }
-    },
+    execute: async (args, api) => attempt(() => {
+      const result = store.create({
+        chatId,
+        ownerId,
+        content: args.content,
+        triggerAt: args.trigger_at,
+        timezone: args.timezone,
+        idempotencyKey: `reminder-create:${String(api.conversationId)}:${api.callId}`,
+      });
+      const reminder = result.reminder;
+      const text = result.created
+        ? `Reminder #${reminder.id} stored for ${reminder.dueAt} (${reminder.timezone}), status pending.`
+        : `Reminder #${reminder.id} was already stored for ${reminder.dueAt} (${reminder.timezone}), status ${reminder.status}.`;
+      return toolText(text, { id: reminder.id, dueAt: reminder.dueAt, timezone: reminder.timezone, status: reminder.status, created: result.created });
+    }),
   });
   const list = defineTool({
     name: "reminder_list",
@@ -566,15 +477,11 @@ export function createReminderExtension(store: ReminderStore, options: { readonl
       include_finished: opt(bool()),
     }),
     replay: "safe",
-    execute: async (args) => {
-      try {
-        const reminders = store.list(chatId, { includeFinished: args.include_finished === true });
-        if (reminders.length === 0) return toolText("No reminders.", { count: 0 });
-        return toolText(reminders.map(formatReminder).join("\n"), { count: reminders.length });
-      } catch (error) {
-        return toolFailure(error);
-      }
-    },
+    execute: async (args) => attempt(() => {
+      const reminders = store.list(chatId, { includeFinished: args.include_finished === true });
+      if (reminders.length === 0) return toolText("No reminders.", { count: 0 });
+      return toolText(reminders.map(formatReminder).join("\n"), { count: reminders.length });
+    }),
   });
   const cancel = defineTool({
     name: "reminder_cancel",
@@ -583,14 +490,10 @@ export function createReminderExtension(store: ReminderStore, options: { readonl
       id: int({ minimum: 1 }),
     }),
     replay: "unsafe",
-    execute: async (args) => {
-      try {
-        const reminder = store.cancel(chatId, args.id);
-        return toolText(`Reminder #${reminder.id} is ${reminder.status}.`, { id: reminder.id, status: reminder.status });
-      } catch (error) {
-        return toolFailure(error);
-      }
-    },
+    execute: async (args) => attempt(() => {
+      const reminder = store.cancel(chatId, args.id);
+      return toolText(`Reminder #${reminder.id} is ${reminder.status}.`, { id: reminder.id, status: reminder.status });
+    }),
   });
   return defineExtension({ name: "reminders", tools: [create, list, cancel] });
 }

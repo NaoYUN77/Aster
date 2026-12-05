@@ -1,17 +1,7 @@
 import { createHash } from "node:crypto";
 import { oneLine, safeLink } from "../../watchers/normalize.js";
 import type { TriggerEvent } from "./index.js";
-
-/**
- * Outbound long-poll client for the public webhook relay (`deploy/cloudflare/webhook-relay`).
- *
- * Aster runs inside an EasyTier private network with no inbound HTTP port, so instead of receiving
- * webhooks it pulls them: `GET /v1/inbox/pull?waitMs=` holds the request open on the relay, events
- * are handed to `onEvent` (which persists them into the local SQLite `trigger_events` table), and
- * only after the handler succeeds is `POST /v1/inbox/ack` sent. That ordering is the whole
- * at-least-once contract: a crash between persist and ack costs one redelivery, which the
- * `dedupe_key` uniqueness in the store silently absorbs — never a lost event, never a duplicate.
- */
+import { abortableSleep } from "../../sleep.js";
 
 const DEFAULT_WAIT_MS = 25_000;
 const MAX_WAIT_MS = 55_000;
@@ -32,7 +22,6 @@ function str(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-/** One queued inbound webhook as the relay hands it over. `id` is the ack token. */
 export type InboxDelivery = {
   readonly id: string;
   readonly hookId: string;
@@ -90,7 +79,6 @@ export class WebhookInboxClient {
     this.#fetch = options.fetch ?? fetch;
   }
 
-  /** Long-poll the relay inbox; resolves with the queued batch (possibly empty) after `waitMs`. */
   async pull(signal: AbortSignal, limit = MAX_PULL_EVENTS): Promise<InboxDelivery[]> {
     if (this.#url === "" || this.#token === "") throw failure("TRIGGER_RELAY_DOWN");
     let url: URL;
@@ -131,7 +119,6 @@ export class WebhookInboxClient {
     }
   }
 
-  /** Acknowledge persisted deliveries; the relay deletes only ids in this list. */
   async ack(ids: readonly string[], signal: AbortSignal): Promise<number> {
     if (ids.length === 0) return 0;
     const deadline = new AbortController();
@@ -166,14 +153,11 @@ export class WebhookInboxClient {
   }
 }
 
-// ------------------------------------------------------------ inbound normalize
-
 function sha256Short(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 24);
 }
 
 function fallbackDedupe(delivery: InboxDelivery): string {
-  // The upstream delivery id dedupes producer retries; the relay row id dedupes pull redeliveries.
   if (delivery.deliveryId !== undefined && delivery.deliveryId !== "") {
     return `webhook:${delivery.hookId}:${delivery.deliveryId}`;
   }
@@ -280,11 +264,6 @@ function notionEvent(delivery: InboxDelivery, at: string): TriggerEvent {
   };
 }
 
-/**
- * Map a relay delivery onto the unified `push.webhook` event. The dedupe key prefers the
- * producer's own idempotency id (GitHub delivery guid, Feishu `event_id`, Slack `event_id`),
- * then a payload identity, then the relay row id — redeliveries dedupe at every layer below.
- */
 export function normalizeInboundWebhook(delivery: InboxDelivery, now = new Date()): TriggerEvent {
   const at = now.toISOString();
   const name = delivery.event.toLowerCase();
@@ -313,11 +292,8 @@ export function normalizeInboundWebhook(delivery: InboxDelivery, now = new Date(
   };
 }
 
-// ------------------------------------------------------------------ pull loop
-
 export type WebhookPullOnceOptions = {
   readonly client: WebhookInboxClient;
-  /** Persist the normalized event (SQLite `trigger_events` insert); may also fan out. */
   readonly onEvent: (event: TriggerEvent, delivery: InboxDelivery) => void | Promise<void>;
   readonly signal?: AbortSignal;
   readonly limit?: number;
@@ -333,11 +309,6 @@ export type WebhookPullOnceResult = {
   readonly code?: string;
 };
 
-/**
- * One pull → persist → ack round. Events are processed in order; each id is acked only after its
- * `onEvent` resolved. A handler failure acks everything persisted so far and leaves the rest in
- * the inbox — the relay holds unacked rows, so nothing is lost.
- */
 export async function runWebhookPullOnce(options: WebhookPullOnceOptions): Promise<WebhookPullOnceResult> {
   const signal = options.signal ?? new AbortController().signal;
   const now = options.now ?? (() => new Date());
@@ -372,7 +343,6 @@ export async function runWebhookPullOnce(options: WebhookPullOnceOptions): Promi
     const count = await options.client.ack(acked, signal);
     return { ok: true, pulled: deliveries.length, delivered, acked: count };
   } catch {
-    // Ack failure means redelivery, which dedupes at the store — report it, never hide it.
     log("Webhook ack failed; deliveries will be replayed and deduped");
     return { ok: true, pulled: deliveries.length, delivered, acked: 0, code: "TRIGGER_ACK_FAILED" };
   }
@@ -383,24 +353,8 @@ export type WebhookPullLoopOptions = WebhookPullOnceOptions & {
   readonly maxBackoffMs?: number;
 };
 
-function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const finish = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", finish);
-      resolve();
-    };
-    const timer = setTimeout(finish, ms);
-    signal.addEventListener("abort", finish, { once: true });
-  });
-}
+const defaultSleep = (ms: number, signal: AbortSignal): Promise<void> => abortableSleep(ms, signal).promise;
 
-/**
- * The outbound loop. A successful round immediately long-polls again (the relay holds each request
- * for `waitMs`); transport failures back off exponentially to one minute. `AbortSignal` is the only
- * shutdown path — it unwinds both the in-flight HTTP wait and the backoff sleep.
- */
 export async function runWebhookPullLoop(options: WebhookPullLoopOptions): Promise<void> {
   const signal = options.signal ?? new AbortController().signal;
   const sleep = options.sleep ?? defaultSleep;

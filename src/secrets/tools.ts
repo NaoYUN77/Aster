@@ -1,6 +1,7 @@
 import { defineExtension, defineTool, type Extension, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { arr, bool, int, map, obj, opt, str, union, lit } from "@earendil-works/pi-schema";
 import type { GovernedTool } from "../tools.js";
+import { errorCode, toolJson, toolFailure } from "../tool-results.js";
 import { assertSafeBrowserUrl } from "../browser/security.js";
 import type { SecretInjectionVault } from "./injection-vault.js";
 import type {
@@ -8,7 +9,6 @@ import type {
   SecretUsageScope,
 } from "./types.js";
 
-/** Tools usable by the main agent and sub-agents alike; they hold no per-run state. */
 export const SECRET_TOOL_NAMES = [
   "request_secret_injection",
   "list_available_secrets",
@@ -30,35 +30,14 @@ const MAX_HTTP_BODY_CHARS = 64 * 1024;
 
 export type SecretToolDeps = {
   readonly vault: SecretInjectionVault;
-  /** Injectable fetch for offline tests; defaults to the global fetch. */
   readonly fetchImpl?: typeof fetch;
-  /** `requestedBy` recorded on injection requests (default "agent"). */
   readonly requestedBy?: string;
-  /** Optional SSE hub: broadcasts secret.injection.requested / secret.injection.resolved. */
   readonly hub?: { readonly broadcast: (event: "secret.injection.requested" | "secret.injection.resolved", data: unknown) => void };
 };
 
-function success(payload: unknown, details: Record<string, string | number | boolean | null> = {}): ToolExecutionResult {
-  const text = JSON.stringify(payload, null, 2);
-  return {
-    output: [{ type: "text", text: text.length > 24_000 ? `${text.slice(0, 24_000)}\n…[truncated]` : text }],
-    ...(Object.keys(details).length === 0 ? {} : { details }),
-  };
-}
-
-function failure(code: string, message: string): ToolExecutionResult {
-  return {
-    isError: true,
-    output: [{ type: "text", text: `${code}: ${message}` }],
-    details: { code },
-    diagnostics: [{ severity: "error", code, message }],
-  };
-}
-
-function codeOf(error: unknown, fallback: string): string {
-  const code = (error as { code?: unknown })?.code;
-  return typeof code === "string" ? code : fallback;
-}
+const success = (payload: unknown, details?: Record<string, string | number | boolean | null>) => toolJson(payload, details);
+const failure = (code: string, message: string) => toolFailure(null, code, message);
+const codeOf = errorCode;
 
 export function createSecretTools(deps: SecretToolDeps): GovernedTool[] {
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -107,7 +86,6 @@ export function createSecretTools(deps: SecretToolDeps): GovernedTool[] {
       }
       const { request, outcome } = created;
       deps.hub?.broadcast("secret.injection.requested", { request });
-      // The vault's outcome promise always resolves (submit/cancel/timeout), never rejects.
       const result = await outcome;
       deps.hub?.broadcast("secret.injection.resolved", { requestId: request.id, status: result.status });
       if (result.status === "submitted") {
@@ -185,10 +163,6 @@ export function createSecretTools(deps: SecretToolDeps): GovernedTool[] {
       const scrub = (text: string): string => deps.vault.scrubSecrets(text, matchedSecretValues);
 
       try {
-        // Handles inside the URL itself resolve too; the resolved URL is re-checked so an injected
-        // value can never smuggle the request to a different (or internal) host. It must also not
-        // change the hostname — a resolved value sitting in the authority (e.g. userinfo) could
-        // otherwise redirect the request, carrying the plaintext to a host the secret disallows.
         const resolvedUrl = resolveText(args.url);
         const resolved = assertSafeBrowserUrl(resolvedUrl);
         if (resolved.hostname !== targetHost) {
@@ -246,7 +220,6 @@ export function createSecretTools(deps: SecretToolDeps): GovernedTool[] {
   ];
 }
 
-/** Ready-to-install extension wrapper around {@link createSecretTools}. */
 export function createSecretsExtension(deps: SecretToolDeps): Extension {
   return defineExtension({
     name: "secrets",

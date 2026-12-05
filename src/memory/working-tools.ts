@@ -1,15 +1,3 @@
-// Durable adapter of the Working Module: the two native tools the model uses.
-//
-// The model names what changed; the host supplies conversation identity, the operation id, and the
-// clock. `working_update` is replay-safe because the module's receipt makes a rerun return the
-// original result: the document, the anchor entry, and the receipt share one commit, so a crash
-// between them is impossible. A crash after that commit but before the tool result is saved reruns
-// the same operation id, reads the stored receipt, and changes nothing.
-//
-// Model-visible results are text plus a bounded structured value; neither carries memory prose
-// beyond what the model itself just wrote. A rejected update returns `isError` so the model can
-// correct it; it never fails the request.
-
 import type { Context } from "@earendil-works/chord/context";
 import { arr, int, lit, obj, str, union } from "@earendil-works/pi-schema";
 import {
@@ -22,7 +10,6 @@ import {
 import { activeTask, applyWorkingUpdate, readWorking, type Committer } from "./working.js";
 import { MEMORY_LIMITS, MemoryError, WorkingUpdateArgsSchema, type WorkingState } from "./contracts.js";
 
-/** The state a model may see: identifiers, revision, and text it wrote itself. */
 function renderState(state: WorkingState): string {
   const task = activeTask(state);
   const lines = [`revision: ${state.revision}`];
@@ -61,16 +48,8 @@ function structuredState(state: WorkingState) {
   };
 }
 
-/** How many recent user entries are offered as citable evidence ids. */
 const EVIDENCE_HINT_LIMIT = 5;
 
-/**
- * Numeric ids of the newest committed user entries in this conversation, oldest first.
- * Entry ids are host-assigned and never appear in the transcript the model reads, so without
- * this list the model cannot cite evidence at all: the MEM-08 live run showed a real model
- * guessing `evidence: [1]` on every attempt and being rejected every time (finding F-1).
- * Best-effort: a scan failure yields no hint, never a failed tool call.
- */
 async function recentUserEntryIds(
   committer: Committer,
   conversationId: ConversationId,
@@ -94,7 +73,6 @@ function evidenceHint(ids: readonly EntryId[]): string {
   return `recent user entries (newest last): ${ids.join(", ")}`;
 }
 
-/** Working tools bound to the calling conversation; no parameter can select another one. */
 export function workingTools(): ToolRegistration[] {
   const read = defineTool({
     name: "working_read",
@@ -127,8 +105,6 @@ export function workingTools(): ToolRegistration[] {
       try {
         const receipt = await applyWorkingUpdate(api as unknown as Committer, {
           conversationId: api.conversationId,
-          // One native call is one durable tool task, so its id is the idempotency key: stable across
-          // retries and restarts, unique per call, and inside the identifier charset.
           operationId: `tool:${api.taskId}`,
           expectedRevision: args.expectedRevision,
           evidence: args.evidence,
@@ -145,13 +121,9 @@ export function workingTools(): ToolRegistration[] {
           details: { operationId: receipt.operationId, changed: receipt.changed },
         };
       } catch (error) {
-        // Only a business rejection is correctable. A storage or Session failure is not the model's to
-        // fix: rethrow it so the call fails visibly instead of looking like a rejected argument.
         if (!(error instanceof MemoryError)) throw error;
         let text = `${error.code}: ${error.message}`;
         if (error.code === "missing-evidence") {
-          // The rejection alone leaves the model nothing to correct with: it cannot see entry
-          // ids in its transcript. Name real citable ids so the retry can succeed (F-1).
           const ids = await recentUserEntryIds(api as unknown as Committer, api.conversationId, context);
           if (ids.length > 0) {
             text += `\nEvidence must cite entries committed in this conversation. ${evidenceHint(ids)}. Retry with one of these ids.`;
@@ -169,7 +141,6 @@ export function workingTools(): ToolRegistration[] {
   return [read, update];
 }
 
-/** The extension registered by the application composition root. */
 export function createWorkingExtension() {
   return defineExtension({ name: "working-memory", tools: workingTools() });
 }

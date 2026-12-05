@@ -1,5 +1,15 @@
 import { isIP } from "node:net";
-import { parseStrictJson } from "./strict-json.js";
+import {
+  checkedTimeout,
+  hasUnpairedSurrogate,
+  isRecord,
+  postProviderJson,
+  providerText,
+  requireApiKey,
+  upstreamStatus,
+  UpstreamError,
+  type UpstreamErrors,
+} from "./web-http-shared.js";
 
 const DEEPSEEK_FETCH_URL = "https://api.deepseek.com/v1/tools/fetch";
 const MAX_URL_CHARS = 8_192;
@@ -47,15 +57,10 @@ export type WebFetchFailure = {
   };
 };
 
-export class WebFetchError extends Error {
-  readonly code: WebFetchErrorCode;
-  readonly retryable: boolean;
-
+export class WebFetchError extends UpstreamError<WebFetchErrorCode> {
   constructor(code: WebFetchErrorCode, message: string, retryable = false) {
-    super(message);
+    super(code, message, retryable);
     this.name = "WebFetchError";
-    this.code = code;
-    this.retryable = retryable;
   }
 
   failure(): WebFetchFailure {
@@ -68,8 +73,29 @@ type WebFetchOptions = {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly fetch?: typeof fetch;
-  /** Tests replace the provider endpoint without making it a deployment setting. */
   readonly endpoint?: string;
+};
+
+const invalidInput = (message: string) => new WebFetchError("INVALID_ARGUMENT", message);
+
+const errors: UpstreamErrors<WebFetchError> = {
+  isOwn: (error): error is WebFetchError => error instanceof WebFetchError,
+  cancelled: () => new WebFetchError("CANCELLED", "Web fetch was cancelled."),
+  timeout: () => new WebFetchError("TIMEOUT", "Web fetch timed out.", true),
+  unreachable: () => new WebFetchError("NETWORK_ERROR", "Web fetch could not reach the provider.", true),
+  unreadable: () => new WebFetchError("NETWORK_ERROR", "Web fetch response could not be read.", true),
+  tooLarge: () => new WebFetchError("RESULT_TOO_LARGE", "Web fetch response exceeds the size limit."),
+  protocol: () => new WebFetchError("UPSTREAM_PROTOCOL_ERROR", "Web fetch provider returned an invalid response."),
+  http: (status) => upstreamStatus(
+    status,
+    (code, message, retryable) => new WebFetchError(code as WebFetchErrorCode, message, retryable),
+    "Web fetch",
+    (code) => code === 403
+      ? new WebFetchError("FETCH_BLOCKED", "Web fetch was blocked by the provider safety policy.")
+      : code === 404
+        ? new WebFetchError("CONTENT_UNAVAILABLE", "The page did not provide fetchable content.")
+        : undefined,
+  ),
 };
 
 export function parseWebFetchInput(value: unknown): Required<WebFetchInput> {
@@ -105,102 +131,30 @@ export function parseWebFetchInput(value: unknown): Required<WebFetchInput> {
 
 export async function fetchWeb(input: unknown, options: WebFetchOptions = {}): Promise<WebFetchOutput> {
   const parsed = parseWebFetchInput(input);
-  const apiKey = options.apiKey?.trim();
-  if (!apiKey) throw new WebFetchError("PROVIDER_AUTH_FAILED", "Web fetch credentials are not configured.");
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300_000) {
-    throw new WebFetchError("INVALID_ARGUMENT", "Web fetch timeout is invalid.");
-  }
-
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  const signal = options.signal === undefined ? deadline.signal : AbortSignal.any([options.signal, deadline.signal]);
-  try {
-    let response: Response;
-    try {
-      response = await (options.fetch ?? fetch)(options.endpoint ?? DEEPSEEK_FETCH_URL, {
-        method: "POST",
-        redirect: "manual",
-        headers: {
-          accept: "application/json",
-          authorization: `Bearer ${apiKey}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ url: parsed.url }),
-        signal,
-      });
-    } catch (error) {
-      if (options.signal?.aborted) throw cancelled();
-      if (deadline.signal.aborted) throw timeout();
-      if (error instanceof WebFetchError) throw error;
-      throw new WebFetchError("NETWORK_ERROR", "Web fetch could not reach the provider.", true);
-    }
-
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      throw httpError(response.status);
-    }
-    const raw = await readBoundedJson(response, signal).catch((error: unknown) => {
-      if (options.signal?.aborted) throw cancelled();
-      if (deadline.signal.aborted) throw timeout();
-      throw error;
-    });
-    return normalizeResponse(raw, parsed.url);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function readBoundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
-  const length = response.headers.get("content-length");
-  if (length !== null && Number(length) > MAX_RESPONSE_BYTES) {
-    await response.body?.cancel().catch(() => {});
-    throw new WebFetchError("RESULT_TOO_LARGE", "Web fetch response exceeds the size limit.");
-  }
-  if (response.body === null) throw protocolError();
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-  try {
-    while (true) {
-      signal.throwIfAborted();
-      const { value, done } = await reader.read();
-      if (done) break;
-      received += value.byteLength;
-      if (received > MAX_RESPONSE_BYTES) {
-        await reader.cancel().catch(() => {});
-        throw new WebFetchError("RESULT_TOO_LARGE", "Web fetch response exceeds the size limit.");
-      }
-      chunks.push(value);
-    }
-  } catch (error) {
-    if (error instanceof WebFetchError) throw error;
-    if (signal.aborted) throw signal.reason;
-    throw new WebFetchError("NETWORK_ERROR", "Web fetch response could not be read.", true);
-  }
-  const bytes = new Uint8Array(received);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    return parseStrictJson(bytes, MAX_RESPONSE_BYTES);
-  } catch {
-    throw protocolError();
-  }
+  const apiKey = requireApiKey(options.apiKey, () => new WebFetchError("PROVIDER_AUTH_FAILED", "Web fetch credentials are not configured."));
+  const timeoutMs = checkedTimeout(options.timeoutMs, DEFAULT_TIMEOUT_MS, () => new WebFetchError("INVALID_ARGUMENT", "Web fetch timeout is invalid."));
+  const raw = await postProviderJson(errors, {
+    endpoint: options.endpoint ?? DEEPSEEK_FETCH_URL,
+    apiKey,
+    body: { url: parsed.url },
+    timeoutMs,
+    maxResponseBytes: MAX_RESPONSE_BYTES,
+    signal: options.signal,
+    fetch: options.fetch,
+  });
+  return normalizeResponse(raw, parsed.url);
 }
 
 function normalizeResponse(value: unknown, url: string): WebFetchOutput {
   if (!isRecord(value) || typeof value.title !== "string" || typeof value.content !== "string"
     || hasUnpairedSurrogate(value.title) || hasUnpairedSurrogate(value.content)
-    || [...value.title].length > MAX_TITLE_CHARS) throw protocolError();
-  const title = value.title.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+    || [...value.title].length > MAX_TITLE_CHARS) throw errors.protocol();
+  const title = providerText(value.title);
   const content = value.content
     .replace(/\r\n?/g, "\n")
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ")
     .trim();
-  if (!content) throw protocolError();
+  if (title === undefined || !content) throw errors.protocol();
   const full: WebFetchOutput = { ok: true, provider: "deepseek", url, title, content, truncated: false };
   if (Buffer.byteLength(JSON.stringify(full)) <= MAX_OUTPUT_BYTES) return full;
 
@@ -216,46 +170,4 @@ function normalizeResponse(value: unknown, url: string): WebFetchOutput {
     remaining -= bytes;
   }
   return { ...bounded, content: excerpt.trimEnd() };
-}
-
-function httpError(status: number): WebFetchError {
-  if (status === 400 || status === 413) return new WebFetchError("UPSTREAM_REQUEST_REJECTED", "Web fetch request was rejected.");
-  if (status === 401) return new WebFetchError("PROVIDER_AUTH_FAILED", "Web fetch authentication failed.");
-  if (status === 402) return new WebFetchError("PROVIDER_BALANCE_REQUIRED", "Web fetch account balance is insufficient.");
-  if (status === 403) return new WebFetchError("FETCH_BLOCKED", "Web fetch was blocked by the provider safety policy.");
-  if (status === 404) return new WebFetchError("CONTENT_UNAVAILABLE", "The page did not provide fetchable content.");
-  if (status === 429) return new WebFetchError("RATE_LIMITED", "Web fetch rate limit exceeded.", true);
-  if (status === 408 || status >= 500) return new WebFetchError("PROVIDER_UNAVAILABLE", "Web fetch provider is temporarily unavailable.", true);
-  return new WebFetchError("UPSTREAM_HTTP_ERROR", "Web fetch provider returned an unexpected status.");
-}
-
-function invalidInput(message: string): WebFetchError {
-  return new WebFetchError("INVALID_ARGUMENT", message);
-}
-
-function protocolError(): WebFetchError {
-  return new WebFetchError("UPSTREAM_PROTOCOL_ERROR", "Web fetch provider returned an invalid response.");
-}
-
-function timeout(): WebFetchError {
-  return new WebFetchError("TIMEOUT", "Web fetch timed out.", true);
-}
-
-function cancelled(): WebFetchError {
-  return new WebFetchError("CANCELLED", "Web fetch was cancelled.");
-}
-
-function hasUnpairedSurrogate(value: string): boolean {
-  for (let index = 0; index < value.length; index++) {
-    const unit = value.charCodeAt(index);
-    if (unit >= 0xd800 && unit <= 0xdbff) {
-      const next = value.charCodeAt(++index);
-      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
-    } else if (unit >= 0xdc00 && unit <= 0xdfff) return true;
-  }
-  return false;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

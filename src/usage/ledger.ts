@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { stmtCache, STORE_PRAGMAS, type PreparedStatement } from "../sqlite.js";
 
 export type UsageSource = "main" | "subagent" | "dreaming" | "routine" | "compaction";
 export type UsageRange = "1d" | "7d" | "30d";
@@ -18,7 +19,6 @@ export type UsageRecordInput = {
   readonly cacheWriteTokens: number;
   readonly reasoningTokens?: number;
   readonly totalTokens?: number;
-  /** Upstream / catalog USD estimate; omit or pass null/0 if unavailable. */
   readonly costUsd?: number | null;
   readonly stopReason?: string;
   readonly durationMs?: number;
@@ -131,11 +131,8 @@ export type DailyBudgetCrossedEvent = {
 };
 
 export type UsageLedgerOptions = {
-  /** SQLite path (or `:memory:` for unit tests). */
   readonly dbPath: string;
-  /** IANA timezone for local calendar day bucketing. Defaults to UTC. */
   readonly timezone?: string;
-  /** Fired at most once per local calendar day when today's total crosses dailyTokenBudget. */
   readonly onDailyBudgetCrossed?: (event: DailyBudgetCrossedEvent) => void;
 };
 
@@ -161,19 +158,62 @@ const BUDGET_KEY = "daily_token_budget";
 const LAST_ALERT_DATE_KEY = "last_alert_date";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+const USAGE_AGG = `
+  COUNT(*) AS calls,
+  COALESCE(SUM(input_tokens), 0) AS input,
+  COALESCE(SUM(output_tokens), 0) AS output,
+  COALESCE(SUM(cache_read_tokens), 0) AS cacheRead,
+  COALESCE(SUM(cache_write_tokens), 0) AS cacheWrite,
+  COALESCE(SUM(reasoning_tokens), 0) AS reasoning,
+  COALESCE(SUM(total_tokens), 0) AS total,
+  COALESCE(SUM(CASE WHEN cost_usd > 0 THEN cost_usd ELSE 0 END), 0) AS cost,
+  MAX(CASE WHEN cost_usd > 0 THEN 1 ELSE 0 END) AS hasCost`;
+
+type UsageAggRow = {
+  readonly calls: number;
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly reasoning: number;
+  readonly total: number;
+  readonly cost: number;
+  readonly hasCost: number | null;
+};
+
+type TrendScanRow = {
+  readonly timestamp: number;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cache_read_tokens: number;
+  readonly cache_write_tokens: number;
+  readonly total_tokens: number;
+  readonly cost_usd: number | null;
+};
+
 function nonNegInt(value: number | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return 0;
   return Math.trunc(value);
 }
 
+const dateFormatCache = new Map<string, Intl.DateTimeFormat>();
+
+function dateFormat(timezone: string, kind: "date" | "hour"): Intl.DateTimeFormat {
+  const key = `${kind}${timezone}`;
+  let fmt = dateFormatCache.get(key);
+  if (fmt === undefined) {
+    fmt = kind === "date"
+      ? new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" })
+      : new Intl.DateTimeFormat("en-GB", { timeZone: timezone, hour: "2-digit", hour12: false });
+    if (dateFormatCache.size > 64) dateFormatCache.clear();
+    dateFormatCache.set(key, fmt);
+  }
+  return fmt;
+}
+
 function formatLocalDate(timestamp: number, timezone: string): string {
   try {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: timezone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).formatToParts(new Date(timestamp));
+    const parts = dateFormat(timezone, "date").formatToParts(new Date(timestamp));
     const y = parts.find((p) => p.type === "year")?.value ?? "1970";
     const m = parts.find((p) => p.type === "month")?.value ?? "01";
     const d = parts.find((p) => p.type === "day")?.value ?? "01";
@@ -185,11 +225,7 @@ function formatLocalDate(timestamp: number, timezone: string): string {
 
 function localHourOf(timestamp: number, timezone: string): number {
   try {
-    const parts = new Intl.DateTimeFormat("en-GB", {
-      timeZone: timezone,
-      hour: "2-digit",
-      hour12: false,
-    }).formatToParts(new Date(timestamp));
+    const parts = dateFormat(timezone, "hour").formatToParts(new Date(timestamp));
     const h = Number(parts.find((p) => p.type === "hour")?.value ?? "0");
     return Number.isFinite(h) ? h % 24 : 0;
   } catch {
@@ -203,16 +239,13 @@ function computeCacheHitRate(input: number, cacheRead: number, cacheWrite: numbe
   return Math.round((cacheRead / denom) * 1000) / 1000;
 }
 
-/**
- * Standalone durable token usage ledger (ADR-0007).
- *
- * Captures every model call across all execution sources (main, subagent, dreaming, routine,
- * compaction) so disposable sub-agent SQLite stores can be unlinked without losing usage history.
- */
 export class UsageLedger {
   private readonly db: DatabaseSync;
   private readonly timezone: string;
   private readonly onDailyBudgetCrossed: ((event: DailyBudgetCrossedEvent) => void) | undefined;
+  private readonly settings = new Map<string, string | null>();
+  private readonly dateSums = new Map<string, number>();
+  private readonly summaryCache = new Map<string, UsageSummaryResponse>();
   private lastMainContext: {
     usedTokens: number;
     provider: string;
@@ -231,6 +264,7 @@ export class UsageLedger {
       mkdirSync(dirname(options.dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(options.dbPath);
+    this.stmt = stmtCache(this.db);
     this.timezone = options.timezone ?? "UTC";
     this.onDailyBudgetCrossed = options.onDailyBudgetCrossed;
     this.initSchema();
@@ -238,8 +272,7 @@ export class UsageLedger {
   }
 
   private initSchema(): void {
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
+    this.db.exec(`${STORE_PRAGMAS}
       CREATE TABLE IF NOT EXISTS usage_records (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         timestamp INTEGER NOT NULL,
@@ -302,23 +335,29 @@ export class UsageLedger {
     }
   }
 
+  private readonly stmt: (sql: string) => PreparedStatement;
+
   private getSetting(key: string): string | null {
-    const row = this.db.prepare("SELECT value FROM usage_settings WHERE key = ?").get(key) as { value: string } | undefined;
-    return row?.value ?? null;
+    const cached = this.settings.get(key);
+    if (cached !== undefined) return cached;
+    const row = this.stmt("SELECT value FROM usage_settings WHERE key = ?").get(key) as { value: string } | undefined;
+    const value = row?.value ?? null;
+    this.settings.set(key, value);
+    return value;
   }
 
   private setSetting(key: string, value: string | null): void {
     if (value === null) {
-      this.db.prepare("DELETE FROM usage_settings WHERE key = ?").run(key);
+      this.stmt("DELETE FROM usage_settings WHERE key = ?").run(key);
     } else {
-      this.db.prepare(`
+      this.stmt(`
         INSERT INTO usage_settings (key, value) VALUES (?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value
       `).run(key, value);
     }
+    this.settings.set(key, value);
   }
 
-  /** Record one completed LLM generation and evaluate optional daily budget threshold. */
   record(input: UsageRecordInput): { readonly crossedDailyBudget?: DailyBudgetCrossedEvent } {
     if (this.closed) return {};
     const timestamp = input.timestamp ?? Date.now();
@@ -335,7 +374,8 @@ export class UsageLedger {
         ? input.costUsd
         : null;
 
-    this.db.prepare(`
+    const cachedPrior = this.dateSums.get(localDate);
+    this.stmt(`
       INSERT INTO usage_records (
         timestamp, local_date, source, conversation_id, subagent_id,
         provider, model_id, input_tokens, output_tokens, cache_read_tokens,
@@ -359,6 +399,8 @@ export class UsageLedger {
       input.stopReason ?? null,
       input.durationMs !== undefined && Number.isFinite(input.durationMs) ? Math.trunc(input.durationMs) : null,
     );
+    if (cachedPrior !== undefined) this.dateSums.set(localDate, cachedPrior + totalTokens);
+    this.summaryCache.clear();
 
     if (input.source === "main" && totalTokens > 0) {
       this.lastMainContext = {
@@ -374,8 +416,10 @@ export class UsageLedger {
       };
     }
 
-    const budget = this.getBudgetSettings().dailyTokenBudget;
-    if (budget !== null && budget > 0) {
+    const rawBudget = this.getSetting(BUDGET_KEY);
+    const parsed = rawBudget !== null ? Number(rawBudget) : null;
+    const budget = parsed !== null && Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+    if (budget !== null) {
       const todayTokens = this.sumTokensForDate(localDate);
       const lastAlertDate = this.getSetting(LAST_ALERT_DATE_KEY);
       if (todayTokens >= budget && lastAlertDate !== localDate) {
@@ -394,12 +438,20 @@ export class UsageLedger {
   }
 
   private sumTokensForDate(localDate: string): number {
-    const row = this.db.prepare(`
+    const cached = this.dateSums.get(localDate);
+    if (cached !== undefined) return cached;
+    const row = this.stmt(`
       SELECT COALESCE(SUM(total_tokens), 0) AS total
       FROM usage_records
       WHERE local_date = ?
     `).get(localDate) as { total: number } | undefined;
-    return row?.total ?? 0;
+    const total = row?.total ?? 0;
+    if (this.dateSums.size >= 64) {
+      const oldest = this.dateSums.keys().next().value;
+      if (oldest !== undefined) this.dateSums.delete(oldest);
+    }
+    this.dateSums.set(localDate, total);
+    return total;
   }
 
   getBudgetSettings(now = Date.now()): UsageBudgetState {
@@ -420,6 +472,7 @@ export class UsageLedger {
     } else {
       this.setSetting(BUDGET_KEY, String(Math.trunc(tokens)));
     }
+    this.summaryCache.clear();
     return this.getBudgetSettings(now);
   }
 
@@ -435,111 +488,62 @@ export class UsageLedger {
   ): UsageSummaryResponse {
     const now = options.now ?? Date.now();
     const todayDate = formatLocalDate(now, this.timezone);
+    const cacheKey = options.now === undefined
+      ? [
+          range,
+          todayDate,
+          options.model?.trim() ?? "",
+          options.source ?? "",
+          options.activeModel?.provider ?? "",
+          options.activeModel?.modelId ?? "",
+          options.activeModel?.contextWindow ?? "",
+        ].join("|")
+      : undefined;
+    if (cacheKey !== undefined) {
+      const cached = this.summaryCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+    }
     const days = range === "1d" ? 1 : range === "7d" ? 7 : 30;
     const sinceTs = now - days * DAY_MS;
 
-    const rawRows = (
-      range === "1d"
-        ? this.db.prepare(`
-            SELECT id, timestamp, local_date, source, subagent_id, provider, model_id,
-                   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                   reasoning_tokens, total_tokens, cost_usd, duration_ms
-            FROM usage_records
-            WHERE local_date = ?
-            ORDER BY timestamp ASC, id ASC
-          `).all(todayDate)
-        : this.db.prepare(`
-            SELECT id, timestamp, local_date, source, subagent_id, provider, model_id,
-                   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                   reasoning_tokens, total_tokens, cost_usd, duration_ms
-            FROM usage_records
-            WHERE timestamp >= ?
-            ORDER BY timestamp ASC, id ASC
-          `).all(sinceTs)
-    ) as UsageRow[];
+    const rangeWhere = range === "1d" ? "local_date = ?" : "timestamp >= ?";
+    const rangeParam: string | number = range === "1d" ? todayDate : sinceTs;
 
-    const availableModelMap = new Map<string, { readonly provider: string; readonly modelId: string }>();
-    for (const row of rawRows) {
-      const key = `${row.provider}/${row.model_id}`;
-      if (!availableModelMap.has(key)) {
-        availableModelMap.set(key, { provider: row.provider, modelId: row.model_id });
-      }
-    }
-    const availableModels = [...availableModelMap.values()];
+    const availableModels = (this.stmt(`
+      SELECT provider, model_id, MIN(id) AS seq
+      FROM usage_records WHERE ${rangeWhere}
+      GROUP BY provider, model_id ORDER BY seq
+    `).all(rangeParam) as { provider: string; model_id: string }[])
+      .map((row) => ({ provider: row.provider, modelId: row.model_id }));
 
     const modelFilter = options.model?.trim() || undefined;
     const sourceFilter = options.source;
-    const rows = rawRows.filter((row) => {
-      if (sourceFilter !== undefined && row.source !== sourceFilter) return false;
-      if (modelFilter !== undefined && row.model_id !== modelFilter && `${row.provider}/${row.model_id}` !== modelFilter) {
-        return false;
-      }
-      return true;
-    });
-
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadTokens = 0;
-    let cacheWriteTokens = 0;
-    let reasoningTokens = 0;
-    let totalTokens = 0;
-    let costSum = 0;
-    let hasCost = false;
-
-    const sourceMap = new Map<UsageSource, {
-      calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; total: number; cost: number; hasCost: boolean;
-    }>();
-    const modelMap = new Map<string, {
-      provider: string; modelId: string; calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; total: number; cost: number; hasCost: boolean;
-    }>();
-
-    for (const row of rows) {
-      inputTokens += row.input_tokens;
-      outputTokens += row.output_tokens;
-      cacheReadTokens += row.cache_read_tokens;
-      cacheWriteTokens += row.cache_write_tokens;
-      reasoningTokens += row.reasoning_tokens;
-      totalTokens += row.total_tokens;
-      if (row.cost_usd !== null && row.cost_usd > 0) {
-        costSum += row.cost_usd;
-        hasCost = true;
-      }
-
-      const src = sourceMap.get(row.source) ?? { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, cost: 0, hasCost: false };
-      src.calls += 1;
-      src.input += row.input_tokens;
-      src.output += row.output_tokens;
-      src.cacheRead += row.cache_read_tokens;
-      src.cacheWrite += row.cache_write_tokens;
-      src.total += row.total_tokens;
-      if (row.cost_usd !== null && row.cost_usd > 0) {
-        src.cost += row.cost_usd;
-        src.hasCost = true;
-      }
-      sourceMap.set(row.source, src);
-
-      const mKey = `${row.provider}/${row.model_id}`;
-      const mdl = modelMap.get(mKey) ?? {
-        provider: row.provider, modelId: row.model_id, calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, cost: 0, hasCost: false,
-      };
-      mdl.calls += 1;
-      mdl.input += row.input_tokens;
-      mdl.output += row.output_tokens;
-      mdl.cacheRead += row.cache_read_tokens;
-      mdl.cacheWrite += row.cache_write_tokens;
-      mdl.total += row.total_tokens;
-      if (row.cost_usd !== null && row.cost_usd > 0) {
-        mdl.cost += row.cost_usd;
-        mdl.hasCost = true;
-      }
-      modelMap.set(mKey, mdl);
+    const whereParts = [rangeWhere];
+    const params: (string | number)[] = [rangeParam];
+    if (sourceFilter !== undefined) {
+      whereParts.push("source = ?");
+      params.push(sourceFilter);
     }
+    if (modelFilter !== undefined) {
+      whereParts.push("(model_id = ? OR provider || '/' || model_id = ?)");
+      params.push(modelFilter, modelFilter);
+    }
+    const where = whereParts.join(" AND ");
 
-    const trend = this.buildTrend(range, rows, now);
+    const totals = this.stmt(`SELECT ${USAGE_AGG} FROM usage_records WHERE ${where}`)
+      .get(...params) as UsageAggRow;
+    const totalTokens = totals.total;
+    const inputTokens = totals.input;
+    const outputTokens = totals.output;
+    const cacheReadTokens = totals.cacheRead;
+    const cacheWriteTokens = totals.cacheWrite;
 
-    const bySource: UsageBySourceItem[] = [...sourceMap.entries()]
-      .map(([source, agg]) => ({
-        source,
+    const bySource: UsageBySourceItem[] = (this.stmt(`
+      SELECT source, ${USAGE_AGG}, MIN(id) AS seq
+      FROM usage_records WHERE ${where} GROUP BY source ORDER BY seq
+    `).all(...params) as (UsageAggRow & { source: UsageSource })[])
+      .map((agg) => ({
+        source: agg.source,
         calls: agg.calls,
         inputTokens: agg.input,
         outputTokens: agg.output,
@@ -547,14 +551,17 @@ export class UsageLedger {
         cacheWriteTokens: agg.cacheWrite,
         totalTokens: agg.total,
         share: totalTokens > 0 ? Math.round((agg.total / totalTokens) * 1000) / 1000 : 0,
-        costUsd: agg.hasCost ? Math.round(agg.cost * 10000) / 10000 : null,
+        costUsd: agg.hasCost === 1 ? Math.round(agg.cost * 10000) / 10000 : null,
       }))
       .sort((a, b) => b.totalTokens - a.totalTokens);
 
-    const byModel: UsageByModelItem[] = [...modelMap.values()]
+    const byModel: UsageByModelItem[] = (this.stmt(`
+      SELECT provider, model_id, ${USAGE_AGG}, MIN(id) AS seq
+      FROM usage_records WHERE ${where} GROUP BY provider, model_id ORDER BY seq
+    `).all(...params) as (UsageAggRow & { provider: string; model_id: string })[])
       .map((agg) => ({
         provider: agg.provider,
-        modelId: agg.modelId,
+        modelId: agg.model_id,
         calls: agg.calls,
         inputTokens: agg.input,
         outputTokens: agg.output,
@@ -562,13 +569,19 @@ export class UsageLedger {
         cacheHitRate: computeCacheHitRate(agg.input, agg.cacheRead, agg.cacheWrite),
         totalTokens: agg.total,
         share: totalTokens > 0 ? Math.round((agg.total / totalTokens) * 1000) / 1000 : 0,
-        costUsd: agg.hasCost ? Math.round(agg.cost * 10000) / 10000 : null,
+        costUsd: agg.hasCost === 1 ? Math.round(agg.cost * 10000) / 10000 : null,
       }))
       .sort((a, b) => b.totalTokens - a.totalTokens);
 
-    const recentCalls: UsageCallItem[] = [...rows]
-      .reverse()
-      .slice(0, 20)
+    const trend = this.buildTrend(range, where, params, now);
+
+    const recentCalls: UsageCallItem[] = (this.stmt(`
+      SELECT id, timestamp, source, subagent_id, provider, model_id,
+             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+             reasoning_tokens, total_tokens, cost_usd, duration_ms
+      FROM usage_records WHERE ${where}
+      ORDER BY timestamp DESC, id DESC LIMIT 20
+    `).all(...params) as UsageRow[])
       .map((row) => ({
         id: row.id,
         timestamp: row.timestamp,
@@ -599,7 +612,7 @@ export class UsageLedger {
       ? Math.min(1, Math.round((usedTokens / contextWindow) * 1000) / 1000)
       : null;
 
-    return {
+    const response: UsageSummaryResponse = {
       range,
       timezone: this.timezone,
       contextOccupancy: {
@@ -616,15 +629,15 @@ export class UsageLedger {
         reasoningTokens: ctx?.reasoningTokens ?? 0,
       },
       totals: {
-        calls: rows.length,
+        calls: totals.calls,
         inputTokens,
         outputTokens,
         cacheReadTokens,
         cacheWriteTokens,
-        reasoningTokens,
+        reasoningTokens: totals.reasoning,
         totalTokens,
         cacheHitRate: computeCacheHitRate(inputTokens, cacheReadTokens, cacheWriteTokens),
-        costUsd: hasCost ? Math.round(costSum * 10000) / 10000 : null,
+        costUsd: totals.hasCost === 1 ? Math.round(totals.cost * 10000) / 10000 : null,
       },
       trend,
       bySource,
@@ -633,11 +646,28 @@ export class UsageLedger {
       recentCalls,
       budget: this.getBudgetSettings(now),
     };
+    if (cacheKey !== undefined) {
+      if (this.summaryCache.size >= 32) {
+        const oldest = this.summaryCache.keys().next().value;
+        if (oldest !== undefined) this.summaryCache.delete(oldest);
+      }
+      Object.freeze(response.trend);
+      Object.freeze(response.bySource);
+      Object.freeze(response.byModel);
+      Object.freeze(response.availableModels);
+      Object.freeze(response.recentCalls);
+      this.summaryCache.set(cacheKey, Object.freeze(response));
+    }
+    return response;
   }
 
-  private buildTrend(range: UsageRange, rows: readonly UsageRow[], now: number): UsageTrendPoint[] {
+  private buildTrend(range: UsageRange, where: string, params: readonly (string | number)[], now: number): UsageTrendPoint[] {
     if (range === "1d") {
-      // 8 three-hour buckets across the local day: 00h, 03h, 06h, 09h, 12h, 15h, 18h, 21h
+      const rows = this.stmt(`
+        SELECT timestamp, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+               total_tokens, cost_usd
+        FROM usage_records WHERE ${where} ORDER BY timestamp ASC, id ASC
+      `).all(...params) as TrendScanRow[];
       const buckets = Array.from({ length: 8 }, (_, idx) => {
         const hour = String(idx * 3).padStart(2, "0");
         return {
@@ -687,17 +717,20 @@ export class UsageLedger {
         bucketList.push(entry);
         byDate.set(dateStr, entry);
       }
+      const rows = this.stmt(`
+        SELECT local_date, ${USAGE_AGG} FROM usage_records WHERE ${where} GROUP BY local_date
+      `).all(...params) as (UsageAggRow & { local_date: string })[];
       for (const row of rows) {
         const b = byDate.get(row.local_date);
         if (!b) continue;
-        b.calls += 1;
-        b.inputTokens += row.input_tokens;
-        b.outputTokens += row.output_tokens;
-        b.cacheReadTokens += row.cache_read_tokens;
-        b.cacheWriteTokens += row.cache_write_tokens;
-        b.totalTokens += row.total_tokens;
-        if (row.cost_usd !== null && row.cost_usd > 0) {
-          b.cost += row.cost_usd;
+        b.calls += row.calls;
+        b.inputTokens += row.input;
+        b.outputTokens += row.output;
+        b.cacheReadTokens += row.cacheRead;
+        b.cacheWriteTokens += row.cacheWrite;
+        b.totalTokens += row.total;
+        if (row.hasCost === 1) {
+          b.cost += row.cost;
           b.hasCost = true;
         }
       }
@@ -707,7 +740,6 @@ export class UsageLedger {
       }));
     }
 
-    // 30d: 6 five-day buckets
     const buckets = Array.from({ length: 6 }, (_, idx) => {
       const startDayOffset = (5 - idx) * 5 + 4;
       const endDayOffset = (5 - idx) * 5;
@@ -716,8 +748,6 @@ export class UsageLedger {
       return {
         key: `${startDate}..${endDate}`,
         label: idx === 5 ? "近5日" : endDate.slice(5).replace("-", "/"),
-        startTs: now - (startDayOffset + 1) * DAY_MS,
-        endTs: now - endDayOffset * DAY_MS + DAY_MS,
         calls: 0,
         inputTokens: 0,
         outputTokens: 0,
@@ -728,35 +758,39 @@ export class UsageLedger {
         hasCost: false,
       };
     });
-    for (const row of rows) {
-      const ageDays = Math.max(0, Math.floor((now - row.timestamp) / DAY_MS));
-      const idx = Math.max(0, Math.min(5, 5 - Math.floor(ageDays / 5)));
+    const ageRows = this.stmt(`
+      SELECT MAX(0, CAST((? - timestamp) / ${DAY_MS} AS INTEGER)) AS age, ${USAGE_AGG}
+      FROM usage_records WHERE ${where} GROUP BY age
+    `).all(now, ...params) as (UsageAggRow & { age: number })[];
+    for (const row of ageRows) {
+      const idx = Math.max(0, Math.min(5, 5 - Math.floor(row.age / 5)));
       const b = buckets[idx]!;
-      b.calls += 1;
-      b.inputTokens += row.input_tokens;
-      b.outputTokens += row.output_tokens;
-      b.cacheReadTokens += row.cache_read_tokens;
-      b.cacheWriteTokens += row.cache_write_tokens;
-      b.totalTokens += row.total_tokens;
-      if (row.cost_usd !== null && row.cost_usd > 0) {
-        b.cost += row.cost_usd;
+      b.calls += row.calls;
+      b.inputTokens += row.input;
+      b.outputTokens += row.output;
+      b.cacheReadTokens += row.cacheRead;
+      b.cacheWriteTokens += row.cacheWrite;
+      b.totalTokens += row.total;
+      if (row.hasCost === 1) {
+        b.cost += row.cost;
         b.hasCost = true;
       }
     }
-    return buckets.map(({ startTs: _s, endTs: _e, cost, hasCost, ...rest }) => ({
+    return buckets.map(({ cost, hasCost, ...rest }) => ({
       ...rest,
       costUsd: hasCost ? Math.round(cost * 10000) / 10000 : null,
     }));
   }
 
-  /** Clear the cached main-conversation context occupancy (e.g. after an explicit context reset). */
   resetMainContext(): void {
     this.lastMainContext = null;
+    this.summaryCache.clear();
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.summaryCache.clear();
     this.db.close();
   }
 }

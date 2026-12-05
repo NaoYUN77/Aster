@@ -2,10 +2,15 @@ import type { SubagentManager } from "../subagents/index.js";
 import { localDateKey, localParts, minutesOfDay, timeOfDayParts } from "../routines/time.js";
 import type { OutboxRow, WatchTriageAction, WatcherRow } from "./protocol.js";
 
-export const DEFAULT_WATCH_TIMEZONE = "Asia/Shanghai";
-export const DEFAULT_WATCH_QUIET_HOURS = "23:00-08:00";
-export const DEFAULT_WATCH_DIGEST_TIME = "08:30";
-export const DEFAULT_WATCH_TRIAGE_TIMEOUT_MS = 45_000;
+export {
+  DEFAULT_WATCH_DIGEST_TIME,
+  DEFAULT_WATCH_QUIET_HOURS,
+  DEFAULT_WATCH_TIMEZONE,
+  DEFAULT_WATCH_TRIAGE_TIMEOUT_MS,
+} from "./protocol.js";
+import {
+  DEFAULT_WATCH_TRIAGE_TIMEOUT_MS,
+} from "./protocol.js";
 
 export type WatchTriageItem = {
   readonly outboxId: number;
@@ -50,7 +55,6 @@ export type QuietHoursWindow = {
   readonly endMin: number;
 };
 
-/** Parse `HH:MM-HH:MM` into minute offsets; returns `null` when disabled or empty. */
 export function parseQuietHours(spec: string | null | undefined): QuietHoursWindow | null {
   if (spec === null || spec === undefined) return null;
   const trimmed = spec.trim();
@@ -68,7 +72,6 @@ export function parseQuietHours(spec: string | null | undefined): QuietHoursWind
   }
 }
 
-/** True when `now` falls inside the configured local quiet-hours window (supports overnight ranges). */
 export function isInQuietHours(
   now: Date,
   timezone: string,
@@ -81,11 +84,9 @@ export function isInQuietHours(
   if (window.startMin < window.endMin) {
     return nowMin >= window.startMin && nowMin < window.endMin;
   }
-  // Overnight range, e.g. 23:00-08:00
   return nowMin >= window.startMin || nowMin < window.endMin;
 }
 
-/** True once per local day after `digestTime` has been reached and today's digest hasn't run yet. */
 export function isDigestDue(
   now: Date,
   timezone: string,
@@ -100,7 +101,6 @@ export function isDigestDue(
   return { due: nowMin >= targetMin, dateKey };
 }
 
-/** Parse optional `WATCH_TRIAGE_MODEL` (`provider:modelId`, `provider/modelId`, or bare `modelId`). */
 export function resolveTriageModelRef(
   raw: string | undefined,
   defaultProvider: string | undefined,
@@ -135,7 +135,6 @@ function escapeFence(text: string, tag: string): string {
 
 function extractJsonArray(raw: string): unknown {
   const trimmed = raw.trim();
-  // Strip optional fenced ```json ... ``` blocks
   const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
   const candidate = fenceMatch ? fenceMatch[1]!.trim() : trimmed;
   try {
@@ -150,7 +149,6 @@ function extractJsonArray(raw: string): unknown {
   }
 }
 
-/** Validate and normalize Sub-agent JSON triage decisions against the expected outbox batch. */
 export function parseTriageDecisions(
   rawText: string,
   items: readonly WatchTriageItem[],
@@ -195,7 +193,6 @@ export function parseTriageDecisions(
   return ordered;
 }
 
-/** Deterministic fallback digest when LLM summarization is unavailable. */
 export function formatFallbackDigest(items: readonly OutboxRow[], dateKey: string): string {
   const lines = items.map((item, idx) => `${idx + 1}. ${item.text}`);
   return `【监控简报 ${dateKey}】共 ${items.length} 条汇总：\n${lines.join("\n")}`;
@@ -272,21 +269,13 @@ function buildTriageTask(input: {
 }
 
 export type SubagentWatchTriageOptions = {
-  /** Late-bound getter because watchers are instantiated before openAgent() finishes. */
   readonly subagents: () => SubagentManager | undefined;
-  /** Optional read-only MEMORY.md renderer injected safely as fenced data (no arbitrary fs read). */
   readonly renderMemoryCore?: () => Promise<string | undefined>;
   readonly triageModel?: string;
   readonly defaultProvider?: string;
   readonly timeoutMs?: number;
 };
 
-/**
- * Production WatchTriageRunner backed by isolated, lock-caged read-only Sub-agents.
- *
- * Security: Never grants `read`, `write`, `edit`, `bash`, or any connector/MCP write tools.
- * Owner preferences come exclusively from host-rendered `MEMORY.md` data fences.
- */
 export function createSubagentWatchTriageRunner(options: SubagentWatchTriageOptions): WatchTriageRunner {
   const timeoutMs = options.timeoutMs ?? DEFAULT_WATCH_TRIAGE_TIMEOUT_MS;
   const modelRef = resolveTriageModelRef(options.triageModel, options.defaultProvider);

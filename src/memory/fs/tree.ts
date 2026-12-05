@@ -1,16 +1,8 @@
-// Ordinary-directory tree operations for core memory.
-//
-// Memory is a directory of Markdown files, not a git repository. The host needs four primitives:
-// fingerprint a tree, copy it, diff two fingerprints, and write or remove one file atomically.
-// Everything hidden skips the walk: `.aster/` holds snapshots and dream state, `.git/` may exist
-// from an earlier deployment and is left untouched, and other dotfiles are not memory.
-
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { MemoryFsError } from "./contracts.js";
 
-/** Relative path → SHA-256 of the file's bytes. */
 export type TreeManifest = ReadonlyMap<string, string>;
 
 export type TreeChangeKind = "add" | "modify" | "delete";
@@ -20,12 +12,10 @@ export type TreeChange = {
   readonly kind: TreeChangeKind;
 };
 
-/** Hidden paths are the host's bookkeeping or a retired git directory, never memory content. */
 function skipName(name: string): boolean {
   return name.startsWith(".");
 }
 
-/** Reject a path that could leave the memory root before it reaches the filesystem. */
 export function safeRelativePath(path: string): string {
   if (path === "" || isAbsolute(path) || path.includes("\\")) {
     throw new MemoryFsError("invalid-path", `${path} is not a relative memory path`);
@@ -37,7 +27,6 @@ export function safeRelativePath(path: string): string {
   return path;
 }
 
-/** Resolve a relative path under `root`, refusing anything that escapes it. */
 export function resolveInside(root: string, path: string): string {
   const relative = safeRelativePath(path);
   const absolute = resolve(root, relative);
@@ -54,7 +43,6 @@ export async function readTreeFile(root: string, path: string): Promise<Buffer> 
   });
 }
 
-/** Walk every regular, non-hidden file and fingerprint it. */
 export async function scanTree(root: string): Promise<TreeManifest> {
   const found = new Map<string, string>();
   const walk = async (relative: string): Promise<void> => {
@@ -80,7 +68,6 @@ export async function scanTree(root: string): Promise<TreeManifest> {
   return found;
 }
 
-/** One digest for the whole tree, stable across insert order and mtime. */
 export function treeDigest(manifest: TreeManifest): string {
   const hash = createHash("sha256");
   for (const [path, digest] of [...manifest.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
@@ -89,7 +76,6 @@ export function treeDigest(manifest: TreeManifest): string {
   return hash.digest("hex");
 }
 
-/** Changes needed to turn `base` into `next`, sorted by path. */
 export function diffTrees(base: TreeManifest, next: TreeManifest): readonly TreeChange[] {
   const changes: TreeChange[] = [];
   for (const [path, digest] of next) {
@@ -103,7 +89,6 @@ export function diffTrees(base: TreeManifest, next: TreeManifest): readonly Tree
   return changes.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
 }
 
-/** Copy every memory file from `source` into `destination` (which is created). */
 export async function copyTree(source: string, destination: string): Promise<void> {
   await mkdir(destination, { recursive: true, mode: 0o700 });
   const walk = async (relative: string): Promise<void> => {
@@ -123,7 +108,6 @@ export async function copyTree(source: string, destination: string): Promise<voi
   await walk("");
 }
 
-/** Write one file with a same-directory temp name and a rename, so readers never see half a file. */
 export async function writeTreeFile(root: string, path: string, bytes: Buffer | string): Promise<void> {
   const absolute = resolveInside(root, path);
   await mkdir(dirname(absolute), { recursive: true, mode: 0o700 });
@@ -143,7 +127,6 @@ export async function removeTreeFile(root: string, path: string): Promise<void> 
   });
 }
 
-/** True only when `path` names an existing regular file inside `root`. */
 export async function isTreeFile(root: string, path: string): Promise<boolean> {
   const info = await stat(resolveInside(root, path)).catch(() => undefined);
   return info?.isFile() === true;

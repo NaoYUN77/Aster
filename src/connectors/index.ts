@@ -22,19 +22,10 @@ export type OpenConnectorsOptions = {
 export type OpenConnectorsResult = {
   readonly service: ConnectorService;
   readonly store: ConnectorStore;
-  /** Copies locally encrypted tokens into the broker; only meaningful in `cf` mode. */
   migrateCredentials(): Promise<MigrationResult>;
   close(): void;
 };
 
-/**
- * Opens connector state without reading any secret. The master key and OAuth client credentials are
- * read only when a connection is authorized or used, so a deployment with no connector activity
- * starts normally; a missing file then becomes a named, safe error at the point that needs it.
- *
- * With `ASTER_SECRET_BACKEND=cf` the file directory is never consulted: secrets come from the
- * Cloudflare broker and tokens live in its Durable Object, so this host holds no master key.
- */
 export function openConnectors(options: OpenConnectorsOptions): OpenConnectorsResult | undefined {
   if (!options.config.enabled) return undefined;
   const store = new ConnectorStore(join(options.dataDir, "connectors.sqlite"), {
@@ -107,8 +98,6 @@ function backends(
   const secrets = new CfSecretProvider({ client, ...(nowMs === undefined ? {} : { now: nowMs }) });
   return {
     secrets,
-    // The app file stays local even in broker mode: it is encrypted under the broker-held master
-    // key, so the self-hosted OAuth-app override works identically on both backends.
     apps: new ConnectorOAuthApps({ path: appsPath, secrets }),
     vault: new BrokerTokenVault({ client, ...(nowMs === undefined ? {} : { now: nowMs }) }),
   };

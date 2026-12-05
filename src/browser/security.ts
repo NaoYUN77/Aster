@@ -1,7 +1,3 @@
-// SSRF guardrails for the browser sub-agent and the governed http_request tool.
-// Domain names are never resolved here (no DNS): only URL literals and obvious
-// internal suffixes are rejected, so offline tests are deterministic.
-
 export class BrowserSecurityError extends Error {
   readonly code: string;
 
@@ -19,13 +15,6 @@ function blocked(reason: string): never {
   throw new BrowserSecurityError(BLOCKED_URL, `browser navigation blocked: ${reason}`);
 }
 
-/**
- * Parses raw as an absolute URL and rejects anything that is not a public
- * http(s) target: other schemes (file:, chrome:, javascript:, data:, ...),
- * loopback, RFC1918, link-local, CGNAT, IPv6 ULA/loopback/unspecified and the
- * *.localhost / *.local / *.internal suffixes. Numeric IP spellings (decimal,
- * hex, short forms) are normalized by the URL parser before classification.
- */
 export function assertSafeBrowserUrl(raw: string): URL {
   let url: URL;
   try {
@@ -40,13 +29,6 @@ export function assertSafeBrowserUrl(raw: string): URL {
   return url;
 }
 
-/**
- * Domain allowlist match for secret handles: exact match or dot-boundary
- * subdomain match. A bare "*" entry matches every host; entries may carry a
- * "*." prefix, which is equivalent to the bare domain (the entry already
- * covers its subdomains). Case-insensitive, trailing dots ignored. "example.com" matches "www.example.com" but never
- * "evil-example.com" or "example.com.evil.com".
- */
 export function isDomainAllowed(hostname: string, allowedDomains: readonly string[]): boolean {
   const host = normalizeDomain(hostname);
   if (!host) return false;
@@ -87,10 +69,7 @@ function assertSafeHostname(host: string): void {
     assertSafeIpv6(hextets, host);
     return;
   }
-  // A colon means the URL parser saw a bracketed IP literal; if it was not a
-  // valid IPv6 we fail closed rather than treating it as a domain name.
   if (host.includes(":")) blocked(`unparseable IPv6 literal ${JSON.stringify(host)}`);
-  // Anything left is a DNS name; it is allowed without resolution.
 }
 
 function assertSafeIpv4(bytes: number[], literal: string): void {
@@ -111,7 +90,6 @@ function assertSafeIpv6(hextets: number[], literal: string): void {
   if (hextets.slice(0, 7).every((part) => part === 0) && hextets[7] === 1) {
     blocked(`loopback IPv6 ${literal} (::1)`);
   }
-  // IPv4-mapped addresses (::ffff:a.b.c.d) are classified by the embedded IPv4.
   if (hextets.slice(0, 5).every((part) => part === 0) && hextets[5] === 0xffff) {
     const h6 = hextets[6] ?? 0;
     const h7 = hextets[7] ?? 0;
@@ -135,9 +113,6 @@ function parseIpv4(host: string): number[] | null {
   return bytes;
 }
 
-// Expands an IPv6 literal into its eight 16-bit groups; handles "::" compression
-// and a trailing embedded IPv4 tail ("::ffff:192.0.2.1"). Returns null when the
-// input is not an IPv6 literal.
 function parseIpv6Hextets(address: string): number[] | null {
   if (!address.includes(":")) return null;
   let rest = address;

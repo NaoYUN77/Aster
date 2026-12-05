@@ -10,11 +10,6 @@ import {
   resolveModelChain,
 } from "./providers.js";
 
-// Configuration check for an Aster image. Exits non-zero when a required setting is missing, the
-// provider is unknown, or MODEL_ID is absent from the provider catalog. Compiled-in providers are
-// checked offline from the catalog shipped with pi-ai; a declared provider that lists its models
-// from its own endpoint makes this check reach that endpoint, because its catalog is the only
-// source of truth for its MODEL_ID values.
 try {
   const providerPaths = resolveProviderConfigPath();
   const providerConfig = await readProviderConfig(
@@ -23,21 +18,14 @@ try {
     PROVIDER_IDS,
   );
   if (providerConfig.error !== undefined) throw new ConfigurationError(providerConfig.error);
-  // Matches the runtime: optional provider keys come from the broker in cf mode, and a broker
-  // failure leaves them unset instead of failing the check.
   const env = await resolveOptionalEnvSecrets(process.env);
   const config = readConfig(env, providerConfig.providers);
   const fallbacks = config.failover?.fallbacks ?? [];
   const models = createModelPool(config.provider, fallbacks, providerConfig.providers);
   await refreshProviderCatalogs(models, config.provider, fallbacks, providerConfig.providers);
-  // Resolving the chain validates every id, the primary included, and rejects a fallback that
-  // cannot take over the primary's context. A broken chain is a failed startup check, never a
-  // silent deployment without failover.
   const chain = resolveModelChain(models, { provider: config.provider, modelId: config.model }, fallbacks);
   const chainLabel = chain.map(modelLabel).join(" -> ");
   const mcp = await readMcpConfig(config.mcpConfigPath, config.mcpConfigExplicit);
-  // Match the runtime: a broken optional default file disables MCP instead of blocking startup, so it
-  // must not block deployment preflight either. Only an explicitly configured file is required.
   if (mcp.error !== undefined) {
     if (config.mcpConfigExplicit) throw new ConfigurationError(mcp.error);
     console.error(`MCP config invalid; MCP would be disabled: ${mcp.error}`);
@@ -60,7 +48,6 @@ try {
     );
   }
 } catch (error) {
-  // ConfigurationError messages contain variable names only, never credential values.
   console.error(error instanceof ConfigurationError ? error.message : "Configuration check failed");
   process.exitCode = 1;
 }

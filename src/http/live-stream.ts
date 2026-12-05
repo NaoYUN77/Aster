@@ -4,17 +4,12 @@ import type { EventHub } from "./events.js";
 
 const LIVE_DOC_KIND = "pi.live";
 
-/** Safe presentation of one in-flight tool call (no raw arguments or output). */
 export type LiveStreamToolSlot = {
   readonly callId: string;
   readonly name: string;
   readonly status: "pending" | "running" | "sleeping" | "waiting" | "done";
 };
 
-/**
- * Projected real-time state from `pi.live` broadcast over SSE (`live.stream`) and optionally
- * included in the initial SSE `snapshot` for reconnecting clients.
- */
 export type LiveStreamSnapshot = {
   readonly running: boolean;
   readonly text: string;
@@ -29,7 +24,6 @@ export type LiveStreamBridge = {
   stop(): Promise<void>;
 };
 
-/** Extract the safe, compact live-stream projection from a `pi.live` document. */
 export function extractLiveStreamSnapshot(live: LiveState | undefined): LiveStreamSnapshot {
   if (live === undefined) {
     return {
@@ -84,17 +78,12 @@ function readLiveDoc(view: ConversationView): LiveState | undefined {
   return doc === undefined ? undefined : (doc as unknown as LiveState);
 }
 
-/**
- * Subscribe to a conversation's durable `pi.live` view via `Conversation.watch()` and broadcast
- * ephemeral `live.stream` SSE events whenever the projected streaming/tool state changes.
- */
 export async function attachLiveStreamBridge(
   conversation: Conversation,
   hub: EventHub,
   context: Context,
   log: (line: string) => void = () => {},
 ): Promise<LiveStreamBridge> {
-  // Keep a minimal transcript window: this bridge only projects `pi.live`.
   const watch = await conversation.watch(context, { min: 1, max: 2 });
   let latest = extractLiveStreamSnapshot(readLiveDoc(watch.value));
   let latestJson = JSON.stringify(latest);

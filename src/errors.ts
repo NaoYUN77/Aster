@@ -1,20 +1,25 @@
-// Configuration problems are reported to the operator, so their messages must never include
-// secret values: only variable names and expected choices.
 export class ConfigurationError extends Error {
   override name = "ConfigurationError";
 }
 
-// Startup state that blocks service without being a configuration mistake, such as a data directory
-// bound to another identity. Its message is operator-facing and safe to log.
 export class StateError extends Error {
   override name = "StateError";
 }
 
-/**
- * Channel-independent failure code for logging and for stored rows. Only codes this application
- * writes are reported: an unknown error becomes EXECUTION_ERROR instead of echoing a foreign
- * message that may embed paths, bodies or credentials.
- */
+export class SkillError extends Error {
+  constructor(readonly code: "SKILL_NOT_FOUND" | "SKILL_TOO_LARGE" | "SKILL_UNREADABLE", message: string) {
+    super(message);
+    this.name = "SkillError";
+  }
+}
+
+export class ReminderError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "ReminderError";
+  }
+}
+
 export function errorCode(error: unknown): string {
   if (error instanceof Error && "code" in error && typeof error.code === "string"
     && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code)) return error.code;

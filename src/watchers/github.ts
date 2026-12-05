@@ -2,16 +2,6 @@ import type { SourceCheck, SourceCheckResult, SourceRow, SourceState, WatchEvent
 import { boundedFacts, checksText, eventText, issueText, pullRequestText, safeLink } from "./normalize.js";
 import type { SourceCheckOutcome } from "./poll.js";
 
-/**
- * GitHub normalization and reconciliation.
- *
- * The webhook and the REST path must produce the *same* event for the same terminal state, because
- * the store dedupes on that semantic key: a run's conclusion, a pull request's merge/close, an
- * issue's close. Intermediate states (`queued`, `in_progress`, `opened`) are deliberately absent, so
- * a delivery stream can never turn into a progress feed. Payloads are untrusted: identifiers are
- * validated, links are reduced to public URLs, and no payload value becomes a tool call or a target.
- */
-
 const GITHUB_API = "https://api.github.com";
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_EVENTS_PER_CHECK = 25;
@@ -45,7 +35,6 @@ export type GithubTarget = {
   readonly number?: number;
 };
 
-/** Accepts `owner/repo`, `owner/repo#12`, `owner/repo/pull/12` and a github.com URL. */
 export function parseGithubTarget(target: string): GithubTarget | undefined {
   const raw = target.trim()
     .replace(/^https?:\/\/github\.com\//i, "")
@@ -68,17 +57,11 @@ function repositoryOf(payload: Record<string, unknown>): string {
 }
 
 export type NormalizedWebhook = {
-  /** Repository full name, empty when the payload does not name a valid repository. */
   readonly repo: string;
   readonly events: readonly WatchEventInput[];
-  /** Deliveries (or parts of one) that were dropped: non-terminal actions, malformed bodies. */
   readonly ignored: number;
 };
 
-/**
- * Turn one GitHub delivery into zero or more terminal events. `issue_comment` is subscribed because
- * GitHub can deliver terminal state changes alongside it, but a comment itself is never an event.
- */
 export function normalizeWebhook(event: string, payload: unknown, deliveryId?: string): NormalizedWebhook {
   if (!record(payload)) return { repo: "", events: [], ignored: 1 };
   const repo = repositoryOf(payload);
@@ -174,11 +157,9 @@ export function normalizeWebhook(event: string, payload: unknown, deliveryId?: s
     };
   }
 
-  // issue_comment and every unsubscribed event carry no terminal state of their own.
   return { repo, events: [], ignored: 1 };
 }
 
-/** Which normalized events belong to one watcher: same repository, same kind, same number when pinned. */
 export function eventsForSource(source: SourceRow, normalized: NormalizedWebhook): readonly WatchEventInput[] {
   const target = parseGithubTarget(source.location);
   if (target === undefined || normalized.repo === "") return [];
@@ -196,7 +177,6 @@ export type GithubWebhookRecord = {
   readonly deliveryId?: string;
 };
 
-/** One REST read; conditional requests keep reconcile cheap when nothing changed. */
 class GithubRest {
   readonly #baseUrl: string;
   readonly #token: string;
@@ -283,11 +263,6 @@ function httpCode(status: number): string {
   return "WATCH_FETCH_TIMEOUT";
 }
 
-/**
- * Reconciles one push source against GitHub's terminal states. It uses the same key builders as the
- * webhook path, so an event the relay lost is inserted exactly once, and an event the relay already
- * delivered is dropped by the store's uniqueness constraint.
- */
 export class GithubReconcileCheck implements SourceCheck {
   readonly #rest: GithubRest;
 

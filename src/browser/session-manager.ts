@@ -1,8 +1,3 @@
-// Single-browser runtime: a strict FIFO lease queue (concurrent browser tasks
-// wait, never preempt), a bounded step timeline, subscriber-counted screencast
-// lifecycle and the human-takeover input gate. The pending handoff slot is
-// owned by WS-2's HandoffService via setPendingHandoff().
-
 import type { CdpBrowserClient, ScreencastFrame, ScreencastOptions } from "./cdp-client.js";
 import type {
   BrowserControlMode,
@@ -47,7 +42,6 @@ export class BrowserLease {
   private readonly onRelease: () => void;
   private releasedFlag = false;
 
-  /** Internal: created only by BrowserSessionManager. */
   constructor(ownerId: string, client: CdpBrowserClient | null, onRelease: () => void) {
     this.ownerId = ownerId;
     this.client = client;
@@ -66,15 +60,10 @@ export class BrowserLease {
 }
 
 export type BrowserSessionOptions = {
-  /** Whether a CDP endpoint is configured at all (AGENT_BROWSER_CDP). */
   readonly configured: boolean;
-  /** Lazily builds the shared client; may return a not-yet-connected client. */
   readonly clientFactory?: () => Promise<CdpBrowserClient> | CdpBrowserClient;
-  /** Optional on-demand launcher control base URL (e.g. http://127.0.0.1:9223). */
   readonly controlUrl?: string;
-  /** Auto-stop Chromium after idle with no handoff/takeover (default 180_000ms; 0 disables). */
   readonly idleStopMs?: number;
-  /** Injectable fetch implementation for launcher control calls (tests). */
   readonly controlFetch?: typeof fetch;
 };
 
@@ -99,7 +88,6 @@ const CONTROL_STOP_TIMEOUT_MS = 12_000;
 const FRESH_FRAME_THRESHOLD_MS = 300;
 
 export type ViewerOptions = {
-  /** Preferred maximum frame width in pixels (e.g. 800 for compact card, 1280 for full page). */
   readonly maxWidth?: number;
 };
 
@@ -158,12 +146,6 @@ export class BrowserSessionManager {
     return this.controlMode;
   }
 
-  /**
-   * FIFO mutual exclusion: queued acquires resolve strictly in order once the
-   * current holder releases. An AbortSignal cancels a queued wait promptly —
-   * the caller never receives a lease it already abandoned. Once granted, the
-   * lease is immune to the signal; release() is the only way out.
-   */
   acquire(ownerId: string, signal?: AbortSignal): Promise<BrowserLease> {
     return new Promise<BrowserLease>((resolve, reject) => {
       if (this.shuttingDown) {
@@ -194,15 +176,12 @@ export class BrowserSessionManager {
   }
 
   setMode(mode: BrowserControlMode, subagentId?: string | null): void {
-    // Tolerate out-of-order transitions: callers may set modes without a live
-    // lease (e.g. UI-driven takeover), so the requested state is always applied.
     this.controlMode = mode;
     if (mode === "agent_running" || mode === "awaiting_human") {
       this.activeSubagent = subagentId ?? this.activeSubagent;
     } else {
       this.activeSubagent = null;
     }
-    // Hide AI cursor whenever entering human takeover or returning to idle.
     if ((mode === "human_takeover" || mode === "idle") && this.lastCursor?.visible) {
       this.emitCursor({
         ...this.lastCursor,
@@ -232,11 +211,6 @@ export class BrowserSessionManager {
     this.notify();
   }
 
-  /**
-   * Appends to the bounded step timeline (keeps the newest MAX_STEPS). The full
-   * BrowserStepItem shape is accepted; tool/summary are the only required fields —
-   * id/startedAt/finishedAt default sensibly for one-line callers.
-   */
   pushStep(
     step: Pick<BrowserStepItem, "tool" | "summary">
       & Partial<Pick<BrowserStepItem, "id" | "status" | "startedAt" | "finishedAt" | "durationMs">>,
@@ -275,13 +249,6 @@ export class BrowserSessionManager {
     this.notify();
   }
 
-  /**
-   * Screencast ref-counting: the first viewer starts Page.startScreencast, the
-   * last unsubscribe stops it. Adaptive fps (15 watch / 30 interactive) and
-   * maxWidth dynamically track active viewers and control mode.
-   * Newly subscribed viewers immediately receive a fresh frame (<=300ms) or
-   * trigger a proactive Page.captureScreenshot so static pages never show black.
-   */
   addViewer(onFrame: (frame: ScreencastFrame) => void, opts: ViewerOptions = {}): () => void {
     const maxWidth = clampViewerWidth(opts.maxWidth);
     this.viewers.set(onFrame, { onFrame, maxWidth });
@@ -292,7 +259,6 @@ export class BrowserSessionManager {
           try {
             onFrame(cached);
           } catch {
-            // Ignore viewer error on initial sync.
           }
         }
       });
@@ -306,11 +272,6 @@ export class BrowserSessionManager {
     };
   }
 
-  /**
-   * Ensures Chromium (via optional on-demand launcher) and the CDP client are up.
-   * Only called when an Agent/Sub-Agent runs browser_* tools or explicit lifecycle ops;
-   * passive viewer subscriptions never wake a dormant on-demand browser.
-   */
   async ensureStarted(): Promise<void> {
     this.clearIdleTimer();
     if (this.stopPromise !== null) {
@@ -339,10 +300,6 @@ export class BrowserSessionManager {
     }
   }
 
-  /**
-   * Gracefully stops the browser process (preserving /browser-profile on disk),
-   * closes CDP, clears transient stream state, and broadcasts running=false.
-   */
   async stop(): Promise<void> {
     this.clearIdleTimer();
     if (this.stopPromise !== null) {
@@ -387,7 +344,6 @@ export class BrowserSessionManager {
     }
   }
 
-  /** Captures a fresh JPEG screenshot from the currently connected CDP client, if any. */
   async captureScreenshot(opts?: { quality?: number }): Promise<{
     readonly mimeType: string;
     readonly data: string;
@@ -425,7 +381,6 @@ export class BrowserSessionManager {
     }
   }
 
-  /** Proactively captures and fans out a JPEG frame when no frame was produced within `staleMs`. */
   async refreshFrame(staleMs = 0): Promise<void> {
     if (this.viewers.size === 0) return;
     if (staleMs > 0 && this.lastFrame !== null && Date.now() - this.lastFrameAt <= staleMs) {
@@ -443,7 +398,6 @@ export class BrowserSessionManager {
     this.deliverFrame(frame);
   }
 
-  /** Updates a connected viewer's preferred frame width (e.g. card expand/collapse). */
   updateViewerWidth(onFrame: (frame: ScreencastFrame) => void, maxWidth: number): void {
     const entry = this.viewers.get(onFrame);
     if (entry === undefined) return;
@@ -457,7 +411,6 @@ export class BrowserSessionManager {
     return this.viewers.size;
   }
 
-  /** Emits lightweight normalized AI cursor telemetry to all connected viewers. */
   emitCursor(cursor: BrowserCursorTelemetry): void {
     const effective: BrowserCursorTelemetry = this.controlMode === "human_takeover"
       ? { ...cursor, clicking: false, visible: false }
@@ -467,7 +420,6 @@ export class BrowserSessionManager {
       try {
         listener(effective);
       } catch {
-        // Cursor telemetry is best-effort observability.
       }
     }
   }
@@ -478,13 +430,11 @@ export class BrowserSessionManager {
       try {
         listener(this.lastCursor);
       } catch {
-        // Ignore listener error on initial sync.
       }
     }
     return () => this.cursorListeners.delete(listener);
   }
 
-  /** Computes the current adaptive screencast profile from mode + viewer widths. */
   screencastProfile(): Required<ScreencastOptions> {
     const interactive = this.controlMode === "human_takeover" || this.controlMode === "awaiting_human";
     let maxWidth: number = DEFAULT_VIEWPORT.width;
@@ -506,7 +456,6 @@ export class BrowserSessionManager {
     };
   }
 
-  /** Browser toolbar navigation helper (back / forward / reload). */
   async navigateAction(action: "back" | "forward" | "reload"): Promise<void> {
     this.clearIdleTimer();
     const client = this.activeClient ?? (this.controlUrl === undefined ? await this.ensureClient() : null);
@@ -519,7 +468,6 @@ export class BrowserSessionManager {
     if (this.controlMode === "idle") this.scheduleIdleStopIfEligible();
   }
 
-  /** Human input passthrough — gated on human_takeover / awaiting_human. */
   async dispatchInput(event: BrowserInputEvent): Promise<void> {
     if (this.controlMode !== "human_takeover" && this.controlMode !== "awaiting_human") {
       throw new BrowserNotInteractiveError();
@@ -552,7 +500,6 @@ export class BrowserSessionManager {
     }
   }
 
-  /** Clears cookies/storage and blanks the page; refused while an agent task runs. */
   async resetSession(): Promise<void> {
     if (this.controlMode === "agent_running") {
       throw new BrowserSessionBusyError(
@@ -622,14 +569,11 @@ export class BrowserSessionManager {
     try {
       await client?.close();
     } catch {
-      // Shutdown must not fail on a dying socket.
     }
     if (this.controlUrl !== undefined && wasRunning) {
       await this.callLauncher("/stop", CONTROL_STOP_TIMEOUT_MS).catch(() => {});
     }
   }
-
-  // ---- internals ----
 
   private async pump(): Promise<void> {
     if (this.lease !== null || this.starting || this.shuttingDown) return;
@@ -640,13 +584,12 @@ export class BrowserSessionManager {
     try {
       await this.ensureStarted();
       const client = await this.ensureClient();
-      if (!this.waiters.includes(waiter)) return; // aborted while the client was being created
+      if (!this.waiters.includes(waiter)) return;
       this.waiters.shift();
       waiter.settled = true;
       if (waiter.onAbort !== undefined) waiter.signal?.removeEventListener("abort", waiter.onAbort);
       const lease = new BrowserLease(waiter.ownerId, client, () => this.releaseLease(lease));
       this.lease = lease;
-      // A granted lease means its owner is driving the browser now.
       this.activeSubagent = waiter.ownerId;
       if (this.controlMode === "idle") this.controlMode = "agent_running";
       this.notify();
@@ -668,8 +611,6 @@ export class BrowserSessionManager {
   private releaseLease(lease: BrowserLease): void {
     if (this.lease !== lease) return;
     this.lease = null;
-    // Clear ownership independently of the current mode — a dispose path may
-    // already have flipped to idle before release().
     if (this.activeSubagent === lease.ownerId) this.activeSubagent = null;
     if (this.controlMode === "agent_running" || this.controlMode === "awaiting_human") {
       this.controlMode = "idle";
@@ -732,7 +673,6 @@ export class BrowserSessionManager {
           const body = (await response.json()) as { error?: unknown };
           if (typeof body?.error === "string" && body.error) detail = body.error;
         } catch {
-          // Ignore non-JSON error bodies.
         }
         throw new Error(`Browser launcher ${path} failed: ${detail}`);
       }
@@ -748,7 +688,6 @@ export class BrowserSessionManager {
       try {
         entry.onFrame(frame);
       } catch {
-        // A throwing viewer never stops the screencast for the others.
       }
     }
   }
@@ -760,8 +699,6 @@ export class BrowserSessionManager {
     }
     this.clientPromise ??= Promise.resolve(this.clientFactory())
       .then(async (client) => {
-        // A reconnecting socket loses every server-side screencast, so the
-        // remembered stream target is stale either way.
         const wasConnected = client.isConnected();
         if (!wasConnected) await client.connect();
         this.activeClient = client;
@@ -786,11 +723,9 @@ export class BrowserSessionManager {
       if (client !== null) await Promise.resolve(client.stopScreencast()).catch(() => {});
       return;
     }
-    // When on-demand lifecycle control is active, passive viewers must NOT wake Chromium.
     if (this.controlUrl !== undefined && !this.browserRunning) {
       return;
     }
-    // The shared client is created lazily — viewers need no active lease.
     const client = this.activeClient ?? (await this.ensureClient());
     if (client === null) return;
     if (this.screencastClient === client) {
@@ -806,7 +741,6 @@ export class BrowserSessionManager {
       await Promise.resolve(client.startScreencast((frame) => {
         this.deliverFrame(frame);
       }, profile));
-      // Guarantee an immediate first frame even if the CDP client stub did not push one on start.
       if (this.lastFrame === null || Date.now() - this.lastFrameAt > FRESH_FRAME_THRESHOLD_MS) {
         void this.refreshFrame(FRESH_FRAME_THRESHOLD_MS);
       }
@@ -831,7 +765,6 @@ export class BrowserSessionManager {
       try {
         listener(snapshot);
       } catch {
-        // A throwing subscriber never breaks state updates.
       }
     }
   }

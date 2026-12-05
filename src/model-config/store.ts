@@ -24,14 +24,8 @@ import type {
   ModelRoutingConfig,
   SupportedApi,
 } from "./types.js";
+import { isRecord } from "../records.js";
 
-/**
- * Single failure type for the whole configuration surface. `statusCode` maps each code to the
- * HTTP status the web adapter reports, so handlers do not need their own mapping table.
- *
- * Defined here rather than in `registry.ts` so the persistence layer can raise it without a
- * circular import; `registry.ts` re-exports it for consumers.
- */
 export class ModelConfigError extends Error {
   readonly code: ModelConfigErrorCode;
   readonly statusCode: number;
@@ -55,12 +49,6 @@ const STATUS_BY_CODE: Record<ModelConfigErrorCode, number> = {
   FALLBACK_CONTEXT_TOO_SMALL: 422,
   PROVIDER_TEST_FAILED: 502,
 };
-
-// ---------------------------------------------------------------------------
-// Persisted shapes. `model-providers.json` never contains a plaintext key: a
-// stored credential lives only in `model-secrets.json`, and the provider row
-// keeps just the mask hint. `model-routing.json` holds the role assignments.
-// ---------------------------------------------------------------------------
 
 export type StoredAuth =
   | { readonly type: "api_key"; readonly mode: "stored"; readonly hint: string }
@@ -87,20 +75,13 @@ const ROUTING_VERSION = 1;
 const MAX_CATALOG_PATH_CHARS = 256;
 const MODALITIES: readonly string[] = ["text", "image"];
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function isApi(value: unknown): value is SupportedApi {
   return typeof value === "string" && (SUPPORTED_APIS as readonly string[]).includes(value);
 }
 
-/** `parseBaseUrl` raises `ProviderConfigError`; the service contract reports the same failure as `INVALID_BASE_URL`. */
 export function checkedBaseUrl(value: unknown, field: string): string {
   try {
     const normalized = parseBaseUrl(value, field);
-    // Stricter than the operator-declared providers.json path: this API is writable over HTTP,
-    // so http://link-local stays out — it reaches cloud metadata endpoints (169.254.169.254).
     const url = new URL(normalized);
     if (url.protocol === "http:" && isLinkLocalHost(url.hostname)) {
       throw new ProviderConfigError(`${field} may not use http: for a link-local address`);
@@ -114,12 +95,6 @@ export function checkedBaseUrl(value: unknown, field: string): string {
   }
 }
 
-/**
- * The catalog/test path is concatenated onto `baseUrl`, so it must stay a plain absolute path:
- * a leading `//` rebases the URL onto another host, and `@`, `:` or a backslash can smuggle an
- * authority or scheme fragment past the join (SSRF). Anything the URL parser could reinterpret
- * — query, fragment, whitespace, dot segments — is rejected for the same reason.
- */
 export function checkedCatalogPath(value: unknown, field: string): string {
   if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//")
     || value.length > MAX_CATALOG_PATH_CHARS || value.includes("..") || /[\s?#@\\:]/.test(value)) {
@@ -128,11 +103,6 @@ export function checkedCatalogPath(value: unknown, field: string): string {
   return value;
 }
 
-/**
- * One configured model as it may appear in user input or on disk. Field rules mirror the declared
- * provider file in `provider-config.ts`, plus the `origin` tag that tracks where the entry came
- * from (preset / catalog fetch / manual entry).
- */
 export function validateConfiguredModel(value: unknown, field: string): ConfiguredModel {
   if (!isRecord(value)) {
     throw new ModelConfigError("INVALID_PROVIDER_CONFIG", `${field} must be an object`);
@@ -357,7 +327,6 @@ function validateOptionalRef(value: unknown, field: string): ModelRef | null {
   return validateModelRef(value, field);
 }
 
-/** Structural check only; provider/model existence and window sizes are validated by the service. */
 export function validateRouting(value: unknown, field = "routing"): ModelRoutingConfig {
   if (!isRecord(value)) {
     throw new ModelConfigError("INVALID_PROVIDER_CONFIG", `${field} must be an object`);
@@ -379,10 +348,6 @@ export function validateRouting(value: unknown, field = "routing"): ModelRouting
   };
 }
 
-/**
- * pi-ai `Model` → the persisted `ConfiguredModel` view. `provider`/`baseUrl` are provider-level
- * concerns and are not carried into the stored row. `cost` keeps the four billing rates only.
- */
 export function modelToConfigured<A extends Api>(model: Model<A>, origin: ConfiguredModel["origin"]): ConfiguredModel {
   const configured: ConfiguredModel = {
     id: model.id,
@@ -406,17 +371,7 @@ export function modelToConfigured<A extends Api>(model: Model<A>, origin: Config
   return configured;
 }
 
-// ---------------------------------------------------------------------------
-// File stores: same durability pattern as FileOAuthStateStore — serialized
-// write queue, tmp+rename replacement, a rejected write never poisons the chain.
-// ---------------------------------------------------------------------------
-
-/**
- * Serialized atomic writer shared by both JSON files. Writes happen at 0644 (no secrets here —
- * the key file is separate and stricter).
- */
 class JsonFileWriter {
-  /** Never rejects: a failed write is reported to its own caller and does not poison later writes. */
   #writes: Promise<void> = Promise.resolve();
 
   constructor(readonly path: string) {}
@@ -448,10 +403,6 @@ function readJsonFile(path: string, absent: () => never): unknown | undefined {
   }
 }
 
-/**
- * The dynamic provider rows created through the configuration surface. A file that cannot be read
- * is a hard error — silently dropping rows would pretend configured providers do not exist.
- */
 export class ProvidersStore {
   readonly path: string;
   readonly #writer: JsonFileWriter;
@@ -514,7 +465,6 @@ export class ProvidersStore {
   }
 }
 
-/** Role assignments (`model-routing.json`); absent file means the environment-derived defaults apply. */
 export class RoutingStore {
   readonly path: string;
   readonly #writer: JsonFileWriter;

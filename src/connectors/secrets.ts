@@ -3,14 +3,6 @@ import { join } from "node:path";
 import type { BrokerClient } from "./broker-client.js";
 import { ConnectorError } from "./errors.js";
 
-/**
- * The smallest useful secret source: one read-only file per secret inside a directory. It is
- * deliberately not backed by environment variables, the repository, the database or logs. A
- * missing or unreadable file is a named configuration error, never an empty fallback.
- *
- * The interface stays this small so a future Cloudflare Secret Store can replace it without
- * changing the connector/OAuth code.
- */
 export type SecretProvider = {
   read(name: string): Promise<Buffer>;
   readOptional(name: string): Promise<Buffer | undefined>;
@@ -41,7 +33,6 @@ export class FileSecretProvider implements SecretProvider {
       if (code === "ENOENT") {
         throw new ConnectorError("CONNECTOR_SECRET_MISSING", `required connector secret file is missing: ${name}`);
       }
-      // The path and the underlying message are not included: only the logical secret name is safe.
       throw new ConnectorError("CONNECTOR_SECRET_UNREADABLE", `required connector secret file cannot be read: ${name}`);
     }
   }
@@ -56,15 +47,10 @@ export class FileSecretProvider implements SecretProvider {
     }
   }
 
-  /** Reads a text secret and trims only the trailing newline an editor or Docker secret adds. */
   async readText(name: string): Promise<string> {
     return (await this.read(name)).toString("utf8").trim();
   }
 
-  /**
-   * The AES-256-GCM key. Accepted encodings are 64 hex characters, base64/base64url for 32 bytes,
-   * or exactly 32 raw bytes. Anything else is a startup/connect error; the value is never echoed.
-   */
   async masterKey(): Promise<Buffer> {
     return parseMasterKeyBytes(await this.read("credential_master_key"));
   }
@@ -74,18 +60,9 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 
 export type CfSecretProviderOptions = {
   readonly client: BrokerClient;
-  /** Injectable clock for the five-minute cache. */
   readonly now?: () => number;
 };
 
-/**
- * Reads the same logical secret names from the Cloudflare broker. Reads are cached in memory for
- * five minutes, and there is deliberately no fallback to local files or environment values, so a
- * broker outage fails closed instead of using stale keys. A broker report that the name itself is
- * not configured becomes `CONNECTOR_NOT_CONFIGURED`; every other failure stays
- * `SECRETS_UNAVAILABLE`. Error messages name the logical secret at most; values are never logged or
- * returned in errors.
- */
 export class CfSecretProvider implements SecretProvider {
   readonly #client: BrokerClient;
   readonly #now: () => number;
@@ -130,7 +107,6 @@ export class CfSecretProvider implements SecretProvider {
     }
   }
 
-  /** Trims only the trailing newline a secret may carry; the value itself is never echoed. */
   async readText(name: string): Promise<string> {
     return (await this.read(name)).toString("utf8").trim();
   }
@@ -140,7 +116,6 @@ export class CfSecretProvider implements SecretProvider {
   }
 }
 
-/** Shared by both providers so the key encoding rules cannot drift. */
 export function parseMasterKeyBytes(raw: Buffer): Buffer {
   const text = raw.toString("utf8").trim();
   if (/^[0-9a-fA-F]{64}$/.test(text)) return Buffer.from(text, "hex");
@@ -154,12 +129,6 @@ export function parseMasterKeyBytes(raw: Buffer): Buffer {
 
 const NOT_CONFIGURED_CODES = new Set(["SECRET_NOT_CONFIGURED", "SECRET_NOT_ALLOWED"]);
 
-/**
- * A broker saying "this secret name is not configured" is a configuration problem the operator can
- * fix (`CONNECTOR_NOT_CONFIGURED`, 409 in the API). Everything else — a network failure, an Access
- * rejection, or an unparseable body — stays `SECRETS_UNAVAILABLE`, so an outage is never reported as
- * a missing secret. Only the broker's error code is inspected; messages and values are never quoted.
- */
 async function brokerFailure(response: Response, name: string): Promise<ConnectorError> {
   let code: unknown;
   try {
@@ -171,7 +140,6 @@ async function brokerFailure(response: Response, name: string): Promise<Connecto
       }
     }
   } catch {
-    // An Access page or proxy error is not JSON; report an outage rather than a bad configuration.
   }
   if (typeof code === "string" && NOT_CONFIGURED_CODES.has(code)) {
     return new ConnectorError("CONNECTOR_NOT_CONFIGURED", `connector secret is not configured on the broker: ${name}`);

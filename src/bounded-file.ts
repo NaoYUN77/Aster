@@ -10,10 +10,6 @@ export class BoundedFileError extends Error {
   }
 }
 
-/**
- * Read at most `limit` bytes from a regular file. The nonblocking open prevents a supplied FIFO
- * from hanging an offline check on POSIX; the caller decides how to report each failure.
- */
 export async function readBoundedFile(path: string, limit: number): Promise<Buffer> {
   let file;
   try {

@@ -8,41 +8,26 @@ import {
 } from "./contracts.js";
 import type { EnqueueResult, SqliteRuntimeEventStore } from "./events-store.js";
 
-/**
- * Deterministic two-level pre-router — zero tokens per decision. Level 1 sends events that match an
- * explicit rule straight to a one-shot worker run (`worker_direct`) without occupying the main
- * agent; noise matched by a drop rule is recorded and discarded. Level 2 is everything the main
- * agent must judge: user-originated P0, worker receipts P1, and ambiguous P2 that matched nothing.
- * During quiet hours any non-urgent delivery downgrades to `digest`.
- */
-
 export interface RouteRule {
   readonly ruleId: string;
-  /** Match on kind: any of `kinds`, or every kind starting with `kindPrefix` (e.g. "poll."). */
   readonly kinds?: readonly EventKind[];
   readonly kindPrefix?: string;
-  /** Exact source, or a trailing-* prefix like "watcher:*". */
   readonly source?: string;
-  /** When set, the rule only fires for this priority. */
   readonly priority?: EventPriority;
   readonly action: RouteAction;
-  /** Urgent rules bypass the quiet-hours digest downgrade; priority 0 is always urgent. */
   readonly urgent?: boolean;
   readonly reason?: string;
 }
 
-/** Daily quiet window in minutes after midnight; wraps past midnight when start > end. */
 export interface QuietHours {
   readonly startMinute: number;
   readonly endMinute: number;
-  /** Fixed offset from UTC in minutes (e.g. 480 for UTC+8). Defaults to 0 (UTC). */
   readonly offsetMinutes?: number;
 }
 
 export interface RouterConfig {
   readonly rules?: readonly RouteRule[];
   readonly quietHours?: QuietHours;
-  /** Fallback when no rule matches; defaults to "main_inbox". */
   readonly defaultAction?: RouteAction;
 }
 
@@ -65,7 +50,6 @@ export interface IngestInput {
 }
 
 export interface IngestResult extends EnqueueResult {
-  /** The decision this call computed; on a dedupe hit the stored row keeps its original route. */
   readonly decision: RouteDecision;
 }
 
@@ -93,17 +77,11 @@ function ruleMatches(rule: RouteRule, input: RouteInput): boolean {
   return true;
 }
 
-/** A deliverable action downgrades to digest during quiet hours; drops and digests stay as-is. */
 function downgrade(action: RouteAction, urgent: boolean, now: number, quiet: QuietHours | undefined): RouteAction {
   if (quiet === undefined || urgent || !inQuietHours(now, quiet)) return action;
   return action === "worker_direct" || action === "main_inbox" ? "digest" : action;
 }
 
-/**
- * First matching rule wins. With no match the fallback is `defaultAction` — "main_inbox" keeps the
- * deployment open (ambiguous events reach the brain), "drop" makes it a whitelist. Priority 0 is
- * never digested or dropped by quiet hours.
- */
 export function routeEvent(
   input: RouteInput,
   rules: readonly RouteRule[],
@@ -139,10 +117,6 @@ export class EventRouter {
     return routeEvent(input, this.#rules, this.#config);
   }
 
-  /**
-   * Route then enqueue in one call: the producer supplies the raw event, the router supplies the
-   * decision, the store supplies dedupe and persistence.
-   */
   ingest(store: SqliteRuntimeEventStore, input: IngestInput): IngestResult {
     const priority = input.priority ?? defaultPriorityForKind(input.kind);
     const decision = this.route({

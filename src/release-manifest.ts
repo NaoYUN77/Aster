@@ -7,7 +7,6 @@ import { parseStrictJson, StrictJsonError } from "./strict-json.js";
 
 const Sha256 = Type.String({ minLength: 71, maxLength: 71, pattern: "^sha256:[0-9a-f]{64}$" });
 const Commit = Type.String({ minLength: 40, maxLength: 40, pattern: "^[0-9a-f]{40}$" });
-// Deliberately accept only explicit DNS registries and untagged, digest-pinned repositories.
 const label = "[a-z0-9](?:[a-z0-9-]*[a-z0-9])?";
 const component = "[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*";
 const Image = Type.String({
@@ -17,7 +16,6 @@ const Image = Type.String({
 const Images = Type.Object({ app: Image }, { additionalProperties: false });
 const ComposePaths = ["docker-compose.yml"] as const;
 
-/** Partial release contract: bindings only, never a signature or production admission result. */
 export const ReleaseManifestSchema = Type.Object({
   schemaVersion: Type.Literal(1),
   kind: Type.Literal("aster.release-bindings"),
@@ -53,7 +51,6 @@ function validPorts(images: ReleaseImages): boolean {
   });
 }
 
-// JSON.parse discards duplicate keys. Reject them, including escaped aliases, before trusting the result.
 export function parseReleaseManifest(bytes: Uint8Array): ReleaseManifest {
   let value: unknown;
   try {
@@ -87,7 +84,6 @@ export interface ReleasePreflightOptions {
   expected: { sourceCommit: string; images: ReleaseImages };
 }
 
-/** Read-only and offline. All expected values and local paths come from the caller, never the manifest. */
 export async function preflightRelease(options: ReleasePreflightOptions): Promise<{
   status: "offline-bindings-ok";
   productionAdmission: "not-evaluated";

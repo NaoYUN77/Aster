@@ -1,17 +1,5 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 
-/**
- * Which catalog models a chat command may select by hand.
- *
- * The automatic chain is configured separately (MODEL_ID + MODEL_FALLBACKS). This policy is only
- * about the `$model` command: Jay restricted it to the two upstreams the deployment already uses and
- * to the DeepSeek, GLM and Gemini Flash families, so a typo cannot move the session onto an
- * unrelated (and possibly much more expensive) model.
- */
-/**
- * `"other"` marks entries outside the supplier-prefix scheme: a dynamically configured
- * provider's whole catalog joins the selectable scope under that label.
- */
 export type SelectableSupplier = "opencode" | "commandcode" | "other";
 
 const SUPPLIER_PREFIXES: readonly (readonly [string, SelectableSupplier])[] = [
@@ -23,11 +11,6 @@ export function supplierOf(modelId: string): SelectableSupplier | undefined {
   return SUPPLIER_PREFIXES.find(([prefix]) => modelId.startsWith(prefix))?.[1];
 }
 
-/**
- * Fast, Ultra Fast, HighSpeed and UltraSpeed variants stay out of the manual scope, matching the
- * first-batch rule for Command Code. "Flash" is a model family, not a speed suffix, so it is
- * deliberately not matched here.
- */
 export function isSpeedVariant(model: Pick<Model<Api>, "id" | "name">): boolean {
   const pattern = /fast|ultra.?speed|high.?speed/i;
   return pattern.test(model.id) || pattern.test(model.name);
@@ -42,11 +25,6 @@ export function selectableFamily(model: Pick<Model<Api>, "id">): SelectableFamil
   return undefined;
 }
 
-/**
- * One place for the command's scope, used by the parser, the store validation and the wrapper.
- * A provider listed in `extraProviders` (dynamically configured providers) puts its whole
- * catalog in scope, regardless of the supplier/family rules.
- */
 export function isSelectableModel(
   model: Pick<Model<Api>, "id" | "name" | "provider">,
   extraProviders?: ReadonlySet<string>,
@@ -62,7 +40,6 @@ export function selectableModels(
   provider: string,
   extraProviders?: ReadonlySet<string>,
 ): Model<Api>[] {
-  // A dynamically configured provider contributes every chat model it carries, sorted by id.
   if (extraProviders?.has(provider) === true) {
     return [...models.getModels(provider)].sort((left, right) => left.id.localeCompare(right.id));
   }

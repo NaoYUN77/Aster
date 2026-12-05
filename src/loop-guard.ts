@@ -7,21 +7,14 @@ import {
   type ToolExecutionResult,
   type ToolHookCall,
 } from "@earendil-works/pi-durable";
-import { recordLoopGuard } from "./trace.js";
+import { recordLoopGuard } from "./trace-hook.js";
 
-/** The first repeated signature that earns an explicit warning in the tool result. */
 export const LOOP_GUARD_WARNING_AT = 3;
-/** The repeated signature, or consecutive error count, that ends the run. */
 export const LOOP_GUARD_HALT_AT = 6;
-/** Upper bound on remembered call IDs; only a much larger replay could forget one. */
 const SEEN_CALLS_LIMIT = 4096;
 
 export type LoopGuardHaltReason = "repeated_call" | "consecutive_errors";
 
-/**
- * A recognizable business failure: the run is answered with `AGENT_LOOP_DETECTED` while the durable
- * Session stays healthy, so the user's next request can start a fresh run.
- */
 export class AgentLoopDetectedError extends Error {
   readonly code = "AGENT_LOOP_DETECTED";
 
@@ -51,41 +44,21 @@ function canonicalValue(value: unknown): unknown {
   return value;
 }
 
-/** Structural JSON with sorted object keys; JSON formatting whitespace never affects the result. */
 export function canonicalJSON(value: unknown): string {
   return JSON.stringify(canonicalValue(value)) ?? "undefined";
 }
 
-/**
- * `(toolName, canonical arguments)`; JSON formatting whitespace never affects the result, so the
- * same call with the same arguments always has the same signature.
- */
 export function loopSignature(name: string, args: unknown): string {
   return `${name}\u0000${canonicalJSON(args)}`;
 }
 
 export type LoopGuard = {
   readonly extension: Extension;
-  /** Clear counts and any recorded halt; the call-ID memory survives, so a replay cannot double count. */
   reset(): void;
-  /** The halt recorded by the current run, if any. The run boundary consumes it. */
   takeHalt(): AgentLoopDetectedError | undefined;
-  /**
-   * Install the host's run-level cancellation. Called once when a halt is recorded, from inside the
-   * hook, which must return promptly; the host stops the run outside the hook.
-   */
   setHaltHandler(handler: (error: AgentLoopDetectedError) => void): void;
 };
 
-/**
- * Bounded autonomous loop detection for model-issued tool calls.
- *
- * Consecutive identical signatures warn at 3-5 and halt at 6; six consecutive error results halt
- * regardless of signature. Nested calls belong to the code mode script and are excluded (its own
- * guard runs inside `serializeNestedCalls`). State is deliberately in memory: a restarted process
- * starts at zero rather than re-counting a transcript, and within one process an already observed
- * `callId` is counted once, so a replay cannot inflate the counters.
- */
 export function createLoopGuard(log: (line: string) => void = console.error): LoopGuard {
   let lastSignature: string | undefined;
   let identicalCount = 0;
@@ -116,7 +89,6 @@ export function createLoopGuard(log: (line: string) => void = console.error): Lo
   }
 
   function observe(call: ToolHookCall, result: ToolExecutionResult, api: HookApi): ToolExecutionResult | undefined {
-    // A nested call is the script's control flow; the inner guard bounds it at its own boundary.
     if (call.parent !== undefined) return undefined;
     const key = `${api.conversationId}\u0000${call.id}`;
     if (seen.has(key)) return undefined;
@@ -141,7 +113,6 @@ export function createLoopGuard(log: (line: string) => void = console.error): Lo
         try {
           haltHandler?.(halt);
         } catch {
-          // A host cancellation failure must not turn the tool result into an exception.
         }
       }
       return undefined;
@@ -153,7 +124,6 @@ export function createLoopGuard(log: (line: string) => void = console.error): Lo
         try {
           haltHandler?.(halt);
         } catch {
-          // A host cancellation failure must not turn the tool result into an exception.
         }
       }
       return undefined;

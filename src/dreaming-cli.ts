@@ -3,17 +3,12 @@ import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseDreamingState, type DreamingState } from "./memory/integration.js";
 
-/**
- * Read-only view of dreaming state. Only the reviewed fields are projected: whatever else a
- * damaged or hand-edited file contains (message text, a copied token) is never printed.
- */
 export type DreamingStatusReport = {
   readonly directory: string;
   readonly state: DreamingState | null;
   readonly note?: string;
 };
 
-/** The memory directory the process is configured with; shared with the memory CLI. */
 export function memoryDirectory(env: NodeJS.ProcessEnv): string {
   const dataDir = resolve(env.DATA_DIR || "data");
   const configured = env.MEMORY_FS_DIR?.trim();
@@ -33,8 +28,6 @@ export async function dreamingStatus(env: NodeJS.ProcessEnv = process.env): Prom
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return { directory, state: null, note: "No dream run has been recorded yet." };
     }
-    // A damaged file is reported, not repaired: the application starts clean and logs it, and an
-    // operator may want to look at the original first.
     throw new Error(`Dreaming state at ${path} could not be read.`);
   }
 }
@@ -58,6 +51,5 @@ async function main(): Promise<void> {
   }
 }
 
-// Only the built entry point runs; importing this module (tests) defines the functions alone.
 const entry = process.argv[1];
 if (entry !== undefined && import.meta.url === pathToFileURL(entry).href) await main();

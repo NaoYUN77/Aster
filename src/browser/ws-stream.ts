@@ -1,6 +1,3 @@
-// Zero-dependency RFC 6455 WebSocket upgrade & framing helper for binary JPEG
-// browser screencast streaming and JSON control/status/cursor telemetry.
-
 import { createHash } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
@@ -20,7 +17,6 @@ export type WsConnection = {
   onClose: (() => void) | null;
 };
 
-/** Encodes a single unmasked server-to-client RFC 6455 frame. */
 export function encodeWsFrame(opcode: number, payload: Buffer): Buffer {
   const length = payload.length;
   let header: Buffer;
@@ -50,10 +46,6 @@ export function rejectUpgrade(socket: Duplex, statusCode: number, reason: string
   }
 }
 
-/**
- * Completes an RFC 6455 WebSocket handshake on a raw HTTP upgrade socket.
- * Returns null if the request is not a valid WebSocket upgrade.
- */
 export function acceptWebSocketUpgrade(
   req: IncomingMessage,
   socket: Duplex,
@@ -85,7 +77,6 @@ export function acceptWebSocketUpgrade(
   const conn: WsConnection = {
     sendBinary(payload: Buffer): boolean {
       if (closed || socket.destroyed) return false;
-      // Drop video frames under TCP backpressure so interactive latency stays low.
       if (socket.writableLength > MAX_BACKPRESSURE_BYTES) return false;
       try {
         socket.write(encodeWsFrame(0x2, payload));
@@ -123,14 +114,12 @@ export function acceptWebSocketUpgrade(
       try {
         if (!socket.destroyed) socket.write(encodeWsFrame(0x8, body));
       } catch {
-        // Ignore write error while closing.
       }
       markClosed();
       try {
         socket.end();
         socket.destroy();
       } catch {
-        // Ignore destroy errors.
       }
     },
     isClosed: () => closed,
@@ -198,7 +187,6 @@ export function acceptWebSocketUpgrade(
         return;
       }
       if (opcode === 0x9) {
-        // Respond to ping with pong.
         if (!closed && !socket.destroyed) {
           try {
             socket.write(encodeWsFrame(0xa, payload));
@@ -213,7 +201,6 @@ export function acceptWebSocketUpgrade(
         try {
           conn.onText?.(payload.toString("utf8"));
         } catch {
-          // Handler errors never tear down the transport.
         }
       }
     }

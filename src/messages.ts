@@ -1,13 +1,8 @@
 export interface TextRequest {
   requestId: string;
-  /** Delivery target: the chat or channel the reply goes to. Never the conversation that answers. */
   conversationId: string;
   senderId: string;
   text: string;
-  /**
-   * The inbound message's own id at the channel, when the channel has one. It is what
-   * a reaction is attached to; absent means the channel cannot address the message it received.
-   */
   messageTs?: string;
 }
 

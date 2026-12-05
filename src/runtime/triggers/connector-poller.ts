@@ -1,17 +1,6 @@
 import { oneLine } from "../../watchers/normalize.js";
 import type { CursorStore, TriggerEvent } from "./index.js";
 
-/**
- * Connector delta triggers — incremental pulls that need no public callback URL.
- *
- * Every adapter shares one shape: a persisted cursor (`historyId`, `deltaLink`, last message ts)
- * marks the position, a poll returns only what is newer, and each item becomes a deterministic
- * `poll.connector_delta` (or `time.calendar_upcoming`) event. First contact is always a baseline:
- * the cursor is stored without emitting anything, so attaching a connector never replays history.
- * All HTTP goes through an injectable `fetch`, keeping every path testable offline; message bodies
- * are reduced to bounded snippets and never carry attachments.
- */
-
 const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_DELTA_ITEMS = 25;
 const MAX_SNIPPET_CHARS = 280;
@@ -84,9 +73,7 @@ function statusCode(status: number): string {
 
 export type DeltaPollResult = {
   readonly events: readonly TriggerEvent[];
-  /** The cursor now persisted, or `undefined` when the poll made no cursor decision. */
   readonly cursor: string | undefined;
-  /** True when this poll only established the baseline and emitted nothing by design. */
   readonly baseline: boolean;
 };
 
@@ -115,11 +102,8 @@ function contextOf(options: {
   };
 }
 
-// ------------------------------------------------------------------ mail delta
-
 export type MailDeltaOptions = {
   readonly provider: "gmail" | "outlook";
-  /** Stable per-account label; scopes the cursor key and lands in event facts. */
   readonly account: string;
   readonly token: string;
   readonly store: CursorStore;
@@ -180,7 +164,6 @@ async function gmailDelta(options: MailDeltaOptions, ctx: PollContext): Promise<
       ctx.signal,
     ));
   } catch (error) {
-    // A stale startHistoryId is a 404: re-baseline instead of replaying the mailbox.
     if ((error as { status?: number }).status === 404) {
       const { body: profile } = await getJson(ctx.fetch, `${base}/gmail/v1/users/me/profile`, options.token, ctx.signal);
       const historyId = record(profile) ? str(profile.historyId) : "";
@@ -234,7 +217,6 @@ async function gmailDelta(options: MailDeltaOptions, ctx: PollContext): Promise<
 
 const MAX_DELTA_PAGES = 10;
 
-/** Walk `@odata.nextLink` pages until the terminal `@odata.deltaLink`; items accumulate meanwhile. */
 async function outlookDeltaPages(
   options: MailDeltaOptions,
   ctx: PollContext,
@@ -265,7 +247,6 @@ async function outlookDelta(options: MailDeltaOptions, ctx: PollContext): Promis
   const { items, deltaLink } = await outlookDeltaPages(options, ctx, url);
 
   if (cursor === undefined) {
-    // First sync lists the existing inbox; persist the deltaLink and emit nothing.
     options.store.set(key, deltaLink, at);
     return { events: [], cursor: deltaLink, baseline: true };
   }
@@ -288,10 +269,6 @@ async function outlookDelta(options: MailDeltaOptions, ctx: PollContext): Promis
   return { events, cursor: deltaLink, baseline: false };
 }
 
-/**
- * New-mail delta for Gmail (`historyId`) and Outlook (`deltaLink`). Never carries more than
- * sender, subject and a bounded snippet — attachments are never fetched, let alone forwarded.
- */
 export async function pollMailDelta(options: MailDeltaOptions): Promise<DeltaPollResult> {
   const { ctx, done } = contextOf(options);
   try {
@@ -301,13 +278,10 @@ export async function pollMailDelta(options: MailDeltaOptions): Promise<DeltaPol
   }
 }
 
-// ------------------------------------------------------------- calendar upcoming
-
 export type CalendarUpcomingOptions = {
   readonly provider: "google" | "feishu";
   readonly calendarId?: string;
   readonly token: string;
-  /** Minutes ahead to scan; the dedupe key embeds it so each lead window fires once. */
   readonly leadMinutes?: number;
   readonly endpoint?: string;
   readonly now?: () => Date;
@@ -424,11 +398,6 @@ async function feishuUpcoming(options: CalendarUpcomingOptions, ctx: PollContext
   return { events, cursor: undefined, baseline: false };
 }
 
-/**
- * Meetings starting inside `leadMinutes` (default 15). Each upcoming meeting produces one
- * `time.calendar_upcoming` event keyed `cal:<provider>:<eventId>:<lead>m`; the store's dedupe is
- * what makes a repeated scan fire exactly once per window per meeting.
- */
 export async function pollCalendarUpcoming(options: CalendarUpcomingOptions): Promise<DeltaPollResult> {
   const { ctx, done } = contextOf(options);
   try {
@@ -438,16 +407,12 @@ export async function pollCalendarUpcoming(options: CalendarUpcomingOptions): Pr
   }
 }
 
-// ------------------------------------------------------------------ chat delta
-
 export type ChatDeltaOptions = {
   readonly provider: "slack" | "discord" | "feishu";
   readonly channelId: string;
   readonly token: string;
   readonly store: CursorStore;
-  /** Case-insensitive substrings; combined with `mention` under OR semantics. */
   readonly includeKeywords?: readonly string[];
-  /** e.g. `<@U123>` or `@koko` — a message must contain it (or a keyword) to pass. */
   readonly mention?: string;
   readonly endpoint?: string;
   readonly maxMessages?: number;
@@ -464,7 +429,6 @@ type ChatMessage = {
   readonly bot: boolean;
 };
 
-/** The zero-token local gate: no filter configured means everything passes. */
 export function chatMessagePasses(
   text: string,
   includeKeywords: readonly string[] | undefined,
@@ -522,7 +486,6 @@ async function slackDelta(options: ChatDeltaOptions, ctx: PollContext): Promise<
       bot: str(item.bot_id) !== "" || str(item.subtype) === "bot_message",
     });
   }
-  // Slack returns newest-first; deliver oldest-first and advance to the newest ts.
   messages.sort((a, b) => Number(a.id) - Number(b.id));
   const events = messages
     .filter((m) => !m.bot && chatMessagePasses(m.text, options.includeKeywords, options.mention))
@@ -565,7 +528,6 @@ async function discordDelta(options: ChatDeltaOptions, ctx: PollContext): Promis
       bot: author.bot === true,
     });
   }
-  // Snowflakes order numerically (string compare breaks across digit lengths); API is newest-first.
   messages.sort((a, b) => {
     const left = /^\d+$/.test(a.id) ? BigInt(a.id) : null;
     const right = /^\d+$/.test(b.id) ? BigInt(b.id) : null;
@@ -613,9 +575,7 @@ async function feishuChatDelta(options: ChatDeltaOptions, ctx: PollContext): Pro
     if (!record(item)) continue;
     const id = str(item.message_id);
     const created = str(item.create_time);
-    // Feishu's start_time is inclusive on the second boundary; drop the cursor message itself.
     if (id === "" || (created !== "" && Number(created) <= Number(cursor))) continue;
-    // Only text messages carry filterable content; post/image/etc. stay out of the event stream.
     if (str(item.msg_type) !== "text") continue;
     let text = "";
     const body = record(item.body) ? str(item.body.content) : "";
@@ -647,11 +607,6 @@ async function feishuChatDelta(options: ChatDeltaOptions, ctx: PollContext): Pro
   return { events, cursor: newest ?? cursor, baseline: false };
 }
 
-/**
- * Channel message delta for Slack (`oldest` ts), Discord (`after` snowflake) and Feishu
- * (`start_time`). Keyword/@-mention filtering runs locally at zero token cost — only messages that
- * pass become `poll.connector_delta` events keyed `chat:<provider>:<channel>:<msgId>`.
- */
 export async function pollChatDelta(options: ChatDeltaOptions): Promise<DeltaPollResult> {
   const { ctx, done } = contextOf(options);
   try {

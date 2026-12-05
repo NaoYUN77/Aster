@@ -1,5 +1,6 @@
 import { ConnectorError } from "./errors.js";
-import { clip, connectorJson, connectorWrite } from "./http.js";
+import { clamp } from "../records.js";
+import { boundedText, clip, connectorApi, isRecord, type ConnectorApi } from "./http.js";
 
 const API = "https://api.github.com";
 const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
@@ -38,19 +39,20 @@ export type GithubIssue = {
   readonly body?: string;
 };
 
-/** GitHub REST client. Create, comment and update issues only; it never accepts a token from a model parameter. */
 export class GithubClient {
-  readonly #fetch: typeof fetch;
-  readonly #timeoutMs: number;
+  readonly #api: ConnectorApi;
 
   constructor(options: GithubClientOptions) {
-    this.#fetch = options.fetch;
-    this.#timeoutMs = options.timeoutMs;
+    this.#api = connectorApi({
+      fetch: options.fetch,
+      timeoutMs: options.timeoutMs,
+      headers: { accept: "application/vnd.github+json", "user-agent": "aster-connector" },
+    });
   }
 
   async listRepositories(token: string, options: { readonly perPage?: number } = {}): Promise<GithubRepository[]> {
     const perPage = clamp(options.perPage ?? 20, 1, 50);
-    const body = await this.#get(token, `/user/repos?visibility=public&sort=updated&per_page=${perPage}`, false);
+    const body = await this.#api.get(token, `${API}/user/repos?visibility=public&sort=updated&per_page=${perPage}`, false);
     if (!Array.isArray(body)) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "GitHub response was invalid");
     return body.slice(0, perPage).flatMap((entry) => {
       if (!isRecord(entry) || typeof entry.full_name !== "string") return [];
@@ -75,9 +77,9 @@ export class GithubClient {
     const state = options.state ?? "open";
     if (!ISSUE_STATES.has(state)) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "state must be open, closed or all");
     const perPage = clamp(options.perPage ?? 20, 1, 50);
-    const body = await this.#get(
+    const body = await this.#api.get(
       token,
-      `/repos/${repo}/issues?state=${state}&sort=updated&direction=desc&per_page=${perPage}`,
+      `${API}/repos/${repo}/issues?state=${state}&sort=updated&direction=desc&per_page=${perPage}`,
       true,
     );
     if (!Array.isArray(body)) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "GitHub response was invalid");
@@ -92,7 +94,7 @@ export class GithubClient {
     if (!Number.isInteger(number) || number < 1 || number > 1_000_000_000) {
       throw new ConnectorError("CONNECTOR_INVALID_INPUT", "number must be a positive issue number");
     }
-    const body = await this.#get(token, `/repos/${repo}/issues/${number}`, true);
+    const body = await this.#api.get(token, `${API}/repos/${repo}/issues/${number}`, true);
     const issue = issueFrom(body);
     if (issue === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "GitHub response was invalid");
     return {
@@ -101,7 +103,6 @@ export class GithubClient {
     };
   }
 
-  /** Creates an issue. Only the new issue's identity is returned, never the upstream payload. */
   async createIssue(
     token: string,
     repo: string,
@@ -112,8 +113,8 @@ export class GithubClient {
     if (title === "" || title.length > MAX_TITLE) {
       throw new ConnectorError("CONNECTOR_INVALID_INPUT", "title must be 1-256 characters");
     }
-    const body = boundedBody(input.body ?? "");
-    const result = await this.#write(token, "POST", `/repos/${repo}/issues`, {
+    const body = boundedText(input.body ?? "", "body", MAX_BODY);
+    const result = await this.#api.write(token, "POST", `${API}/repos/${repo}/issues`, {
       title,
       ...(body === "" ? {} : { body }),
     });
@@ -130,9 +131,9 @@ export class GithubClient {
   ): Promise<{ readonly id: number; readonly issueNumber: number; readonly url: string }> {
     assertRepo(repo);
     assertNumber(number);
-    const comment = boundedBody(body);
+    const comment = boundedText(body, "body", MAX_BODY);
     if (comment === "") throw new ConnectorError("CONNECTOR_INVALID_INPUT", "comment body must not be empty");
-    const result = await this.#write(token, "POST", `/repos/${repo}/issues/${number}/comments`, { body: comment });
+    const result = await this.#api.write(token, "POST", `${API}/repos/${repo}/issues/${number}/comments`, { body: comment });
     if (!isRecord(result) || typeof result.id !== "number") {
       throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "GitHub response was invalid");
     }
@@ -163,7 +164,7 @@ export class GithubClient {
         throw new ConnectorError("CONNECTOR_INVALID_INPUT", "labels must be 1-20 names of at most 100 characters");
       }
     }
-    const result = await this.#write(token, "PATCH", `/repos/${repo}/issues/${number}`, {
+    const result = await this.#api.write(token, "PATCH", `${API}/repos/${repo}/issues/${number}`, {
       ...(input.state === undefined ? {} : { state: input.state }),
       ...(labels === undefined ? {} : { labels }),
     });
@@ -172,33 +173,6 @@ export class GithubClient {
     return { number: issue.number, state: issue.state, labels: issue.labels, url: issue.url };
   }
 
-  async #get(token: string, path: string, notFound: boolean): Promise<unknown> {
-    return connectorJson(`${API}${path}`, {
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/vnd.github+json",
-        "user-agent": "aster-connector",
-      },
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs, notFound });
-  }
-
-  async #write(token: string, method: "POST" | "PATCH", path: string, payload: unknown): Promise<unknown> {
-    return connectorWrite(`${API}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/vnd.github+json",
-        "user-agent": "aster-connector",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs });
-  }
-}
-
-function boundedBody(value: string): string {
-  if (value.length > MAX_BODY) throw new ConnectorError("CONNECTOR_INVALID_INPUT", `body must be at most ${MAX_BODY} characters`);
-  return value;
 }
 
 function assertNumber(number: number): void {
@@ -228,12 +202,4 @@ function issueFrom(value: unknown): GithubIssue | undefined {
 
 function assertRepo(repo: string): void {
   if (!REPO.test(repo)) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "repo must be owner/name");
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, Math.trunc(value)));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

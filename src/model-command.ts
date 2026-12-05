@@ -8,7 +8,6 @@ import {
 } from "./model-control.js";
 import { supplierOf, type SelectableSupplier } from "./model-policy.js";
 
-/** A parsed `$model` command. `undefined` from the parser means the text is ordinary chat. */
 export type ModelCommand =
   | { readonly kind: "status" }
   | { readonly kind: "list"; readonly supplier?: SelectableSupplier }
@@ -20,14 +19,8 @@ export const MODEL_COMMAND_PREFIX = "$model";
 
 const USAGE = "用法：$model 查看状态；$model list [opencode|commandcode]；$model primary 切回主模型；$model <model id> 切到指定模型。";
 
-/** Whole-message phrases that switch back without a prefix. Trailing sentence punctuation is allowed. */
 const PRIMARY_PHRASES = new Set(["切回主模型", "切回默认模型"]);
 
-/**
- * Recognise a command without ever guessing. Only a trimmed message that starts with the exact
- * `$model` token counts, plus a tiny set of whole-message Chinese phrases. Nothing is matched by
- * substring, so an ordinary sentence that happens to mention switching models stays a chat message.
- */
 export function parseModelCommand(text: string): ModelCommand | undefined {
   const trimmed = text.trim();
   if (trimmed === "") return undefined;
@@ -35,7 +28,6 @@ export function parseModelCommand(text: string): ModelCommand | undefined {
   if (PRIMARY_PHRASES.has(phrase)) return { kind: "primary" };
   if (!trimmed.startsWith(MODEL_COMMAND_PREFIX)) return undefined;
   const rest = trimmed.slice(MODEL_COMMAND_PREFIX.length);
-  // "$modelx" is not the command; a command prefix must stand alone.
   if (rest !== "" && !/^\s/u.test(rest)) return undefined;
   const tokens = rest.trim() === "" ? [] : rest.trim().split(/\s+/u);
   if (tokens.length === 0) return { kind: "status" };
@@ -56,25 +48,14 @@ export function parseModelCommand(text: string): ModelCommand | undefined {
 }
 
 export type ModelCommandOptions = {
-  /** The provider every selectable model belongs to (the declared gateway, not the upstream prefix). */
   readonly provider: string;
   readonly models: Models;
-  /** The configured automatic chain; its first entry is the primary. */
   readonly chain: readonly Model<Api>[];
   readonly state: ModelSwitchState;
-  /** Pre-built shared service. The agent passes the same instance the HTTP routes use. */
   readonly service?: ModelSelectionService;
   readonly log?: (line: string) => void;
 };
 
-/**
- * Host-side handler. It never calls a model: a switch must keep working when the current model is
- * exactly what the user is trying to escape. Returns `undefined` when the text is not a command.
- *
- * Every decision goes through `ModelSelectionService`, the same object `GET /api/v1/models` and
- * `POST /api/v1/models/select` use, so the text command and the buttons cannot disagree about the
- * live catalog or the selectable scope.
- */
 export function createModelCommandHandler(options: ModelCommandOptions): (text: string) => string | undefined {
   const log = options.log ?? ((line: string) => console.error(line));
   const primary = options.chain[0]!;

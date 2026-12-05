@@ -1,9 +1,3 @@
-// Blind secret injection vault: plaintext lives only inside this module (and in
-// the opt-in AES-256-GCM store on disk). Everything the agent sees is an opaque
-// {{secret:<id>:<field>}} handle resolved at the outbound edge, after a strict
-// per-secret domain allowlist + usage-scope check. Public APIs never return
-// plaintext; outbound-adjacent text passes through scrubSecrets().
-
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -40,7 +34,6 @@ export type SecretInjectionOutcome =
     status: "submitted";
     secretId: string;
     handles: Record<string, string>;
-    /** Submitted secret's metadata (no plaintext) — lets callers reuse field keys/id directly. */
     secret: SavedSecretMetadata;
   }
   | { status: "denied" | "cancelled" | "timeout" };
@@ -62,9 +55,6 @@ type PendingRequest = {
   timer: NodeJS.Timeout;
 };
 
-// Matches the tool-side SECRET_HANDLE_ANY shape exactly — any handle-shaped
-// token is validated (unknown ids throw SECRET_NOT_FOUND) rather than passing
-// through unresolved.
 const HANDLE_PATTERN = /\{\{secret:([A-Za-z0-9_-]+):([A-Za-z0-9_.-]+)\}\}/g;
 const REDACTED = "[REDACTED_SECRET]";
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
@@ -104,11 +94,6 @@ export class SecretInjectionVault {
     return this.pending.size;
   }
 
-  /**
-   * Opens a pending injection request. The returned outcome promise settles on
-   * submit/cancel/TTL expiry; while any request is pending the wait-active hook
-   * reports true so the caller can pause sub-agent timeout accounting.
-   */
   createInjectionRequest(input: {
     purpose: string;
     targetDomains: string[];
@@ -142,11 +127,6 @@ export class SecretInjectionVault {
     return { request: view, outcome };
   }
 
-  /**
-   * Validates the submitted values, stores the secret (ephemeral by default;
-   * AES-256-GCM persisted only when both the request allows it and the user
-   * opted in), settles the outcome with opaque handles and returns metadata.
-   */
   submit(requestId: string, input: SecretInjectionSubmitInput): SavedSecretMetadata {
     const pending = this.pending.get(requestId);
     if (pending === undefined) {
@@ -204,18 +184,11 @@ export class SecretInjectionVault {
     return [...this.pending.values()].map((entry) => entry.view);
   }
 
-  /** Fires when pendingCount crosses 0→1 (true) or 1→0 (false). */
   subscribeWaitActive(listener: (waiting: boolean) => void): () => void {
     this.waitActiveListeners.add(listener);
     return () => this.waitActiveListeners.delete(listener);
   }
 
-  /**
-   * Replaces {{secret:<id>:<field>}} handles in text with plaintext, after
-   * checking every touched secret against the target host (dot-boundary domain
-   * match on targetDomains) and the usage scope. Any failure throws a coded
-   * SecretVaultError and nothing is resolved.
-   */
   resolveHandlesInText(
     text: string,
     ctx: { targetHost: string; usage: "browser" | "http" },
@@ -252,12 +225,6 @@ export class SecretInjectionVault {
     return { resolved, containsSecret: matched.size > 0, matchedSecretValues: [...matched] };
   }
 
-  /**
-   * Removes every known plaintext (plus extraValues) from text — the raw value
-   * and its URL-encoded/base64/base64url forms. Values shorter than 6 chars
-   * are skipped entirely: their encodings are too collision-prone and the raw
-   * token would mangle ordinary words.
-   */
   scrubSecrets(text: string, extraValues?: string[]): string {
     const values = new Set<string>();
     for (const record of this.secrets.values()) {
@@ -279,7 +246,6 @@ export class SecretInjectionVault {
     return out;
   }
 
-  /** Metadata only — purpose, domains, field names; never a value. */
   listMetadata(filter?: { domain?: string; usage?: SecretUsageScope }): SavedSecretMetadata[] {
     const out: SavedSecretMetadata[] = [];
     for (const record of this.secrets.values()) {
@@ -302,7 +268,6 @@ export class SecretInjectionVault {
     return this.secrets.has(secretId);
   }
 
-  /** Removes the secret from memory and, when persisted, rewrites the vault file. */
   revoke(secretId: string): boolean {
     const record = this.secrets.get(secretId);
     if (record === undefined) return false;
@@ -311,21 +276,17 @@ export class SecretInjectionVault {
     return true;
   }
 
-  /** Drops every non-persisted secret (task end / abort cleanup). */
   purgeEphemeral(): void {
     for (const [id, record] of this.secrets) {
       if (!record.persisted) this.secrets.delete(id);
     }
   }
 
-  /** Settles outstanding requests as cancelled and stops their timers. */
   shutdown(): void {
     for (const id of [...this.pending.keys()]) {
       this.settleRequest(id, { status: "cancelled" });
     }
   }
-
-  // ---- internals ----
 
   private expireRequest(requestId: string): void {
     if (!this.pending.has(requestId)) return;
@@ -349,7 +310,6 @@ export class SecretInjectionVault {
       try {
         listener(waiting);
       } catch {
-        // A throwing listener never breaks vault state transitions.
       }
     }
   }
@@ -366,8 +326,6 @@ export class SecretInjectionVault {
       lastUsedAt: record.lastUsedAt === null ? null : new Date(record.lastUsedAt).toISOString(),
     };
   }
-
-  // ---- opt-in encrypted persistence ----
 
   private get secretsDir(): string | null {
     return this.dataDir === null ? null : join(this.dataDir, VAULT_DIR);
@@ -390,7 +348,6 @@ export class SecretInjectionVault {
     try {
       chmodSync(keyPath, 0o600);
     } catch {
-      // Windows has no POSIX mode bits; the ACL stays the platform default.
     }
     this.encryptionKey = key;
     return key;
@@ -513,7 +470,6 @@ function encodedForms(value: string): string[] {
   return forms;
 }
 
-/** tmp-file + rename write so a crash never leaves a half-written vault. */
 function atomicWrite(path: string, data: string): void {
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, data, { mode: 0o600 });
@@ -521,6 +477,5 @@ function atomicWrite(path: string, data: string): void {
   try {
     chmodSync(path, 0o600);
   } catch {
-    // Windows has no POSIX mode bits.
   }
 }

@@ -1,11 +1,6 @@
 import type { ServerResponse } from "node:http";
 import { PERSISTED_SSE_EVENTS, type SseEventStore } from "./event-store.js";
 
-/**
- * SSE fan-out for the single-owner adapter. Every connected client receives the same events; there
- * is no replay, so a reconnecting client re-reads history and takes the new snapshot.
- */
-
 export type SseEventName =
   | "snapshot"
   | "request.queued"
@@ -52,7 +47,6 @@ export class EventHub {
     this.heartbeat.unref();
   }
 
-  /** Attach the durable cursor store (spec 02): notification events persist before fan-out. */
   attachStore(store: SseEventStore): void {
     this.store = store;
   }
@@ -65,7 +59,6 @@ export class EventHub {
     return this.clients.size;
   }
 
-  /** Register a response that already has the SSE headers, and optionally send its first events. */
   add(res: ServerResponse, initial: readonly { event: SseEventName; data: unknown }[] = []): () => void {
     if (this.closed) {
       res.end();
@@ -73,7 +66,6 @@ export class EventHub {
     }
     const id = this.nextId++;
     this.clients.set(id, { id, res });
-    // Browser EventSource reconnect delay; harmless for the fetch-based clients.
     this.write(res, "retry: 2000\n\n");
     for (const event of initial) this.sendTo(res, event.event, event.data);
     const remove = () => this.clients.delete(id);
@@ -83,8 +75,6 @@ export class EventHub {
   }
 
   broadcast(event: SseEventName, data: unknown): void {
-    // Persist first, fan out second: a client that disconnects mid-broadcast can still replay
-    // the event from the durable cursor (spec 02 §3.2).
     const cursorId = this.store !== undefined && PERSISTED_SSE_EVENTS.has(event)
       ? this.store.append(event, data)
       : undefined;
@@ -99,7 +89,6 @@ export class EventHub {
     this.write(res, `${idLine}event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
   }
 
-  /** Persisted events after a cursor as plain data (for the /events/poll endpoint). */
   storeEventsAfter(after: number): { id: number; event: string; data: unknown; createdAt: number; replayed: true }[] {
     if (this.store === undefined) return [];
     return this.store.after(after).map((stored) => ({
@@ -111,12 +100,8 @@ export class EventHub {
     }));
   }
 
-  /** Replay persisted events after a cursor onto a freshly connected response, marked replayed. */
   replayAfter(res: ServerResponse, after: number): number {
     if (this.store === undefined) return 0;
-    // Paginate until the client is fully caught up: after() caps each batch, and stopping at the
-    // first one would silently drop every notification beyond it (the live stream only covers
-    // events that happen after this connection opened).
     let total = 0;
     let cursor = after;
     for (;;) {
@@ -127,7 +112,7 @@ export class EventHub {
       }
       total += events.length;
       const lastId = events[events.length - 1]!.id;
-      if (lastId <= cursor) break; // 防御：游标不动时避免死循环
+      if (lastId <= cursor) break;
       cursor = lastId;
     }
     return total;
@@ -154,7 +139,6 @@ export class EventHub {
       try {
         res.end();
       } catch {
-        // The client already went away.
       }
     }
     this.clients.clear();

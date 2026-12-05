@@ -2,15 +2,8 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-
-/**
- * Persistent trigger rules for the two-level inbox.
- *
- * The user configures rules in natural language through the main agent; this store keeps them in
- * SQLite so a restart cannot drop automation. `matchRules` is deliberately deterministic — exact
- * event-kind plus attribute equality — because the inbox's fast path must never depend on a model
- * call to decide whether a worker wakes up.
- */
+import { stmtCache, type PreparedStatement } from "../../sqlite.js";
+import { requireText as sharedRequireText } from "../../records.js";
 
 export type TriggerDeliveryMode = "notify" | "summary" | "silent_if_empty";
 
@@ -38,7 +31,6 @@ export type TriggerRule = {
   readonly name: string;
   readonly enabled: boolean;
   readonly eventKind: string;
-  /** Flat attribute equalities an event must satisfy for this rule to fire. */
   readonly sourceFilter: Readonly<Record<string, string>>;
   readonly objectiveTemplate: string;
   readonly allowedTools: readonly string[];
@@ -64,7 +56,6 @@ export type CreateTriggerRuleInput = {
 
 export type UpdateTriggerRuleInput = Partial<Omit<CreateTriggerRuleInput, "ruleId">>;
 
-/** A normalized inbox event; `attributes` carries the flat fields the filter matches against. */
 export type TriggerEvent = {
   readonly kind: string;
   readonly source?: string;
@@ -104,22 +95,14 @@ type RuleDbRow = {
   updated_at: string;
 };
 
-function requireText(value: string | undefined, field: string): string {
-  const trimmed = typeof value === "string" ? value.trim() : "";
-  if (trimmed.length === 0) {
-    throw new TriggerRuleError("TRIGGER_RULE_INVALID", `${field} must not be empty`);
-  }
-  if (trimmed.length > MAX_TEXT_CHARS) {
-    throw new TriggerRuleError("TRIGGER_RULE_INVALID", `${field} is too long`);
-  }
-  return trimmed;
-}
+const requireText = (value: string | undefined, field: string): string =>
+  sharedRequireText(value, field, MAX_TEXT_CHARS, (message) => new TriggerRuleError("TRIGGER_RULE_INVALID", message));
 
 function parseFilter(json: string): Record<string, string> {
   try {
     const parsed: unknown = JSON.parse(json);
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const out: Record<string, string> = {};
+    const out: Record<string, string> = Object.create(null) as Record<string, string>;
     for (const [key, value] of Object.entries(parsed)) {
       if (typeof value === "string") out[key] = value;
     }
@@ -159,7 +142,7 @@ function ruleRow(record: RuleDbRow): TriggerRule {
 }
 
 function validateFilter(filter: Readonly<Record<string, string>> | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null) as Record<string, string>;
   for (const [key, value] of Object.entries(filter ?? {})) {
     if (Object.keys(out).length >= MAX_FILTER_KEYS) {
       throw new TriggerRuleError("TRIGGER_RULE_INVALID", "sourceFilter has too many keys");
@@ -194,14 +177,18 @@ function validateDeliveryMode(mode: TriggerDeliveryMode | undefined): TriggerDel
 
 export class SqliteTriggerRuleStore {
   readonly #db: DatabaseSync;
+  #enabledByKind: Map<string, TriggerRule[]> | null = null;
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.#db = new DatabaseSync(path);
+    this.#stmt = stmtCache(this.#db);
     this.#db.exec("PRAGMA busy_timeout = 5000");
     this.#db.exec("PRAGMA foreign_keys = ON");
     for (const statement of TRIGGER_RULES_SCHEMA_SQL) this.#db.exec(statement);
   }
+
+  readonly #stmt: (sql: string) => PreparedStatement;
 
   close(): void {
     this.#db.close();
@@ -222,7 +209,7 @@ export class SqliteTriggerRuleStore {
       modelHint: input.modelHint === undefined ? null : clip(input.modelHint.trim()),
     };
     try {
-      this.#db.prepare(`INSERT INTO runtime_trigger_rules
+      this.#stmt(`INSERT INTO runtime_trigger_rules
         (rule_id, name, enabled, event_kind, source_filter_json, objective_template,
          allowed_tools_json, delivery_mode, require_approval_for_writes, model_hint, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
@@ -246,13 +233,14 @@ export class SqliteTriggerRuleStore {
       }
       throw new TriggerRuleError("TRIGGER_RULE_STORE", message);
     }
+    this.#enabledByKind = null;
     const created = this.getRule(ruleId);
     if (created === undefined) throw new TriggerRuleError("TRIGGER_RULE_STORE", "rule vanished after insert");
     return created;
   }
 
   getRule(ruleId: string): TriggerRule | undefined {
-    const row = this.#db.prepare("SELECT * FROM runtime_trigger_rules WHERE rule_id = ?").get(ruleId) as RuleDbRow | undefined;
+    const row = this.#stmt("SELECT * FROM runtime_trigger_rules WHERE rule_id = ?").get(ruleId) as RuleDbRow | undefined;
     return row === undefined ? undefined : ruleRow(row);
   }
 
@@ -260,7 +248,7 @@ export class SqliteTriggerRuleStore {
     const sql = options.enabledOnly === true
       ? "SELECT * FROM runtime_trigger_rules WHERE enabled = 1 ORDER BY created_at, rule_id"
       : "SELECT * FROM runtime_trigger_rules ORDER BY created_at, rule_id";
-    return (this.#db.prepare(sql).all() as RuleDbRow[]).map(ruleRow);
+    return (this.#stmt(sql).all() as RuleDbRow[]).map(ruleRow);
   }
 
   updateRule(ruleId: string, patch: UpdateTriggerRuleInput, now = new Date().toISOString()): TriggerRule {
@@ -281,7 +269,7 @@ export class SqliteTriggerRuleStore {
       requireApprovalForWrites: patch.requireApprovalForWrites ?? existing.requireApprovalForWrites,
       modelHint: patch.modelHint === undefined ? existing.modelHint : clip(patch.modelHint.trim()) || null,
     };
-    this.#db.prepare(`UPDATE runtime_trigger_rules SET
+    this.#stmt(`UPDATE runtime_trigger_rules SET
       name = ?, enabled = ?, event_kind = ?, source_filter_json = ?, objective_template = ?,
       allowed_tools_json = ?, delivery_mode = ?, require_approval_for_writes = ?, model_hint = ?,
       updated_at = ?
@@ -298,6 +286,7 @@ export class SqliteTriggerRuleStore {
       now,
       ruleId,
     );
+    this.#enabledByKind = null;
     const updated = this.getRule(ruleId);
     if (updated === undefined) throw new TriggerRuleError("TRIGGER_RULE_STORE", "rule vanished after update");
     return updated;
@@ -308,23 +297,33 @@ export class SqliteTriggerRuleStore {
   }
 
   deleteRule(ruleId: string): boolean {
-    const changes = this.#db.prepare("DELETE FROM runtime_trigger_rules WHERE rule_id = ?").run(ruleId);
+    const changes = this.#stmt("DELETE FROM runtime_trigger_rules WHERE rule_id = ?").run(ruleId);
+    this.#enabledByKind = null;
     return Number(changes.changes) > 0;
   }
 
-  /**
-   * Deterministic matcher for the inbox fast path: a rule fires when it is enabled, its event kind
-   * equals the event's, and every `sourceFilter` entry equals the event's attribute of the same
-   * key (`source` also resolves the top-level `event.source`).
-   */
   matchRules(event: TriggerEvent): readonly TriggerRule[] {
     if (typeof event.kind !== "string" || event.kind.length === 0) return [];
+    const candidates = this.#enabledIndex().get(event.kind);
+    if (candidates === undefined || candidates.length === 0) return [];
     const attributes = event.attributes ?? {};
     const valueOf = (key: string): unknown =>
       key === "source" && event.source !== undefined ? event.source : attributes[key];
-    return this.listRules({ enabledOnly: true }).filter((rule) =>
-      rule.eventKind === event.kind
-      && Object.entries(rule.sourceFilter).every(([key, expected]) => String(valueOf(key) ?? "") === expected),
+    return candidates.filter((rule) =>
+      Object.entries(rule.sourceFilter).every(([key, expected]) => String(valueOf(key) ?? "") === expected),
     );
+  }
+
+  #enabledIndex(): ReadonlyMap<string, readonly TriggerRule[]> {
+    if (this.#enabledByKind === null) {
+      const index = new Map<string, TriggerRule[]>();
+      for (const rule of this.listRules({ enabledOnly: true })) {
+        const bucket = index.get(rule.eventKind);
+        if (bucket === undefined) index.set(rule.eventKind, [rule]);
+        else bucket.push(rule);
+      }
+      this.#enabledByKind = index;
+    }
+    return this.#enabledByKind;
   }
 }

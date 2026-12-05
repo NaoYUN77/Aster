@@ -14,24 +14,15 @@ import {
   type McpServerEntry,
 } from "./mcp-store.js";
 
+import { McpManagerError } from "./mcp-errors.js";
+
 const MAX_SERVERS = 8;
 const TEST_TIMEOUT_MS = 5_000;
 const WARNING_INDEX = /^servers\[(\d+)\]:/;
 
-export class McpManagerError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-    readonly status = 400,
-  ) {
-    super(message);
-    this.name = "McpManagerError";
-  }
-}
+export { McpManagerError };
 
-/** List shape: the runtime summary plus safe config echo (never resolved secrets). */
 export type McpServerView = McpServerSummary & {
-  /** `false` for host-managed servers (local connector processes) that do not live in mcp.json. */
   readonly managed: boolean;
   readonly command?: string;
   readonly args?: readonly string[];
@@ -50,11 +41,8 @@ export type McpManagerOptions = {
   readonly configPath: string;
   readonly explicit: boolean;
   readonly host: McpHost;
-  /** Summary provider whose server list tracks the applied config. */
   readonly oauth: Pick<McpOAuthService, "listServers" | "updateConfig">;
-  /** Host-injected servers (stdio connectors); they are never editable through this API. */
   readonly extraServers?: readonly McpServerConfig[];
-  /** Applies the returned extension delta to the tool registry and sub-agent list. */
   readonly applyExtensions?: (result: McpApplyResult) => void;
   readonly broadcast?: (event: SseEventName, data: unknown) => void;
   readonly env?: NodeJS.ProcessEnv;
@@ -63,11 +51,6 @@ export type McpManagerOptions = {
   readonly now?: () => number;
 };
 
-/**
- * Runtime CRUD for `mcp.json`: every mutation validates the merged document, writes the file
- * atomically, hot-reloads connections through `McpHost.applyConfig`, mirrors the new server list
- * into the OAuth service, and reports `mcp.changed` so the Web UI refreshes without a restart.
- */
 export class McpManager {
   readonly #configPath: string;
   readonly #host: McpHost;
@@ -170,10 +153,6 @@ export class McpManager {
     });
   }
 
-  /**
-   * Dry-run a candidate entry: validate it, then probe reachability (HTTP fetch or stdio command
-   * resolution). Nothing is written and no connection is opened.
-   */
   async test(input: unknown): Promise<McpTestResult> {
     const started = this.#now();
     const latency = () => Math.max(0, this.#now() - started);
@@ -237,7 +216,6 @@ export class McpManager {
     return false;
   }
 
-  /** Serialize file mutations: two writers racing would interleave reads and lose one update. */
   #queue<T>(operation: () => Promise<T>): Promise<T> {
     const run = this.#writing.then(operation, operation);
     this.#writing = run.then(() => {}, () => {});
@@ -252,10 +230,6 @@ export class McpManager {
     }
   }
 
-  /**
-   * Validate → write → hot-reload → mirror → broadcast. `changedNames` scopes validation warnings:
-   * an unrelated legacy entry that fails today must not block an edit to a healthy server.
-   */
   async #commit(servers: McpServerEntry[], changedNames: ReadonlySet<string>): Promise<McpServerView[]> {
     if (servers.length > MAX_SERVERS) {
       throw new McpManagerError("MCP_CONFIG_INVALID", `at most ${MAX_SERVERS} servers are allowed`, 400);
@@ -283,7 +257,6 @@ export class McpManager {
 
     await writeMcpFile(this.#configPath, candidate);
 
-    // The file owns its names; host-managed extras fill the rest, exactly like startup merging.
     const fileNames = new Set(validated.config.servers.map((server) => server.name));
     const merged: McpFileConfig = {
       ...validated.config,
@@ -298,8 +271,6 @@ export class McpManager {
         const applied = await this.#host.applyConfig(merged);
         this.#applyExtensions?.(applied);
       } catch (error) {
-        // The file is already written; a restart reconciles. Report the failure so the caller
-        // knows the running set diverges from the file.
         throw new McpManagerError(
           "MCP_RELOAD_FAILED",
           `MCP config saved but hot-reload failed (${(error as { code?: string }).code ?? "UNKNOWN"})`,
@@ -312,7 +283,6 @@ export class McpManager {
     return (await this.list()).items;
   }
 
-  /** Build a canonical raw entry from a create body or a patch over `existing`. */
   #entryFromBody(body: unknown, existing: McpServerEntry | undefined): McpServerEntry {
     if (typeof body !== "object" || body === null || Array.isArray(body)) {
       throw new McpManagerError("MCP_CONFIG_INVALID", "request body must be an object", 400);

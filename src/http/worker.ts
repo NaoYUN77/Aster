@@ -6,14 +6,6 @@ import type { ModelSelectionService } from "../model-control.js";
 import type { TextRequest } from "../messages.js";
 import type { RequestModelInfo, WebRequestRow, WebRequestStatus, WebRequestStore } from "./store.js";
 
-/**
- * One FIFO worker for the single-owner conversation.
- *
- * A request is claimed from `web_requests` and handed to `agent.reply()`. Only one runs at a time,
- * which is what keeps two devices from writing the same durable conversation simultaneously.
- * Progress is broadcast over SSE; the final text stays in the durable transcript.
- */
-
 export type SteerSubmission = {
   status(): Promise<"queued" | "placed" | "done" | "unanswered">;
   abort(): Promise<"aborted" | "already_placed" | "settled">;
@@ -21,11 +13,6 @@ export type SteerSubmission = {
 
 export type WebAgent = {
   reply(request: TextRequest, signal: AbortSignal): Promise<string | undefined>;
-  /**
-   * Join the running durable run. `done` settles with the projected assistant message, if any;
-   * the worker tracks it in the background and never awaits it on shutdown. `submission` is the
-   * durable handle the worker needs to requeue a promoted row when the steer is withdrawn.
-   */
   steer(request: TextRequest): Promise<{
     readonly steerId: string;
     readonly done: Promise<UiMessage | undefined>;
@@ -42,10 +29,8 @@ export type RequestWorkerOptions = {
   readonly agent: WebAgent;
   readonly hub: EventHub;
   readonly ownerId: string;
-  /** Serializes model turns with host notifications and routine runs. */
   readonly gate?: AgentGate;
   readonly log?: (line: string) => void;
-  /** How long shutdown waits for the current generation before aborting it. */
   readonly shutdownTimeoutMs?: number;
 };
 
@@ -55,7 +40,6 @@ export type PromoteResult =
   | {
     readonly ok: false;
     readonly reason: "not_queued";
-    /** Current web status of the row, or null when it no longer exists. */
     readonly requestStatus: WebRequestStatus | null;
   };
 
@@ -65,7 +49,6 @@ type ActiveRun = {
   readonly done: Promise<void>;
 };
 
-/** A steer admitted into a run, kept until it settles so abort can requeue a promoted row. */
 type PendingSteer = {
   readonly steerId: string;
   readonly requestId: string;
@@ -111,11 +94,8 @@ export class RequestWorker {
   private loopPromise: Promise<void> | undefined;
   private running: ActiveRun | undefined;
   private cleanupTimer: NodeJS.Timeout | undefined;
-  /** Serializes claim/start decisions with promote, so only one run can ever hold the slot. */
   private transition: Promise<unknown> = Promise.resolve();
-  /** Steer ids admitted by this process, so an HTTP retry does not broadcast the same user row twice. */
   private readonly admittedSteers = new Set<string>();
-  /** Steers that have not settled yet, keyed by steer id. Abort uses this to withdraw queued ones. */
   private readonly pendingSteers = new Map<string, PendingSteer>();
 
   constructor(options: RequestWorkerOptions) {
@@ -146,7 +126,6 @@ export class RequestWorker {
     this.loopPromise = this.loop();
   }
 
-  /** Wake the loop after an enqueue. Cheap and idempotent. */
   notify(): void {
     const wake = this.wakeUp;
     this.wakeUp = undefined;
@@ -156,7 +135,6 @@ export class RequestWorker {
   private waitForWork(): Promise<void> {
     return new Promise((resolve) => {
       this.wakeUp = resolve;
-      // A missed wake-up must not park the queue forever; the poll is only a backstop.
       const timer = setTimeout(() => {
         if (this.wakeUp === resolve) this.wakeUp = undefined;
         resolve();
@@ -165,11 +143,6 @@ export class RequestWorker {
     });
   }
 
-  /**
-   * Run `work` with no other claim/start decision in flight. The lock is held only for the
-   * transition, never for the duration of a run; promote awaits `agent.steer` under it because a
-   * steer must be decided against the same running request the queue decision saw.
-   */
   private serialize<T>(work: () => T | Promise<T>): Promise<T> {
     const previous = this.transition;
     let release!: () => void;
@@ -198,11 +171,9 @@ export class RequestWorker {
         continue;
       }
       if (outcome.kind === "idle") await this.waitForWork();
-      // "started": the run is active; the next turn observes it as busy and waits for it.
     }
   }
 
-  /** Take the running slot and launch the generation. Only called under `serialize`. */
   private beginRun(row: WebRequestRow): void {
     const controller = new AbortController();
     const settled = Promise.withResolvers<void>();
@@ -229,11 +200,7 @@ export class RequestWorker {
         text: row.text,
       }, controller.signal);
       const text = this.gate === undefined ? await runReply() : await this.gate.run(runReply);
-      // An abort (or a shutdown) wins even if the generation raced to a result.
       if (!this.store.isRunning(row.request_id)) return;
-      // The agent answers nothing when it declines a request (it ignores every non-owner sender).
-      // The web adapter always sends the owner id, so this is a defensive path: the row completes
-      // without an assistant bubble, and clients get no done event rather than an empty message.
       if (text === undefined) {
         this.log(`Request ${row.request_id} completed without a reply`);
         this.store.markDone(row.request_id, "", {
@@ -268,7 +235,6 @@ export class RequestWorker {
     }
   }
 
-  /** The assistant row to append right after `request.done`; durable id when the transcript has it. */
   private async doneMessage(
     requestId: string,
     clientMessageId: string,
@@ -284,7 +250,6 @@ export class RequestWorker {
     } catch (error) {
       this.log(`Could not read the transcript for request.done: ${error instanceof Error ? error.message : String(error)}`);
     }
-    // A host-side `$model` reply produces no durable turn, so it gets a request-scoped id.
     return {
       id: `req:${requestId}`,
       role: "assistant",
@@ -306,24 +271,16 @@ export class RequestWorker {
     }
   }
 
-  /**
-   * Inject text into the running request. Unlike `reply`, this never queues a new web request: the
-   * durable submission joins the current run. The path id protects a late steer from landing on a
-   * newer request; without a running request we still call the agent so an idempotent replay of a
-   * known steer succeeds, and a genuinely new steer is refused with NO_ACTIVE_REQUEST.
-   */
   async steer(
     requestId: string,
     clientMessageId: string,
     text: string,
-    /** The queue row this steer came from; if the steer is withdrawn, that row returns to the queue. */
     queueRequestId?: string,
   ): Promise<{ ok: true; steerId: string } | { ok: false; reason: "no_active_request" | "not_active" }> {
     const active = this.running;
     if (active !== undefined && active.requestId !== requestId) return { ok: false, reason: "not_active" };
     if (active !== undefined
       && (active.controller.signal.aborted || this.store.get(requestId)?.status !== "running")) {
-      // The run is aborting or has already settled; accepting a steer now would never be answered.
       return { ok: false, reason: "no_active_request" };
     }
     const steerId = `steer:${clientMessageId}`;
@@ -345,8 +302,6 @@ export class RequestWorker {
       queueRequestId,
       submission: result.submission,
     });
-    // A replay of an already-admitted steer returns the same durable submission; do not show the
-    // user message twice. Clients also dedupe by steerId, which covers a replay after a restart.
     if (!this.admittedSteers.has(result.steerId)) {
       if (this.admittedSteers.size >= 1_000) this.admittedSteers.clear();
       this.admittedSteers.add(result.steerId);
@@ -359,14 +314,11 @@ export class RequestWorker {
       });
     }
     this.log(`Steer ${result.steerId} admitted to request ${requestId} (${text.length} chars)`);
-    // Background only: a late steer can start one more run, and this is the event that carries its
-    // answer. Shutdown never waits on it, and a settle failure is a log line, not a request failure.
     void result.done.then((message) => {
       this.pendingSteers.delete(result.steerId);
       if (message !== undefined) {
         this.hub.broadcast("steer.done", { requestId, steerId: result.steerId, message });
       } else {
-        // Withdrawn (abort) or otherwise answered with nothing: never leave the queue row dangling.
         this.requeuePromoted(queueRequestId);
       }
     }).catch((error: unknown) => {
@@ -376,7 +328,6 @@ export class RequestWorker {
     return { ok: true, steerId: result.steerId };
   }
 
-  /** Put a promoted row back into the queue when its steer can no longer be answered. */
   private requeuePromoted(requestId: string | undefined): void {
     if (requestId === undefined) return;
     const row = this.store.get(requestId);
@@ -386,7 +337,6 @@ export class RequestWorker {
     this.notify();
   }
 
-  /** Abort queued steers of a stopped run so the promoted rows can be claimed again. */
   private async withdrawPendingSteers(runId: string): Promise<void> {
     for (const steer of [...this.pendingSteers.values()]) {
       if (steer.requestId !== runId) continue;
@@ -407,14 +357,6 @@ export class RequestWorker {
     }
   }
 
-  /**
-   * Take one queued message out of the FIFO and make it take effect now.
-   *
-   * With a run active, the text is injected through the same steer path and the row becomes
-   * `promoted`. With nothing running, the row starts immediately ahead of older queued rows. The
-   * decision, the status transition and the injection are serialized with the worker's claim, so
-   * two runs can never hold the slot. A replay on an already-promoted row is idempotent.
-   */
   async promote(requestId: string): Promise<PromoteResult> {
     return this.serialize(async (): Promise<PromoteResult> => {
       const row = this.store.get(requestId);
@@ -426,18 +368,15 @@ export class RequestWorker {
       }
 
       const running = this.running;
-      // An aborted run in teardown is not a steer target: its durable inbox is being withdrawn.
       const steerable = running !== undefined
         && !running.controller.signal.aborted
         && this.store.get(running.requestId)?.status === "running";
       if (running !== undefined && !steerable) {
-        // Let the aborted run settle before this message takes the single run slot.
         await running.done;
       }
 
       if (running !== undefined && steerable) {
         if (!this.store.markPromoted(requestId)) {
-          // The worker claimed it under us (or it settled); report what actually happened.
           const fresh = this.store.get(requestId);
           this.broadcastQueue();
           return fresh?.status === "promoted"
@@ -445,21 +384,17 @@ export class RequestWorker {
             : { ok: false, reason: "not_queued", requestStatus: fresh?.status ?? null };
         }
         this.broadcastQueue();
-        // Abort can land between the decision and the injection; re-check before touching the run.
         if (!running.controller.signal.aborted && this.store.get(running.requestId)?.status === "running") {
           let steered: Awaited<ReturnType<RequestWorker["steer"]>>;
           try {
             steered = await this.steer(running.requestId, row.client_message_id, row.text, requestId);
           } catch (error) {
-            // Nothing joined the run; put the row back so a retry can try again.
             this.store.revertPromoted(requestId);
             this.broadcastQueue();
             throw error;
           }
           if (steered.ok) return { ok: true, mode: "steered", steerId: steered.steerId };
         }
-        // The run was aborted or went idle between the check and the injection. Wait for the web
-        // slot to clear (its execute may still be settling) and then start this message instead.
         await running.done;
       }
 
@@ -475,9 +410,6 @@ export class RequestWorker {
     });
   }
 
-  /**
-   * Abort a queued or running request. Throws stable codes the route maps to 404/409.
-   */
   abort(requestId: string): { ok: true } | { ok: false; reason: "not_found" | "not_active" } {
     const result = this.store.markAborted(requestId);
     if (!result.found) return { ok: false, reason: "not_found" };
@@ -487,11 +419,9 @@ export class RequestWorker {
     if (result.previous === "queued") this.broadcastQueue();
     if (result.previous === "running" && this.running?.requestId === requestId) {
       this.running.controller.abort();
-      // A steer still queued in the inbox would otherwise settle unanswered and strand its row.
       void this.withdrawPendingSteers(requestId).catch((error: unknown) => {
         this.log(`pending steer withdrawal failed: ${errorCodeOf(error)}`);
       });
-      // The durable run must stop too; the wait alone does not cancel it.
       void this.agent.abort().catch((error: unknown) => {
         this.log(`agent.abort() failed: ${error instanceof Error ? error.message : String(error)}`);
       });
@@ -525,7 +455,6 @@ export class RequestWorker {
   }
 }
 
-/** Derive the reported model metadata without parsing user-visible text. */
 export function modelInfo(
   requested: { readonly id: string; readonly label: string; readonly kind: "primary" | "manual" | "auto" },
   message: UiMessage,

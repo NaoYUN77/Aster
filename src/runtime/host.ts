@@ -32,52 +32,24 @@ import {
   type UpdateTriggerRuleInput,
 } from "./oneshot/index.js";
 
-/**
- * The v7 runtime host: one lightweight coordinator that owns every durable runtime store, the
- * one-shot runner, the deterministic event router and the orphan-lease reaper. HTTP routes and
- * the agent's tool-output spill hook call its high-level methods; the host never calls a model.
- *
- * Layout: stores share `<dataDir>/runtime.sqlite` (WAL, busy_timeout); every run's artifacts and
- * checkpoints live under `<workspaceDir>/runs/` so the owner agent can also reach them with its
- * ordinary file tools. Boot always reaps the previous process's leftover leases, then a timer
- * keeps expiring them while the process lives.
- */
-
-/** Delivery-lease identity for the in-process worker_direct dispatcher. */
 const HOST_WORKER_ID = "runtime-host";
-/** Claim lease long enough to cover rule matching plus cold-starting a worker. */
 const HOST_CLAIM_LEASE_MS = 60_000;
-/** Default orphan-lease sweep cadence. */
 const DEFAULT_REAPER_INTERVAL_MS = 30_000;
-/** Receipts untouched for this long are presumed abandoned by a dead worker. */
 const DEFAULT_RECEIPT_STALE_MS = 5 * 60_000;
-/** Runs the host remembers `done` promises for; older entries drop out of `waitRun`. */
 const RUN_TRACK_LIMIT = 512;
-/** Fixed run id for tool-output spills produced by the main agent's tool wrapper. */
 export const MAIN_AGENT_SPILL_RUN_ID = "main";
 
 export type RuntimeHostOptions = {
-  /** Directory holding `runtime.sqlite`. */
   readonly dataDir: string;
-  /** Run artifacts/checkpoints root: `<workspaceDir>/runs`. */
   readonly workspaceDir: string;
-  /**
-   * Worker executed by every one-shot run (trigger dispatch, run-now, approval resume).
-   * Resolved lazily so the host can open before the agent exists.
-   */
   readonly worker?: () => OneShotWorker | undefined;
-  /** Deterministic router configuration: generic rules, quiet hours, fallback action. */
   readonly router?: RouterConfig;
   readonly now?: () => number;
   readonly reaperIntervalMs?: number;
   readonly receiptStaleMs?: number;
-  /** Abort signal: on abort the reaper stops and the host closes. */
   readonly signal?: AbortSignal;
-  /** Observer fired after each ingest with the stored row and the route decision. */
   readonly onEvent?: (event: RuntimeEvent, decision: RouteDecision) => void;
-  /** Observer fired when a worker exits for approval (after its checkpoint is durable). */
   readonly onNeedsApproval?: (event: NeedsApprovalEvent) => void;
-  /** Observer fired once per settled run with its contract-valid envelope. */
   readonly onFinished?: (envelope: RunExitEnvelope) => void;
   readonly log?: (line: string) => void;
 };
@@ -101,7 +73,6 @@ export type RuntimeEventIngestResult = {
   readonly inserted: boolean;
   readonly event: RuntimeEvent;
   readonly decision: RouteDecision;
-  /** Worker runs started for this event (worker_direct only). */
   readonly dispatched: readonly DispatchedRun[];
 };
 
@@ -119,7 +90,6 @@ export type RunDirectoryEntry = {
   readonly runId: string;
   readonly updatedAtMs: number;
   readonly artifacts: readonly { readonly name: string; readonly bytes: number }[];
-  /** Present when a checkpoint file exists; `consumed` flips once a decision lands. */
   readonly checkpoint?: { readonly consumed: boolean; readonly approvalId: string };
 };
 
@@ -141,7 +111,6 @@ export type WaitRunResult =
   | { readonly timedOut: false; readonly envelope: RunExitEnvelope }
   | { readonly timedOut: true };
 
-/** Scalar event attributes the trigger-rule matcher can compare against. */
 function eventAttributes(event: Pick<RuntimeEvent, "kind" | "source" | "payload">): Record<string, unknown> {
   const out: Record<string, unknown> = { kind: event.kind, source: event.source };
   const payload = event.payload;
@@ -155,7 +124,6 @@ function eventAttributes(event: Pick<RuntimeEvent, "kind" | "source" | "payload"
   return out;
 }
 
-/** `{{key}}` placeholders resolve against event attributes; unknown keys stay literal. */
 function renderObjective(template: string, attributes: Record<string, unknown>): string {
   return template.replace(/\{\{\s*([A-Za-z0-9_.-]{1,64})\s*\}\}/g, (match, key: string) =>
     attributes[key] === undefined ? match : String(attributes[key]));
@@ -218,8 +186,6 @@ export class RuntimeHost {
       log: (line) => this.#log(line),
     });
 
-    // Whatever the previous process left behind is orphaned by definition: tear it down before
-    // the runtime accepts work, then keep sweeping on a timer while this process lives.
     const boot = this.leases.reapAllOnBoot();
     if (boot.reaped.length > 0) {
       this.#log(`runtime reaper: cleared ${boot.reaped.length} orphaned lease(s) from the previous process`);
@@ -278,19 +244,12 @@ export class RuntimeHost {
     void started.done.catch(() => undefined);
   }
 
-  /** Cold-start a run through the shared tracking path. */
   launch(input: OneShotLaunchInput): { readonly runId: string } {
     const started = this.runner.startRun(input, this.#worker());
     this.#track(started);
     return { runId: started.runId };
   }
 
-  /**
-   * Route then persist one event. Enabled trigger rules are the authoritative worker_direct
-   * matcher — their `sourceFilter` compares event attributes the generic router never sees —
-   * so a rule hit overrides the router's decision before enqueue. A worker_direct delivery is
-   * then drained in-process: claimed, dispatched to every matching rule and completed.
-   */
   ingestEvent(input: RuntimeEventIngestInput): RuntimeEventIngestResult {
     const now = this.#now();
     const attributes = eventAttributes({
@@ -337,11 +296,6 @@ export class RuntimeHost {
     return { ...result, decision, dispatched };
   }
 
-  /**
-   * Claim every deliverable worker_direct event and hand it to the trigger rules it matches.
-   * The claim/completion pair keeps at-least-once semantics: a host that dies between claim and
-   * complete leaves an expiring lease another process can take over.
-   */
   #drainWorkerDirect(now: number): DispatchedRun[] {
     const dispatched: DispatchedRun[] = [];
     for (;;) {
@@ -379,7 +333,6 @@ export class RuntimeHost {
     }
   }
 
-  /** Operator-fired run of one rule: works on enabled and disabled rules alike. */
   triggerRuleNow(ruleId: string): { readonly runId: string } {
     const rule = this.triggerRules.getRule(ruleId);
     if (rule === undefined) {
@@ -393,7 +346,6 @@ export class RuntimeHost {
     });
   }
 
-  /** Kill a live run: abort signal, lease revoke, then await teardown. */
   async cancelRun(runId: string): Promise<RunExitEnvelope> {
     const envelope = await this.runner.cancelRun(runId, "cancelled via API");
     if (envelope === undefined) {
@@ -402,7 +354,6 @@ export class RuntimeHost {
     return envelope;
   }
 
-  /** Settle a pending approval: approve respawns a fresh worker on the checkpoint; deny consumes it. */
   async resolveApproval(approvalId: string, decision: "approved" | "denied"): Promise<ApprovalResolution> {
     const pending = this.#findCheckpoint(approvalId);
     if (pending === undefined) {
@@ -422,7 +373,6 @@ export class RuntimeHost {
     return { resolved: "approved", runId: run.runId, checkpointPath: pending.path };
   }
 
-  /** The run's `done` promise when the host still tracks it, else undefined. */
   async waitRun(runId: string, timeoutMs: number): Promise<WaitRunResult | undefined> {
     const done = this.#runs.get(runId);
     if (done === undefined) return undefined;
@@ -437,7 +387,6 @@ export class RuntimeHost {
     return outcome === "done" ? { timedOut: false, envelope: await done } : { timedOut: true };
   }
 
-  /** Bounded slice of `runs/<runId>/artifacts/<name>`; ids are validated path segments. */
   readArtifactSlice(
     runId: string,
     name: string,
@@ -449,17 +398,14 @@ export class RuntimeHost {
     );
   }
 
-  /** Spill sink for the main agent's tool wrapper; shares the runs tree with workers. */
   spillToolOutput(toolName: string, rawText: string, options: SpillOptions = {}): SpillResult {
     return this.artifacts.spillOversizedToolOutput(MAIN_AGENT_SPILL_RUN_ID, toolName, rawText, options);
   }
 
-  /** True when `path` (workspace-relative or absolute) lands inside the runs root. */
   isArtifactPath(path: string): boolean {
     return this.artifacts.isInsideRuns(resolve(this.artifacts.workspaceDir, path));
   }
 
-  /** Unconsumed approval checkpoints on disk, newest first. Survives restarts by construction. */
   pendingApprovals(): PendingApproval[] {
     const out: PendingApproval[] = [];
     for (const runId of this.#runDirs()) {
@@ -479,7 +425,6 @@ export class RuntimeHost {
     return out.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
   }
 
-  /** Run directory listing for the workbench, newest first. */
   listRuns(limit = 50): RunDirectoryEntry[] {
     const rows: RunDirectoryEntry[] = [];
     for (const runId of this.#runDirs()) {
@@ -496,11 +441,9 @@ export class RuntimeHost {
           try {
             artifacts.push({ name, bytes: statSync(join(dir, "artifacts", name)).size });
           } catch {
-            /* artifact vanished mid-listing */
           }
         }
       } catch {
-        /* no artifacts directory yet */
       }
       const checkpoint = this.#readCheckpoint(this.checkpoints.checkpointPath(runId));
       rows.push({
@@ -515,7 +458,6 @@ export class RuntimeHost {
     return rows.sort((a, b) => b.updatedAtMs - a.updatedAtMs).slice(0, Math.max(1, limit));
   }
 
-  /** Workbench overview: live workers, approvals, leases, queue tails and trigger rules. */
   overview(): RuntimeOverview {
     const recent = this.events.listEvents({ limit: 200 });
     return {
@@ -533,7 +475,6 @@ export class RuntimeHost {
     return this.events.listEvents(filter);
   }
 
-  /** Dead-letter workbench retry: fresh attempts, back in the queue. */
   requeueDeadLetter(eventId: string): RuntimeEvent {
     return this.events.requeueDeadLetter(eventId, this.#now());
   }
@@ -550,10 +491,6 @@ export class RuntimeHost {
     return this.triggerRules.deleteRule(ruleId);
   }
 
-  /**
-   * Graceful close: stop the reaper, cancel live runs and wait for their teardown to settle,
-   * then close every SQLite handle. Idempotent — the abort hook and the owner may both call it.
-   */
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
@@ -594,7 +531,6 @@ export class RuntimeHost {
     }
   }
 
-  /** Locate the checkpoint file holding `approvalId`; consumed rows still resolve for conflict checks. */
   #findCheckpoint(approvalId: string): { readonly path: string; readonly checkpoint: ApprovalCheckpoint } | undefined {
     for (const runId of this.#runDirs()) {
       const path = this.checkpoints.checkpointPath(runId);

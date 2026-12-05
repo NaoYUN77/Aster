@@ -1,22 +1,10 @@
-/**
- * Standing tasks ("routines"): a host-owned schedule that makes the agent act without a chat
- * message. The name avoids the engine's own `Task`: a routine is a *business object* with a
- * trigger, a run and a delivery, while a durable task is one recoverable unit of execution.
- *
- * Only schedules are in scope here. Event triggers arrive in the second batch and bind a routine to
- * a watcher source; the run and delivery halves are identical, which is why the table already
- * carries a trigger kind instead of assuming a clock.
- */
-
 export type RoutineMode = "notify" | "agent";
-/** `always` sends every run; `report` suppresses a run whose answer is `NO_REPORT`. */
 export type RoutineDelivery = "always" | "report";
 export type RoutineStatus = "active" | "paused" | "stopped";
 export type ScheduleKind = "daily" | "weekly" | "every";
 export type RunStatus = "queued" | "running" | "succeeded" | "failed" | "suppressed" | "skipped";
 export type RunTrigger = "schedule" | "manual";
 
-/** The sentinel an agent run returns when a report-only task has nothing to say. */
 export const NO_REPORT = "NO_REPORT";
 
 export const WEEKDAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
@@ -30,14 +18,11 @@ export type RoutineSchedule =
 export const ROUTINE_DEFAULTS = {
   timezone: "Asia/Shanghai",
   maxPerOwner: 50,
-  /** A floor that stops a typo from turning into a model call every minute. */
   minIntervalMinutes: 5,
-  /** 0 means no hard cap; the daily summary and anomaly alert are the backstop. */
   maxRunsPerDay: 0,
   runTimeoutMs: 600_000,
   summaryLocalTime: "21:00",
   retentionDays: 90,
-  /** A slot missed by more than this is skipped instead of replayed. */
   catchUpGraceHours: 6,
   maxAttempts: 2,
   retryDelaySec: 120,
@@ -46,12 +31,10 @@ export const ROUTINE_DEFAULTS = {
 
 export type RoutinesConfig = {
   readonly enabled: boolean;
-  /** ROUTINES_PAUSED=1 is the process-level kill switch: no run is dispatched. */
   readonly paused: boolean;
   readonly timezone: string;
   readonly maxPerOwner: number;
   readonly minIntervalMinutes: number;
-  /** 0 disables the hard cap (the confirmed default). */
   readonly maxRunsPerDay: number;
   readonly runTimeoutMs: number;
   readonly summaryEnabled: boolean;
@@ -117,7 +100,6 @@ export type RunRow = {
   readonly trigger: RunTrigger;
   readonly status: RunStatus;
   readonly scheduledFor: string | null;
-  /** Retry backoff and event coalescing land here; a queued run is only claimable after it. */
   readonly notBefore: string | null;
   readonly startedAt: string | null;
   readonly finishedAt: string | null;
@@ -147,7 +129,6 @@ export type RoutineTickResult = {
   readonly failed: number;
 };
 
-/** What the scheduler hands the agent for one run. */
 export type RoutineRunRequest = {
   readonly routineId: number;
   readonly title: string;
@@ -163,10 +144,6 @@ export type RoutineRunRequest = {
 
 export type RoutineRunner = (request: RoutineRunRequest) => Promise<{ conversationId: number; text: string }>;
 
-/**
- * One SQLite file, one writer. `routine_runs` is the durable ledger: the unique (routine, run key)
- * pair is what makes a restart, a replay or a double tick harmless.
- */
 export const ROUTINE_SCHEMA_SQL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS routines (
      id INTEGER PRIMARY KEY AUTOINCREMENT,

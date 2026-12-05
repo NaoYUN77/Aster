@@ -14,28 +14,12 @@ import type { EventHub } from "./http/events.js";
 import type { McpAuthConfig, McpFileConfig, McpHttpServerConfig, McpServerConfig } from "./mcp-config.js";
 import { mcpErrorCode, mcpOAuthClientOptions, mcpOAuthStatePath, type McpHost, type McpServerRuntimeInfo } from "./mcp.js";
 import { FileOAuthStateStore } from "./mcp-oauth-store.js";
+import { McpOAuthServiceError, type McpOAuthErrorCode } from "./mcp-errors.js";
 
 const PENDING_TTL_MS = 10 * 60_000;
 const MAX_PENDING_FLOWS = 64;
 
-export type McpOAuthErrorCode =
-  | "MCP_SERVER_NOT_FOUND"
-  | "MCP_OAUTH_NOT_CONFIGURED"
-  | "MCP_OAUTH_STATE_INVALID"
-  | "MCP_OAUTH_REDIRECT_INVALID"
-  | "MCP_OAUTH_CANCELLED"
-  | "MCP_OAUTH_FAILED";
-
-export class McpOAuthServiceError extends Error {
-  constructor(
-    readonly code: McpOAuthErrorCode,
-    message: string,
-    readonly httpStatus = 400,
-  ) {
-    super(message);
-    this.name = "McpOAuthServiceError";
-  }
-}
+export { McpOAuthServiceError, type McpOAuthErrorCode };
 
 export type McpServerSummary = {
   readonly name: string;
@@ -91,20 +75,13 @@ export type McpOAuthServiceOptions = {
   readonly hub?: EventHub;
   readonly onAuthorized?: (serverName: string) => Promise<{ toolCount: number } | void>;
   readonly log?: (line: string) => void;
-  /** Test seam for `startMcpSignIn`. */
   readonly startSignIn?: (options: McpSignInOptions) => Promise<McpSignInStart>;
-  /** Test seam for `completeMcpSignIn`. */
   readonly completeSignIn?: (
     options: McpSignInOptions & { authorization: McpSignInRedirect; response: McpAuthorizationResponse },
   ) => Promise<void>;
-  /** Test seam for wall clock. */
   readonly now?: () => number;
 };
 
-/**
- * Coordinates two-phase MCP OAuth (`startMcpSignIn` + `completeMcpSignIn`) for the Web API and
- * live-reconnects authorized MCP servers without restarting Aster.
- */
 export class McpOAuthService {
   #servers: readonly McpServerConfig[];
   readonly #dataDir: string;
@@ -131,7 +108,6 @@ export class McpOAuthService {
     this.#now = options.now ?? (() => Date.now());
   }
 
-  /** Point the service at a freshly applied server list after a hot reload. */
   updateConfig(config: McpFileConfig | undefined): void {
     this.#servers = config?.servers ?? [];
   }

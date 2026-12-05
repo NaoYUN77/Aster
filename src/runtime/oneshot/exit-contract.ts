@@ -1,18 +1,8 @@
 import type { ArtifactKind, ArtifactPointer } from "./artifact-store.js";
 
-/**
- * The structured exit contract every one-shot worker returns to the main agent.
- *
- * The envelope is the *only* thing that crosses the worker boundary, so its size is contract, not
- * convention: the whole serialized envelope stays under ~800 tokens. `enforceExitContract` is the
- * enforcement point — it clips every field deterministically, and when a `spill` sink is provided
- * it moves oversized text into an artifact and ships the pointer instead of the bytes.
- */
-
 export type RunExitStatus = "succeeded" | "partial" | "needs_approval" | "cancelled" | "failed";
 
 export const EXIT_CONTRACT_LIMITS = {
-  /** Serialized-envelope character cap; ~4 chars per token keeps the envelope under ~800 tokens. */
   envelopeChars: 3_200,
   summaryChars: 1_200,
   keyFacts: 8,
@@ -38,7 +28,6 @@ export type PendingApprovalRef = {
   readonly approvalId: string;
   readonly toolName: string;
   readonly summary: string;
-  /** Where the resume checkpoint was written; a fresh worker reads it after the user approves. */
   readonly checkpointPath: string;
   readonly idempotencyKey: string;
 };
@@ -58,7 +47,6 @@ export type RunExitEnvelope = {
   readonly status: RunExitStatus;
   readonly summary: string;
   readonly keyFacts: readonly string[];
-  /** Pointers only — artifact bodies are never inlined into the envelope. */
   readonly artifacts: readonly ArtifactPointer[];
   readonly pendingApproval?: PendingApprovalRef;
   readonly blockers: readonly string[];
@@ -66,7 +54,6 @@ export type RunExitEnvelope = {
   readonly metrics: ExitMetrics;
 };
 
-/** Fields the runner accepts from a worker; the runner stamps runId/jobId/metrics itself. */
 export type WorkerOutcome = {
   readonly status?: Exclude<RunExitStatus, "needs_approval" | "cancelled">;
   readonly summary?: string;
@@ -84,7 +71,6 @@ export type RawExitInput = Omit<Partial<RunExitEnvelope>, "version" | "metrics" 
   readonly metrics: ExitMetrics;
 };
 
-/** Optional sink used to move oversized text out of the envelope into the runs tree. */
 export type ExitContractDeps = {
   readonly spill?: (name: string, content: string, kind: ArtifactKind, hint?: string) => ArtifactPointer;
 };
@@ -123,13 +109,6 @@ function sanitizeSideEffect(record: SideEffectRecord): SideEffectRecord {
   });
 }
 
-/**
- * Clip `raw` into a contract-valid envelope. The order matters: the summary is shortened first
- * (spilling its full text to an artifact when a sink is attached, so nothing is lost), collection
- * fields are capped, then — if the serialized envelope still exceeds the size budget — optional
- * collections are dropped from the tail until the envelope fits. The result is always light enough
- * to hand to the main agent without a second pass.
- */
 export function enforceExitContract(raw: RawExitInput, deps: ExitContractDeps = {}): RunExitEnvelope {
   const artifacts: ArtifactPointer[] = Array.isArray(raw.artifacts)
     ? raw.artifacts.slice(0, EXIT_CONTRACT_LIMITS.artifacts).map(sanitizePointer)
@@ -183,8 +162,6 @@ export function enforceExitContract(raw: RawExitInput, deps: ExitContractDeps = 
     },
   };
 
-  // Final budget pass: shed optional payload until the serialized envelope fits. Facts go first,
-  // then blockers, then side effects, then artifact pointers — the summary and status always stay.
   const mutable = envelope as {
     -readonly [K in keyof RunExitEnvelope]: RunExitEnvelope[K];
   };

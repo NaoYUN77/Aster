@@ -14,10 +14,6 @@ import type { ToolAuthority, ToolRegistry } from "../tools.js";
 import { evaluateSensitiveOperation, type ApprovalEvaluation } from "./policy.js";
 import type { ApprovalService } from "./service.js";
 
-/**
- * Durable signal delivered to a parked `ToolTask` when the owner decides a sensitive operation
- * approval. Persisted inside the task's memos so process restarts never lose pending approvals.
- */
 export const ApprovalDecisionSignal = defineSignal({
   name: "aster.approvals.decision",
   version: 1,
@@ -33,7 +29,6 @@ export type DurableApprovalGateOptions = {
   readonly registry: Pick<ToolRegistry, "lookup">;
   readonly authority?: ToolAuthority;
   readonly resolveWriteBoundary: (conversationId: string) => string;
-  /** Return a non-empty denial reason if this conversation is unattended (e.g. dreaming/routine). */
   readonly unattendedDenialReason?: (
     conversationId: string,
     evaluation: Extract<ApprovalEvaluation, { readonly sensitive: true }>,
@@ -53,7 +48,6 @@ function canonicalValue(value: unknown): unknown {
   return value;
 }
 
-/** Deterministic signal key binding one approval decision to the exact tool name and arguments. */
 export function approvalSignalKey(toolName: string, args: unknown): string {
   const digest = createHash("sha256")
     .update(JSON.stringify({ tool: toolName, args: canonicalValue(args) }))
@@ -63,14 +57,6 @@ export function approvalSignalKey(toolName: string, args: unknown): string {
 
 const ABORTED_DIAGNOSTIC_CODES = new Set(["aborted", "abandoned", "interrupted", "restart_limit"]);
 
-/**
- * `beforeTool` Gate Sleep extension for sensitive operations (pi-durable 1.7.0).
- *
- * Instead of holding an in-memory Promise inside `tool.execute()`, main-agent sensitive calls
- * park at the `beforeTool` gate with `{ sleep: { signals, until } }`. While parked, the call
- * holds no invocation, shows `status: "sleeping"` in `pi.live.tools`, and resumes transparently
- * across process restarts once the owner decides via `ApprovalService.resolve()`.
- */
 export function createDurableApprovalGateExtension(options: DurableApprovalGateOptions): Extension {
   const authority = options.authority ?? "owner";
   const log = options.log ?? ((line: string) => console.error(line));
@@ -81,8 +67,6 @@ export function createDurableApprovalGateExtension(options: DurableApprovalGateO
       hook(ToolTask, {
         beforeTool: async (call, api, ctx) => {
           const record = options.registry.lookup(call.name);
-          // Unknown, disabled, unavailable, or unauthorized tools are rejected by `review()` in
-          // `execute()` without prompting the owner for an approval that could never run.
           if (record === undefined || record.state !== "available") return undefined;
           if (authority !== "owner" && record.authz !== "read") return undefined;
 
@@ -118,8 +102,6 @@ export function createDurableApprovalGateExtension(options: DurableApprovalGateO
             return undefined;
           }
 
-          // Memoize ID and deadline so gate wakes (reopen / extension reload) keep the same
-          // approval row and original expiration deadline instead of resetting the clock.
           const approvalId = await api.memo(
             `aster.approval.id.${signalKey}`,
             `apr_${randomBytes(12).toString("hex")}`,
@@ -180,10 +162,6 @@ export function createDurableApprovalGateExtension(options: DurableApprovalGateO
   });
 }
 
-/**
- * Connect an opened `Harness` to `ApprovalService` so owner decisions deliver durable signals
- * directly into sleeping `ToolTask`s, and reconcile any hydrated pending rows against live tasks.
- */
 export async function bindDurableApprovals(
   approvals: ApprovalService,
   harness: Harness,

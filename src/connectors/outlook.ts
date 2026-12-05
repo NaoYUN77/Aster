@@ -1,15 +1,20 @@
 import { ConnectorError } from "./errors.js";
-import { clip, connectorJson, connectorWrite } from "./http.js";
+import { clamp } from "../records.js";
+import {
+  boundedText as boundedField,
+  clip,
+  connectorApi,
+  emailList,
+  isRecord,
+  type ConnectorApi,
+} from "./http.js";
 
 const API = "https://graph.microsoft.com/v1.0";
 const MESSAGE_ID = /^[A-Za-z0-9_=+./-]{1,512}$/;
 const SELECT = "id,subject,from,receivedDateTime,bodyPreview";
 const DETAIL_SELECT = "id,subject,from,toRecipients,ccRecipients,receivedDateTime,body,bodyPreview,webLink";
 const MAX_BODY_CHARS = 20_000;
-const EMAIL = /^[^\s@,<>]+@[^\s@,<>]+\.[^\s@,<>]+$/;
-const MAX_RECIPIENTS = 20;
 const MAX_SUBJECT = 256;
-/** Well-known folders mail may be moved to. deleteditems/recoverableitems are deliberately absent. */
 const MOVE_FOLDERS = new Set(["inbox", "archive", "drafts", "sentitems", "junkemail"]);
 
 export type OutlookClientOptions = {
@@ -33,25 +38,20 @@ export type OutlookMessage = OutlookMessageSummary & {
   readonly truncated: boolean;
 };
 
-/** Microsoft Graph mail client. Send, reply and flag/move only; nothing here deletes a message. */
 export class OutlookClient {
-  readonly #fetch: typeof fetch;
-  readonly #timeoutMs: number;
+  readonly #api: ConnectorApi;
 
   constructor(options: OutlookClientOptions) {
-    this.#fetch = options.fetch;
-    this.#timeoutMs = options.timeoutMs;
+    this.#api = connectorApi(options);
   }
 
-  /** The most recent inbox messages, newest first. */
   async listMessages(token: string, options: { readonly maxResults?: number } = {}): Promise<OutlookMessageSummary[]> {
     const top = clamp(options.maxResults ?? 10, 1, 50);
     const params = new URLSearchParams({ "$top": String(top), "$select": SELECT, "$orderby": "receivedDateTime desc" });
-    const body = await this.#get(token, `/me/mailFolders/inbox/messages?${params.toString()}`, false);
+    const body = await this.#api.get(token, `${API}/me/mailFolders/inbox/messages?${params.toString()}`, false);
     return messagesFrom(body, top);
   }
 
-  /** Graph `$search` over the whole mailbox. The query is quoted for KQL; quotes are rejected. */
   async searchMessages(
     token: string,
     query: string,
@@ -62,14 +62,14 @@ export class OutlookClient {
     if (q.includes('"')) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "query must not contain double quotes");
     const top = clamp(options.maxResults ?? 10, 1, 50);
     const params = new URLSearchParams({ "$top": String(top), "$select": SELECT, "$search": `"${q}"` });
-    const body = await this.#get(token, `/me/messages?${params.toString()}`, false);
+    const body = await this.#api.get(token, `${API}/me/messages?${params.toString()}`, false);
     return messagesFrom(body, top);
   }
 
   async getMessage(token: string, id: string): Promise<OutlookMessage> {
     if (!MESSAGE_ID.test(id)) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "message id is invalid");
     const params = new URLSearchParams({ "$select": DETAIL_SELECT });
-    const body = await this.#get(token, `/me/messages/${encodeURIComponent(id)}?${params.toString()}`, true);
+    const body = await this.#api.get(token, `${API}/me/messages/${encodeURIComponent(id)}?${params.toString()}`, true);
     const summary = summaryFrom(body);
     if (summary === undefined) throw new ConnectorError("CONNECTOR_UPSTREAM_UNAVAILABLE", "Microsoft Graph response was invalid");
     const content = isRecord(body) && isRecord(body.body) && typeof body.body.content === "string"
@@ -86,7 +86,6 @@ export class OutlookClient {
     };
   }
 
-  /** Sends a plain-text message; Graph answers 202 with no body. */
   async sendMessage(
     token: string,
     input: { readonly to: string; readonly subject: string; readonly body: string },
@@ -97,7 +96,7 @@ export class OutlookClient {
       throw new ConnectorError("CONNECTOR_INVALID_INPUT", "subject must be 1-256 characters");
     }
     const body = boundedText(input.body, "body");
-    await this.#write(token, "POST", "/me/sendMail", {
+    await this.#api.write(token, "POST", `${API}/me/sendMail`, {
       message: {
         subject,
         body: { contentType: "Text", content: body },
@@ -116,7 +115,7 @@ export class OutlookClient {
     if (!MESSAGE_ID.test(id)) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "message id is invalid");
     const body = boundedText(comment, "comment");
     if (body.trim() === "") throw new ConnectorError("CONNECTOR_INVALID_INPUT", "comment must not be empty");
-    await this.#write(token, "POST", `/me/messages/${encodeURIComponent(id)}/reply`, { comment: body });
+    await this.#api.write(token, "POST", `${API}/me/messages/${encodeURIComponent(id)}/reply`, { comment: body });
     return { replied: true, inReplyTo: id };
   }
 
@@ -133,10 +132,10 @@ export class OutlookClient {
       throw new ConnectorError("CONNECTOR_INVALID_INPUT", "move_to must be inbox, archive, drafts, sentitems or junkemail");
     }
     if (input.isRead !== undefined) {
-      await this.#write(token, "PATCH", `/me/messages/${encodeURIComponent(id)}`, { isRead: input.isRead });
+      await this.#api.write(token, "PATCH", `${API}/me/messages/${encodeURIComponent(id)}`, { isRead: input.isRead });
     }
     if (input.moveTo !== undefined) {
-      await this.#write(token, "POST", `/me/messages/${encodeURIComponent(id)}/move`, { destinationId: input.moveTo });
+      await this.#api.write(token, "POST", `${API}/me/messages/${encodeURIComponent(id)}/move`, { destinationId: input.moveTo });
     }
     return {
       id,
@@ -145,41 +144,11 @@ export class OutlookClient {
     };
   }
 
-  async #get(token: string, path: string, notFound: boolean): Promise<unknown> {
-    return connectorJson(`${API}${path}`, {
-      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs, notFound });
-  }
-
-  async #write(token: string, method: "POST" | "PATCH", path: string, payload: unknown): Promise<unknown> {
-    return connectorWrite(`${API}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/json",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    }, { fetch: this.#fetch, timeoutMs: this.#timeoutMs });
-  }
 }
 
 function boundedText(value: string, field: string): string {
-  if (value.length > MAX_BODY_CHARS) {
-    throw new ConnectorError("CONNECTOR_INVALID_INPUT", `${field} must be at most ${MAX_BODY_CHARS} characters`);
-  }
-  return value.trim() === "" ? "" : value;
-}
-
-function emailList(value: string): string[] {
-  const addresses = value.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "");
-  if (addresses.length === 0 || addresses.length > MAX_RECIPIENTS) {
-    throw new ConnectorError("CONNECTOR_INVALID_INPUT", `to must list 1-${MAX_RECIPIENTS} addresses`);
-  }
-  for (const address of addresses) {
-    if (!EMAIL.test(address)) throw new ConnectorError("CONNECTOR_INVALID_INPUT", "to contains an invalid email address");
-  }
-  return addresses;
+  const text = boundedField(value, field, MAX_BODY_CHARS);
+  return text.trim() === "" ? "" : text;
 }
 
 function messagesFrom(body: unknown, limit: number): OutlookMessageSummary[] {
@@ -219,7 +188,6 @@ function formatAddress(value: unknown): string {
   return address !== "" ? address : name;
 }
 
-/** Graph returns HTML by default; strip tags and decode the few entities that commonly appear. */
 function plainText(content: string, contentType: string): string {
   if (contentType.toLowerCase() !== "html") return content.trim();
   return decodeEntities(
@@ -246,12 +214,4 @@ function decodeEntities(value: string): string {
       const code = Number(digits);
       return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
     });
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, Math.trunc(value)));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

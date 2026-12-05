@@ -11,15 +11,8 @@ import { configureEnvProxy, resolveMcpConfigPaths } from "./config.js";
 import { mcpOAuthClientOptions, openMcpConnection } from "./mcp.js";
 import { readMcpConfig, type McpAuthConfig, type McpServerConfig } from "./mcp-config.js";
 
-// The callback URL is opened in the operator's browser; keep the window short but workable.
 const CALLBACK_TIMEOUT_MS = 10 * 60_000;
 
-/**
- * Authorize one remote MCP server using pi-mcp's two-phase sign-in flow:
- * tries refreshing stored tokens first, then opens a loopback callback server and also accepts
- * a pasted redirect URL on stdin (for headless/SSH environments where localhost cannot be reached).
- * Cross-process token refreshes are coordinated via `FileOAuthStateStore.withRefreshLock()`.
- */
 async function main(): Promise<void> {
   configureEnvProxy();
   const target = process.argv[2];
@@ -29,7 +22,6 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Same resolution as the bot, so MCP_CONFIG and DATA_DIR are read from one place and cannot disagree.
   const { dataDir, mcpConfigPath, mcpConfigExplicit } = resolveMcpConfigPaths();
   const read = await readMcpConfig(mcpConfigPath, mcpConfigExplicit);
   if (read.error !== undefined) {
@@ -150,14 +142,11 @@ function isOAuthServer(server: McpServerConfig): server is OAuthServer {
 try {
   await main();
 } catch (error) {
-  // Errors can carry URLs and server responses; print the kind, not the payload.
   if (error instanceof McpSignInCancelledError) {
     console.error("MCP authorization cancelled or timed out.");
   } else if (error instanceof OAuthError) {
     console.error(`MCP authorization failed: ${error.code}`);
   } else {
-    // A network failure is the common cause and its message is opaque ("fetch failed"); the syscall code
-    // (ECONNRESET, ENOTFOUND) says what to check without exposing any endpoint or response body.
     const cause = (error as { cause?: { code?: unknown } } | null)?.cause;
     const code = typeof cause?.code === "string" && /^[A-Z0-9_]{2,32}$/.test(cause.code) ? cause.code : undefined;
     console.error(code === undefined ? "MCP authorization failed." : `MCP authorization failed: network error (${code})`);
