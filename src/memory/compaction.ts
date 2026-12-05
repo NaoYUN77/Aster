@@ -477,11 +477,24 @@ export function createHarnessConfirmDeps(harness: Harness): CompactionConfirmDep
   };
 }
 
-export const SUMMARY_SYSTEM_PROMPT = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a continuity narrative that another LLM will use to continue the work.
+export const SUMMARY_SYSTEM_PROMPT = `You are a context summarization assistant. Read the conversation and output ONLY a concise structured handover narrative for the next LLM turn.
 
-Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the narrative.
+Do NOT continue the conversation. Do NOT answer pending user questions. Do NOT invent facts.
+Preserve dates and times exactly as stated: never invent or complete a missing year, month, or day — when the source gives only a month and a day, write only the month and the day. Do not emit any structured JSON state block: the host appends the exact working state separately.
 
-Preserve, in concise prose or short lists: the goal, key decisions and their rationale, constraints and preferences, what is done, what is in progress, what is blocked, the next steps, and critical references (exact file paths, function names, error messages). If the conversation starts with an earlier summary, preserve its information and fold the newer messages into it. Do not invent facts. Preserve dates and times exactly as stated: never invent or complete a missing year, month, or day — when the source gives only a month and a day, write only the month and the day. Do not emit any structured state block: the host appends the exact working state separately.`;
+Always organize the narrative using these exact headings (omit a bullet only if genuinely none; fold earlier summary facts into the same sections):
+## Goal & Status
+- Current goal, what is completed, what is in progress, and what is blocked.
+## Hard Constraints (DO NOT VIOLATE)
+- Copy every explicit user ban, tool restriction (e.g., "do NOT run bash", "use built-in tools only"), style/language rule, and safety preference verbatim.
+## Failed Attempts (DO NOT RETRY)
+- Record every tool call, command, or approach that already failed, its exact error/reason, and the alternative to use instead so the next turn never retries it.
+## Active File Paths & Edits
+- Exact verbatim file paths, symbol/function names, and what was modified or still needs editing.
+## Decisions & Rationale
+- Key decisions, rationale, and exact error messages or dates.
+## Exact Next Steps
+- Concrete immediate next actions and commands agreed upon (e.g., running tests before committing).`;
 
 const TOOL_RESULT_MAX_CHARS = 2_000;
 
@@ -889,7 +902,10 @@ function serializeMessages(messages: readonly Message[], skipHeadSummary: boolea
       if (calls.length > 0) parts.push(`[Assistant tool calls]: ${calls.join("; ")}`);
     } else if (message.role === "toolResult") {
       const text = messageText(message);
-      if (text.length > 0) parts.push(`[Tool result]: ${truncateToolResult(text)}`);
+      if (text.length > 0) {
+        const tag = `${message.toolName}${message.isError ? " ERROR" : ""}`;
+        parts.push(`[Tool result (${tag})]: ${truncateToolResult(text)}`);
+      }
     }
   }
   return parts.join("\n\n");
