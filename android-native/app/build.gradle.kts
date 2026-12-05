@@ -13,8 +13,8 @@ android {
         applicationId = "com.aster.mobile"
         minSdk = 24
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.6.4"
+        versionCode = 13
+        versionName = "0.6.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // The EasyTier JNI .so only ships for arm64-v8a (see crates/aster-easytier-jni).
