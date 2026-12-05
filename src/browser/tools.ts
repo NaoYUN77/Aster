@@ -1,5 +1,6 @@
 import { defineTool, type ToolExecutionResult } from "@earendil-works/pi-durable";
-import { bool, int, num, obj, opt, str, union, lit } from "@earendil-works/pi-schema";
+import { bool, int, num, obj, opt, str } from "@earendil-works/pi-schema";
+import { stringEnum } from "../schema-helpers.js";
 import type { GovernedTool } from "../tools.js";
 import { errorCode, toolJson, toolFailure } from "../tool-results.js";
 import type { SecretInjectionVault } from "../secrets/injection-vault.js";
@@ -375,7 +376,7 @@ export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
     name: "browser_tabs",
     description: "List, switch, open or close browser tabs. Actions: list | switch | new | close.",
     parameters: obj({
-      action: union([lit("list"), lit("switch"), lit("new"), lit("close")], { description: "Tab action" }),
+      action: stringEnum(["list", "switch", "new", "close"], { description: "Tab action" }),
       index: opt(int({ minimum: 0, description: "Tab index for switch/close" })),
       url: opt(str({ maxLength: 4096, description: "URL for action=new" })),
     }),
@@ -450,8 +451,8 @@ export function createBrowserTools(deps: BrowserToolDeps): GovernedTool[] {
       + "latest screenshot, suspends your timeout, then returns {action, code?}: 'continue' resumes, "
       + "'submit_code' carries the entered code, 'abort' stops the task.",
     parameters: obj({
-      kind: union(
-        [lit("qr_scan"), lit("verification_code"), lit("captcha_interactive"), lit("manual_login")],
+      kind: stringEnum(
+        ["qr_scan", "verification_code", "captcha_interactive", "manual_login"],
         { description: "Handoff kind shown to the owner" },
       ),
       title: str({ minLength: 1, maxLength: 200, description: "Short title for the handoff card" }),

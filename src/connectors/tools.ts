@@ -1,7 +1,8 @@
 import {
   defineExtension, defineTool, type Extension, type ToolExecutionResult, type ToolRegistration,
 } from "@earendil-works/pi-durable";
-import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { stringEnum } from "../schema-helpers.js";
 import type { GovernedTool } from "../tools.js";
 import { toolJson, toolFailure } from "../tool-results.js";
 import { ConnectorError, connectorCode, safeConnectorMessage } from "./errors.js";
@@ -136,11 +137,11 @@ const SPOTIFY_URIS = arr(str({ minLength: 14, maxLength: 64 }), {
   maxItems: 100,
   description: "spotify:track or spotify:episode uris to append (1-100)",
 });
-const PLAYBACK_ACTION = oneOf(["play", "pause", "next", "previous", "shuffle", "repeat", "volume", "seek"], {
+const PLAYBACK_ACTION = stringEnum(["play", "pause", "next", "previous", "shuffle", "repeat", "volume", "seek"], {
   description: "Playback action; shuffle needs shuffle, repeat needs repeat, volume needs volume_percent, seek needs position_ms",
 });
 const SHUFFLE = opt(bool({ description: "Shuffle state for action=shuffle" }));
-const REPEAT = opt(oneOf(["off", "context", "track"], { description: "Repeat mode for action=repeat" }));
+const REPEAT = opt(stringEnum(["off", "context", "track"], { description: "Repeat mode for action=repeat" }));
 const VOLUME_PERCENT = opt(int({ minimum: 0, maximum: 100, description: "Volume percent for action=volume" }));
 const POSITION_MS = opt(int({ minimum: 0, maximum: 3_600_000, description: "Seek position in milliseconds for action=seek" }));
 
@@ -417,7 +418,7 @@ const TOOL_SPECS: readonly StoredSpec[] = [
       connection: CONNECTION,
       repo: REPO,
       number: ISSUE_NUMBER,
-      state: opt(oneOf(["open", "closed"], { description: "New issue state" })),
+      state: opt(stringEnum(["open", "closed"], { description: "New issue state" })),
       labels: opt(LABELS),
     }),
     replay: "unsafe",
@@ -481,7 +482,7 @@ const TOOL_SPECS: readonly StoredSpec[] = [
       connection: CONNECTION,
       id: MESSAGE_ID,
       is_read: opt(bool({ description: "New read state" })),
-      move_to: opt(oneOf(["inbox", "archive", "drafts", "sentitems", "junkemail"], {
+      move_to: opt(stringEnum(["inbox", "archive", "drafts", "sentitems", "junkemail"], {
         description: "Destination folder",
       })),
     }),
