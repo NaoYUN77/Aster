@@ -159,6 +159,16 @@ export interface EventFilter {
 
 export class SqliteRuntimeEventStore {
   readonly #db: DatabaseSync;
+  readonly #stmts = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
+
+  #stmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
+    let stmt = this.#stmts.get(sql);
+    if (stmt === undefined) {
+      stmt = this.#db.prepare(sql);
+      this.#stmts.set(sql, stmt);
+    }
+    return stmt;
+  }
 
   constructor(path: string, options: { readonly readOnly?: boolean } = {}) {
     this.#db = new DatabaseSync(path, options.readOnly === true ? { readOnly: true } : {});
@@ -193,7 +203,7 @@ export class SqliteRuntimeEventStore {
     const notBefore = requireEpoch(input.notBefore ?? now, "notBefore");
     const eventId = input.eventId ?? randomUUID();
     return this.#transaction(() => {
-      const inserted = this.#db.prepare(`INSERT OR IGNORE INTO runtime_events
+      const inserted = this.#stmt(`INSERT OR IGNORE INTO runtime_events
         (event_id, kind, source, dedupe_key, priority, payload_json, route_target, status,
          attempts, max_attempts, not_before, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`).run(
@@ -238,7 +248,7 @@ export class SqliteRuntimeEventStore {
     const leaseUntil = now + Math.floor(input.leaseMs);
     return this.#transaction(() => {
       for (;;) {
-        const record = this.#db.prepare(`SELECT ${EVENT_COLUMNS} FROM runtime_events
+        const record = this.#stmt(`SELECT ${EVENT_COLUMNS} FROM runtime_events
           WHERE route_target = ? AND (
             (status = 'queued' AND not_before <= ?)
             OR (status = 'leased' AND lease_until <= ?)
@@ -248,12 +258,12 @@ export class SqliteRuntimeEventStore {
         if (record === undefined) return undefined;
         const candidate = eventRow(record);
         if (candidate.attempts >= candidate.maxAttempts) {
-          this.#db.prepare(`UPDATE runtime_events SET status = 'dead_letter', lease_owner = NULL,
+          this.#stmt(`UPDATE runtime_events SET status = 'dead_letter', lease_owner = NULL,
             lease_until = NULL, last_error = 'EVENT_ATTEMPTS_EXHAUSTED', updated_at = ?
             WHERE event_id = ?`).run(now, candidate.eventId);
           continue;
         }
-        const claimed = this.#db.prepare(`UPDATE runtime_events SET
+        const claimed = this.#stmt(`UPDATE runtime_events SET
             status = 'leased', lease_owner = ?, lease_until = ?,
             fencing_token = fencing_token + 1, attempts = attempts + 1, updated_at = ?
           WHERE event_id = ? AND fencing_token = ?
@@ -279,7 +289,7 @@ export class SqliteRuntimeEventStore {
     const at = requireEpoch(now, "now");
     const leaseUntil = at + Math.floor(leaseMs);
     return this.#transaction(() => {
-      const changed = this.#db.prepare(`UPDATE runtime_events SET lease_until = ?, updated_at = ?
+      const changed = this.#stmt(`UPDATE runtime_events SET lease_until = ?, updated_at = ?
         WHERE event_id = ? AND status = 'leased' AND lease_owner = ? AND fencing_token = ?`)
         .run(leaseUntil, at, eventId, workerId, fencingToken);
       if (Number(changed.changes) !== 1) this.#claimConflict(eventId, fencingToken);
@@ -291,7 +301,7 @@ export class SqliteRuntimeEventStore {
   complete(eventId: string, fencingToken: number, now: number): RuntimeEvent {
     const at = requireEpoch(now, "now");
     return this.#transaction(() => {
-      const changed = this.#db.prepare(`UPDATE runtime_events SET status = 'completed',
+      const changed = this.#stmt(`UPDATE runtime_events SET status = 'completed',
         lease_owner = NULL, lease_until = NULL, updated_at = ?
         WHERE event_id = ? AND status = 'leased' AND fencing_token = ?`).run(at, eventId, fencingToken);
       if (Number(changed.changes) !== 1) this.#claimConflict(eventId, fencingToken);
@@ -315,13 +325,13 @@ export class SqliteRuntimeEventStore {
       }
       const deadLetter = options.deadLetter === true || row.attempts >= row.maxAttempts;
       if (deadLetter) {
-        this.#db.prepare(`UPDATE runtime_events SET status = 'dead_letter', lease_owner = NULL,
+        this.#stmt(`UPDATE runtime_events SET status = 'dead_letter', lease_owner = NULL,
           lease_until = NULL, last_error = ?, updated_at = ? WHERE event_id = ?`)
           .run(message, at, eventId);
       } else {
         const retryDelay = options.retryDelayMs ?? defaultRetryDelayMs(row.attempts);
         const notBefore = at + Math.max(0, Math.floor(retryDelay));
-        this.#db.prepare(`UPDATE runtime_events SET status = 'queued', lease_owner = NULL,
+        this.#stmt(`UPDATE runtime_events SET status = 'queued', lease_owner = NULL,
           lease_until = NULL, not_before = ?, last_error = ?, updated_at = ? WHERE event_id = ?`)
           .run(notBefore, message, at, eventId);
       }
@@ -333,7 +343,7 @@ export class SqliteRuntimeEventStore {
   cancel(eventId: string, now: number): RuntimeEvent {
     const at = requireEpoch(now, "now");
     return this.#transaction(() => {
-      const changed = this.#db.prepare(`UPDATE runtime_events SET status = 'dropped',
+      const changed = this.#stmt(`UPDATE runtime_events SET status = 'dropped',
         lease_owner = NULL, lease_until = NULL, updated_at = ?
         WHERE event_id = ? AND status IN ('queued', 'leased')`).run(at, eventId);
       if (Number(changed.changes) !== 1) {
@@ -350,7 +360,7 @@ export class SqliteRuntimeEventStore {
   requeueDeadLetter(eventId: string, now: number): RuntimeEvent {
     const at = requireEpoch(now, "now");
     return this.#transaction(() => {
-      const changed = this.#db.prepare(`UPDATE runtime_events SET status = 'queued', attempts = 0,
+      const changed = this.#stmt(`UPDATE runtime_events SET status = 'queued', attempts = 0,
         lease_owner = NULL, lease_until = NULL, not_before = ?, last_error = NULL, updated_at = ?
         WHERE event_id = ? AND status = 'dead_letter'`).run(at, at, eventId);
       if (Number(changed.changes) !== 1) {
@@ -368,7 +378,7 @@ export class SqliteRuntimeEventStore {
   }
 
   getEventByDedupeKey(dedupeKey: string): RuntimeEvent | undefined {
-    const record = this.#db.prepare(`SELECT ${EVENT_COLUMNS} FROM runtime_events
+    const record = this.#stmt(`SELECT ${EVENT_COLUMNS} FROM runtime_events
       WHERE dedupe_key = ?`).get(dedupeKey) as Record<string, unknown> | undefined;
     return record === undefined ? undefined : eventRow(record);
   }
@@ -397,7 +407,7 @@ export class SqliteRuntimeEventStore {
     const sql = `SELECT ${EVENT_COLUMNS} FROM runtime_events
       ${where.length === 0 ? "" : `WHERE ${where.join(" AND ")} `}
       ORDER BY created_at ASC, event_id ASC LIMIT ?`;
-    const rows = this.#db.prepare(sql).all(...params, limit) as Record<string, unknown>[];
+    const rows = this.#stmt(sql).all(...params, limit) as Record<string, unknown>[];
     return rows.map(eventRow);
   }
 
@@ -410,7 +420,7 @@ export class SqliteRuntimeEventStore {
       dead_letter: 0,
       dropped: 0,
     };
-    const rows = this.#db.prepare(
+    const rows = this.#stmt(
       "SELECT status, COUNT(*) AS n FROM runtime_events GROUP BY status",
     ).all() as { status: string; n: number }[];
     for (const row of rows) {
@@ -425,7 +435,7 @@ export class SqliteRuntimeEventStore {
   }
 
   #event(eventId: string): RuntimeEvent | undefined {
-    const record = this.#db.prepare(`SELECT ${EVENT_COLUMNS} FROM runtime_events
+    const record = this.#stmt(`SELECT ${EVENT_COLUMNS} FROM runtime_events
       WHERE event_id = ?`).get(eventId) as Record<string, unknown> | undefined;
     return record === undefined ? undefined : eventRow(record);
   }
