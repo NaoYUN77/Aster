@@ -17,10 +17,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,6 +48,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.outlined.StarOutline
@@ -72,7 +76,6 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -87,6 +90,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aster.mobile.net.ApprovalRequestView
 import com.aster.mobile.net.BrowserHandoffView
+import com.aster.mobile.net.BrowserStatusSnapshot
 import com.aster.mobile.net.LiveStreamSnapshot
 import com.aster.mobile.net.LiveStreamToolSlot
 import com.aster.mobile.net.EVAL_BAD_CASE_TAGS
@@ -102,6 +106,7 @@ import com.aster.mobile.ui.theme.Piko
 private const val COMPOSER_PLACEHOLDER = "给 Piko 发消息，或输入 $ 呼出命令…"
 private const val NOTIFICATION_BANNER_COPY = "开启系统提醒，不错过后台审批或定时通知"
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     vm: PikoViewModel,
@@ -113,10 +118,15 @@ fun ChatScreen(
     var showWorkbench by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val focusManager = LocalFocusManager.current
+    val imeVisible = WindowInsets.isImeVisible
 
     val browserActive = ui.browser?.let { it.running != false && it.connected } == true
-    LaunchedEffect(browserActive) {
-        if (browserActive) vm.browserStream.start() else vm.browserStream.stop()
+    val pendingHandoff = ui.handoff?.takeIf { it.status == "pending" }
+    // The handoff card embeds a live interactive stage, so the frame stream must
+    // stay up while a handoff is pending — even before the first status poll.
+    val shouldStreamBrowser = browserActive || pendingHandoff != null
+    LaunchedEffect(shouldStreamBrowser) {
+        if (shouldStreamBrowser) vm.browserStream.start() else vm.browserStream.stop()
     }
     DisposableEffect(Unit) { onDispose { vm.browserStream.stop() } }
 
@@ -154,6 +164,7 @@ fun ChatScreen(
                     BrowserDockedStrip(
                         vm = vm,
                         status = browser,
+                        pendingHandoff = pendingHandoff,
                         onExpand = { showBrowserSheet = true },
                     )
                 }
@@ -196,7 +207,12 @@ fun ChatScreen(
             )
         }
 
-        CapsuleSlot(vm, ui)
+        CapsuleSlot(
+            vm,
+            ui,
+            compactHandoff = imeVisible,
+            onExpandBrowser = { showBrowserSheet = true },
+        )
 
         if (!ui.notificationsGranted && !ui.notifBannerDismissed) {
             NotificationPromptBanner(
@@ -217,8 +233,17 @@ fun ChatScreen(
     }
 
     val browserSnapshot = ui.browser
-    if (showBrowserSheet && browserActive && browserSnapshot != null) {
-        BrowserWindowSheet(vm, browserSnapshot, onClose = { showBrowserSheet = false })
+    if (showBrowserSheet && (browserActive || pendingHandoff != null)) {
+        BrowserWindowSheet(
+            vm = vm,
+            status = browserSnapshot ?: BrowserStatusSnapshot(
+                connected = true,
+                mode = "awaiting_human",
+                url = pendingHandoff?.url.orEmpty(),
+            ),
+            pendingHandoff = pendingHandoff,
+            onClose = { showBrowserSheet = false },
+        )
     }
     if (showModelSheet) {
         ModelSheet(ui, onSelect = { vm.selectModel(it) }, onPrimary = { vm.selectPrimaryModel() }, onClose = { showModelSheet = false })
@@ -230,7 +255,7 @@ fun ChatScreen(
             onClose = { showWorkbench = false },
             onOpenBrowser = {
                 showWorkbench = false
-                if (browserActive) showBrowserSheet = true
+                if (browserActive || pendingHandoff != null) showBrowserSheet = true
             },
         )
     }
@@ -1210,7 +1235,12 @@ private fun LiveToolPill(slot: LiveStreamToolSlot) {
 
 /** Pills above the composer: reconnect state, approvals, secrets, handoff, queue. */
 @Composable
-private fun CapsuleSlot(vm: PikoViewModel, ui: PikoViewModel.UiState) {
+private fun CapsuleSlot(
+    vm: PikoViewModel,
+    ui: PikoViewModel.UiState,
+    compactHandoff: Boolean = false,
+    onExpandBrowser: () -> Unit = {},
+) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
         AnimatedVisibility(ui.sseState != PikoSseClient.State.OPEN && ui.connection == PikoViewModel.ConnectionState.CONNECTED) {
             Surface(
@@ -1236,7 +1266,7 @@ private fun CapsuleSlot(vm: PikoViewModel, ui: PikoViewModel.UiState) {
         }
         ui.handoff?.takeIf { it.status == "pending" }?.let { handoff ->
             Spacer(Modifier.height(6.dp))
-            HandoffCard(handoff, vm)
+            HandoffCard(handoff, vm, compact = compactHandoff, onExpandBrowser = onExpandBrowser)
         }
         ui.credentialRequest?.let { req ->
             Spacer(Modifier.height(6.dp))
@@ -1422,8 +1452,20 @@ private fun SecretInjectionSheet(
     }
 }
 
+/**
+ * Interactive remote-browser handoff card above the composer: a single chrome
+ * row (● + domain + title + expand), a live tappable viewport (never prose or a
+ * dead screenshot), the verification-code input only when asked for, and one
+ * action row. While the chat IME is open (`compact`) it collapses to a single
+ * status row so the composer stays fully usable.
+ */
 @Composable
-private fun HandoffCard(h: BrowserHandoffView, vm: PikoViewModel) {
+private fun HandoffCard(
+    h: BrowserHandoffView,
+    vm: PikoViewModel,
+    compact: Boolean = false,
+    onExpandBrowser: () -> Unit = {},
+) {
     var code by remember { mutableStateOf("") }
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -1431,33 +1473,85 @@ private fun HandoffCard(h: BrowserHandoffView, vm: PikoViewModel) {
         border = androidx.compose.foundation.BorderStroke(1.dp, Piko.attentionBorder),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(14.dp)) {
-            Text(
-                "人工接管 · ${h.kind}",
-                color = Piko.attention, fontSize = 12.sp, fontWeight = FontWeight.Medium,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(h.title, color = Piko.foreground, fontSize = 14.sp)
-            if (h.message.isNotBlank()) {
-                Text(h.message, color = Piko.textSecondary, fontSize = 12.sp)
-            }
-            h.codeHint?.let { Text("提示：$it", color = Piko.textMuted, fontSize = 11.sp) }
-            h.snapshotDataUrl?.let { dataUrl ->
-                val bmp = remember(dataUrl) { decodeDataUrl(dataUrl) }
-                bmp?.let {
-                    Spacer(Modifier.height(8.dp))
-                    androidx.compose.foundation.Image(
-                        bitmap = it.asImageBitmap(),
-                        contentDescription = "接管截图",
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
-                    )
+        if (compact) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(Piko.attention))
+                Text(
+                    "浏览器等待操作",
+                    color = Piko.foreground,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                PikoPillButton("展开", PillStyle.Outline) { onExpandBrowser() }
+                PikoPillButton("交回 Agent", PillStyle.Primary) {
+                    vm.resolveHandoff(h.id, "{\"action\":\"continue\"}")
                 }
             }
+            return@Surface
+        }
+        Column(Modifier.padding(14.dp)) {
+            // Chrome row: amber dot + domain + truncated title + expand.
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(Piko.attention))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    hostOf(h.url),
+                    color = Piko.textMuted,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    h.title,
+                    color = Piko.foreground,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    Icons.Outlined.OpenInFull,
+                    contentDescription = "展开全屏",
+                    tint = Piko.textSecondary,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onExpandBrowser),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            LiveStage(
+                vm = vm,
+                interactive = true,
+                fallbackBitmap = remember(h.snapshotDataUrl) {
+                    h.snapshotDataUrl?.let(::decodeDataUrl)
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .border(1.dp, Piko.border, RoundedCornerShape(8.dp))
+                    .aspectRatio(16f / 10f)
+                    .heightIn(max = 260.dp)
+                    .background(Piko.shell),
+            )
             if (h.kind == "verification_code") {
                 OutlinedTextField(
                     value = code,
                     onValueChange = { code = it },
                     label = { Text("验证码", fontSize = 12.sp) },
+                    placeholder = { h.codeHint?.let { Text(it, fontSize = 12.sp) } },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -1472,16 +1566,21 @@ private fun HandoffCard(h: BrowserHandoffView, vm: PikoViewModel) {
             }
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                when (h.kind) {
-                    "verification_code" -> {
-                        PikoPillButton("提交验证码", PillStyle.Primary) {
-                            vm.resolveHandoff(h.id, "{\"action\":\"submit_code\",\"code\":${quote(code)}}")
+                if (h.kind == "verification_code") {
+                    PikoPillButton("提交并交回 Agent", PillStyle.Primary) {
+                        val body = if (code.isBlank()) {
+                            "{\"action\":\"continue\"}"
+                        } else {
+                            "{\"action\":\"submit_code\",\"code\":${quote(code)}}"
                         }
+                        vm.resolveHandoff(h.id, body)
                     }
-                    else -> PikoPillButton("继续", PillStyle.Primary) {
+                } else {
+                    PikoPillButton("交回 Agent 接管", PillStyle.Primary) {
                         vm.resolveHandoff(h.id, "{\"action\":\"continue\"}")
                     }
                 }
+                PikoPillButton("展开全屏", PillStyle.Outline) { onExpandBrowser() }
                 PikoPillButton("中止", PillStyle.Destructive) {
                     vm.resolveHandoff(h.id, "{\"action\":\"abort\",\"reason\":\"user\"}")
                 }
@@ -1845,7 +1944,9 @@ private fun WorkbenchSheet(
             ui.approvals.forEach { any = true; ApprovalCapsule(it, vm); Spacer(Modifier.height(8.dp)) }
             ui.pendingSecrets.forEach { any = true; SecretCapsule(it, vm); Spacer(Modifier.height(8.dp)) }
             ui.handoff?.takeIf { it.status == "pending" }?.let {
-                any = true; HandoffCard(it, vm); Spacer(Modifier.height(8.dp))
+                any = true
+                HandoffCard(it, vm, onExpandBrowser = onOpenBrowser)
+                Spacer(Modifier.height(8.dp))
             }
 
             if (ui.subagents.isNotEmpty() || ui.queue.isNotEmpty()) {

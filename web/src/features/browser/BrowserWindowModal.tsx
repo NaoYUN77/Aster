@@ -11,6 +11,7 @@ import {
   closeBrowserSession,
   getBrowserScreenshot,
   resetBrowserSession,
+  resolveBrowserHandoff,
   takeoverBrowser,
   type BrowserControlMode,
 } from "@/api/browser";
@@ -38,7 +39,11 @@ function BrowserWindowModalContent({ onMinimize }: { onMinimize: () => void }) {
   const status = useBrowserStore((state) => state.status);
   const setStatus = useBrowserStore((state) => state.setStatus);
   const setFrame = useBrowserStore((state) => state.setFrame);
-  const [busy, setBusy] = useState<"takeover" | "shot" | "reset" | "close" | null>(null);
+  const pendingHandoff = useBrowserStore((state) => state.pendingHandoff);
+  const resolveHandoff = useBrowserStore((state) => state.resolveHandoff);
+  const [busy, setBusy] = useState<
+    "takeover" | "shot" | "reset" | "close" | "handoff" | null
+  >(null);
 
   // 仅在放大窗打开期间按 1280px 清晰度订阅实时推流，关闭后自动释放观看者。
   useBrowserStreamViewer(1280);
@@ -59,7 +64,7 @@ function BrowserWindowModalContent({ onMinimize }: { onMinimize: () => void }) {
   const agentBusy = mode === "agent_running" || mode === "awaiting_human";
 
   const run = async (
-    kind: "takeover" | "shot" | "reset" | "close",
+    kind: "takeover" | "shot" | "reset" | "close" | "handoff",
     fn: () => Promise<void>,
   ) => {
     if (busy) return;
@@ -77,7 +82,28 @@ function BrowserWindowModalContent({ onMinimize }: { onMinimize: () => void }) {
     run("takeover", async () => {
       const next = await takeoverBrowser(mode !== "human_takeover");
       setStatus(next);
-      toast.success(next.mode === "human_takeover" ? "已进入人工接管" : "已退出人工接管");
+      toast.success(next.mode === "human_takeover" ? "已进入人工接管" : "已交回 Agent 接管");
+    });
+
+  const handleHandBackHandoff = () =>
+    run("handoff", async () => {
+      if (!pendingHandoff) return;
+      await resolveBrowserHandoff(pendingHandoff.id, { action: "continue" });
+      resolveHandoff(pendingHandoff.id);
+      toast.success("已交回 Agent 接管");
+      onMinimize();
+    });
+
+  const handleAbortHandoff = () =>
+    run("handoff", async () => {
+      if (!pendingHandoff) return;
+      await resolveBrowserHandoff(pendingHandoff.id, {
+        action: "abort",
+        reason: "user_aborted",
+      });
+      resolveHandoff(pendingHandoff.id);
+      toast.info("已中止浏览器任务");
+      onMinimize();
     });
 
   const handleScreenshot = () =>
@@ -150,15 +176,37 @@ function BrowserWindowModalContent({ onMinimize }: { onMinimize: () => void }) {
             </div>
 
             <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => void handleTakeover()}
-                disabled={!connected || busy !== null}
-                className="inline-flex items-center gap-1.5 rounded-full bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-40 sm:px-3.5"
-              >
-                <MousePointer2 className="size-3.5" aria-hidden />
-                <span>{mode === "human_takeover" ? "退出接管" : "接管控制"}</span>
-              </button>
+              {pendingHandoff ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleHandBackHandoff()}
+                    disabled={busy !== null}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-40 sm:px-3.5"
+                  >
+                    <MousePointer2 className="size-3.5" aria-hidden />
+                    <span>交回 Agent 接管</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleAbortHandoff()}
+                    disabled={busy !== null}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-destructive/50 bg-stage px-2.5 py-1.5 text-xs font-medium text-destructive transition-opacity hover:opacity-85 disabled:opacity-40 sm:px-3"
+                  >
+                    <span>中止任务</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleTakeover()}
+                  disabled={!connected || busy !== null}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-40 sm:px-3.5"
+                >
+                  <MousePointer2 className="size-3.5" aria-hidden />
+                  <span>{mode === "human_takeover" ? "交回 Agent 接管" : "人工接管"}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void handleScreenshot()}

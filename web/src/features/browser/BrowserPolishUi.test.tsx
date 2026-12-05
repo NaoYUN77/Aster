@@ -260,7 +260,7 @@ describe("按需浏览器窗口 · 极简 4 入口导航 · 首帧防黑屏回�
 
     expect(html).toContain('data-browser-window-modal="true"');
     expect(html).toContain("实时浏览器");
-    expect(html).toContain("接管控制");
+    expect(html).toContain("人工接管");
     expect(html).toContain("截图发到对话");
     expect(html).toContain("清空登录态");
     expect(html).toContain("关闭浏览器");
@@ -277,6 +277,79 @@ describe("按需浏览器窗口 · 极简 4 入口导航 · 首帧防黑屏回�
     const closeCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/v1/browser/close"));
     expect(closeCall).toBeTruthy();
     expect((closeCall![1] as RequestInit).method).toBe("POST");
+  });
+
+  it("BrowserWindowModal 待处理接管时主按钮为「交回 Agent 接管」并提供「中止任务」", async () => {
+    const pendingHandoff = {
+      id: "hand_modal_1",
+      subagentId: "sub_1",
+      kind: "qr_scan",
+      title: "需要你介入 · 扫码登录",
+      message: "请用手机扫码完成登录",
+      url: "https://portal.example.com/login",
+      snapshotDataUrl: null,
+      createdAt: new Date().toISOString(),
+      status: "pending",
+    } as const;
+    useBrowserStore.setState({ windowOpen: true, pendingHandoff });
+    cursor = 0;
+    rendered.length = 0;
+    const html = renderToStaticMarkup(<BrowserWindowModal />);
+
+    expect(html).toContain('data-browser-window-modal="true"');
+    expect(html).toContain("交回 Agent 接管");
+    expect(html).toContain("中止任务");
+    expect(html).not.toContain("人工接管");
+
+    const handBackBtn = rendered.find(
+      (e) => e.type === "button" && /交回 Agent 接管/.test(textOf(e.props.children)),
+    );
+    expect(handBackBtn).toBeTruthy();
+    handBackBtn!.props.onClick();
+    await flush();
+
+    const resolveCall = fetchMock.mock.calls.find(([url]) =>
+      String(url).endsWith(`/api/v1/browser/handoffs/${pendingHandoff.id}/resolve`),
+    );
+    expect(resolveCall).toBeTruthy();
+    expect((resolveCall![1] as RequestInit).method).toBe("POST");
+    expect(JSON.parse(String((resolveCall![1] as RequestInit).body))).toEqual({ action: "continue" });
+    expect(useBrowserStore.getState().pendingHandoff).toBeNull();
+    expect(useBrowserStore.getState().windowOpen).toBe(false);
+  });
+
+  it("BrowserWindowModal 人工接管中主按钮为「交回 Agent 接管」→ POST /takeover {active:false}", async () => {
+    useBrowserStore.setState({
+      status: sampleStatus({ mode: "human_takeover" }),
+      pendingHandoff: null,
+      windowOpen: true,
+    });
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify(sampleStatus({ mode: "agent_running" })), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    cursor = 0;
+    rendered.length = 0;
+    const html = renderToStaticMarkup(<BrowserWindowModal />);
+
+    expect(html).toContain("交回 Agent 接管");
+    // 状态胶囊仍是「人工接管中」；只有独立的「人工接管」按钮文案不得出现。
+    expect(html).not.toContain(">人工接管<");
+
+    const handBackBtn = rendered.find(
+      (e) => e.type === "button" && /交回 Agent 接管/.test(textOf(e.props.children)),
+    );
+    expect(handBackBtn).toBeTruthy();
+    handBackBtn!.props.onClick();
+    await flush();
+
+    const takeoverCall = fetchMock.mock.calls.find(([url]) =>
+      String(url).endsWith("/api/v1/browser/takeover"),
+    );
+    expect(takeoverCall).toBeTruthy();
+    expect(JSON.parse(String((takeoverCall![1] as RequestInit).body))).toEqual({ active: false });
   });
 
   it("BrowserViewport 首帧未到达时渲染清晰中文加载态（绝不死黑屏），AI 光标仅指针+涟漪且人工接管态隐藏", () => {

@@ -13,6 +13,14 @@ import { BrowserViewport } from "./BrowserViewport";
 
 type ResolveAction = "submit_code" | "continue" | "abort";
 
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname || url;
+  } catch {
+    return url;
+  }
+}
+
 function HandoffLiveCanvas({ snapshotDataUrl }: { snapshotDataUrl: string | null }) {
   // 缩小版验证卡按 800px 宽度订阅自适应 30fps 交互流，支持直接拖拽滑块/扫码。
   useBrowserStreamViewer(800);
@@ -31,9 +39,9 @@ function HandoffLiveCanvas({ snapshotDataUrl }: { snapshotDataUrl: string | null
 /**
  * 主对话框内嵌缩小版真实远程浏览器验证卡（严格对齐 piko-browser-chat-handoff.html，AC-14）：
  * - 去掉静态假二维码图标占位，直接复用 BrowserViewport 呈现可拖拽滑块 / 实时扫码的缩小版真页面；
- * - 极简顶部浏览器状态条（锁 + URL + LIVE 尺寸 + 已暂停计时）；
+ * - 极简顶部浏览器状态条（锁 + domain + LIVE 尺寸 + 已暂停计时 + 单行截断标题）—— 零散文案墙；
  * - 仅当 kind === "verification_code"（或提供 codeHint）时按需展示紧凑验证码输入框；
- * - 底部单行操作栏：我已完成验证，继续执行 / 全屏接管 ↗ / 中止任务。
+ * - 底部单行操作栏：交回 Agent 接管 / 展开全屏 ↗ / 中止。
  */
 export function BrowserHandoffCard({
   className,
@@ -103,10 +111,7 @@ export function BrowserHandoffCard({
           ? "直接拖拽或点击完成验证"
           : "请在画面中完成登录";
 
-  const continueLabel =
-    handoff.kind === "qr_scan"
-      ? "我已扫码，继续执行"
-      : "我已完成验证，继续执行";
+  const primaryLabel = needsCode ? "提交并交回 Agent" : "交回 Agent 接管";
 
   const viewportW = status?.viewport.width || 1280;
   const viewportH = status?.viewport.height || 800;
@@ -128,8 +133,8 @@ export function BrowserHandoffCard({
             className={cn("size-3.5 shrink-0", isHttps ? "text-online" : "text-text-muted")}
             aria-hidden
           />
-          <span className="max-w-[180px] truncate font-mono text-[11px] text-text-secondary sm:max-w-[280px]">
-            {handoff.url || "about:blank"}
+          <span className="max-w-[180px] shrink-0 truncate font-mono text-[11px] text-text-secondary sm:max-w-[280px]">
+            {hostOf(handoff.url) || "about:blank"}
           </span>
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-stage px-2 py-0.5 font-mono text-[11px] tabular-nums text-foreground">
             <span className="size-1.5 animate-pulse rounded-full bg-online" aria-hidden />
@@ -138,21 +143,14 @@ export function BrowserHandoffCard({
           <span className="shrink-0 rounded-full border border-attention-border bg-attention-bg px-2 py-0.5 font-mono text-[11px] text-attention">
             已暂停计时
           </span>
+          <span className="min-w-0 truncate text-xs font-semibold text-foreground">
+            {handoff.title}
+          </span>
         </div>
         <span className="hidden shrink-0 text-[11px] font-medium text-text-muted sm:inline">
           {hintText}
         </span>
       </header>
-
-      {/* Concise Context Banner (Title + Message) */}
-      {(handoff.title || handoff.message) && (
-        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 border-b border-hairline bg-composer px-3.5 py-2">
-          <span className="text-xs font-semibold text-foreground">{handoff.title}</span>
-          {handoff.message && (
-            <span className="text-xs text-text-secondary">{handoff.message}</span>
-          )}
-        </div>
-      )}
 
       {/* Scaled 16:10 Interactive Live Remote Browser Canvas */}
       <HandoffLiveCanvas snapshotDataUrl={handoff.snapshotDataUrl} />
@@ -186,7 +184,7 @@ export function BrowserHandoffCard({
             className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-40"
           >
             {busy === "submit_code" ? <Spinner className="size-3.5" /> : null}
-            提交验证码并继续
+            提交并交回 Agent
           </button>
         </form>
       )}
@@ -196,12 +194,16 @@ export function BrowserHandoffCard({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => void resolve("continue")}
+            onClick={() =>
+              void resolve(needsCode && code.trim() !== "" ? "submit_code" : "continue")
+            }
             disabled={busy !== null}
             className="inline-flex items-center justify-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-40"
           >
-            {busy === "continue" ? <Spinner className="size-3.5" /> : null}
-            {continueLabel}
+            {busy === "continue" || busy === "submit_code" ? (
+              <Spinner className="size-3.5" />
+            ) : null}
+            {primaryLabel}
           </button>
           <button
             type="button"
@@ -211,7 +213,7 @@ export function BrowserHandoffCard({
             }}
             className="rounded-full border border-border bg-card px-3 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:bg-selected hover:text-foreground"
           >
-            放大窗口接管 ↗
+            展开全屏 ↗
           </button>
         </div>
         <button
@@ -220,7 +222,7 @@ export function BrowserHandoffCard({
           disabled={busy !== null}
           className="rounded-full border border-destructive/50 bg-stage px-3 py-1.5 text-xs font-medium text-destructive transition-opacity hover:opacity-85 disabled:opacity-40"
         >
-          中止任务
+          中止
         </button>
       </footer>
     </section>

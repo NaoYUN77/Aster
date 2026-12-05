@@ -415,7 +415,13 @@ class PikoViewModel(app: Application) : AndroidViewModel(app) {
             is ServerEvent.BrowserStatus -> {
                 update { it.copy(browser = ev.status, handoff = ev.status.pendingHandoff ?: it.handoff) }
             }
-            is ServerEvent.BrowserHandoffRequested -> update { it.copy(handoff = ev.handoff) }
+            is ServerEvent.BrowserHandoffRequested -> {
+                update { it.copy(handoff = ev.handoff) }
+                // The handoff arrives ahead of the next status broadcast — pull
+                // /browser/status now so `ui.browser` (mode=awaiting_human,
+                // connected) stays in sync for the interactive handoff surfaces.
+                refreshBrowserStatus()
+            }
             is ServerEvent.BrowserHandoffResolved -> update {
                 it.copy(handoff = if (it.handoff?.id == ev.handoffId) null else it.handoff)
             }
